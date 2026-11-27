@@ -392,6 +392,27 @@ async def test_the_next_session_picks_up_the_cards_the_cap_left_behind(session_f
     assert second == ["card-2", "card-3"]
 
 
+@pytest.mark.xfail(strict=True, reason="8.3: production opens only past stability 3 days")
+async def test_a_russian_session_of_a_fresh_deck_is_not_empty(session_factory):
+    # A note just saved (➕ in a chapter, /add) has no cards yet: the
+    # session start creates them, production along with recognition.
+    async with session_factory() as session:
+        session.add(User(id=1))
+        await session.flush()
+        deck = await create_deck(session, 1, "Kirja - гл.1")
+        await session.flush()
+        session.add(make_note("note-1", deck_id=deck.id))
+        await session.commit()
+
+    await prepare(session_factory, LearnSide.ru, deck_id=deck.id)
+    built = await queue_of(session_factory, LearnSide.ru, deck_id=deck.id)
+
+    assert len(built.queue) == 1
+    async with session_factory() as session:
+        card = await session.get(Card, built.queue[0])
+    assert (card.type, card.note_id) == (CardType.production, "note-1")
+
+
 # --- empty sessions and the end of one ----------------------------------------------
 
 

@@ -248,6 +248,23 @@ async def test_russian_side_says_it_is_still_closed(client, session_factory):
     assert NO_PRODUCTION_TEXT in body["text"]
 
 
+@pytest.mark.xfail(strict=True, reason="8.3: production opens only past stability 3 days")
+async def test_russian_side_of_a_fresh_chapter_deck_is_not_empty(client, session_factory):
+    # ➕ in a chapter saves the note without cards; the session start makes
+    # them (sync_user_card_types). The Russian side must have work from the
+    # first day (plan П8, 8.3), not wait for recognition to settle.
+    deck = await add_deck(session_factory, name="Kirja - гл.1")
+    note = await add_note(session_factory, deck, "fresh")
+
+    body = await start(client, side="ru", deck_id=deck)
+
+    assert body["state"] == "card"
+    assert body["card"]["type"] == "production"
+    async with session_factory() as db:
+        card = await db.get(Card, body["card"]["id"])
+    assert card.note_id == note
+
+
 async def test_start_narrows_to_the_deck(client, session_factory):
     await add_words(session_factory, 1)
     other = await add_deck(session_factory, name="Toinen")
