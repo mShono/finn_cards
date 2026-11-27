@@ -177,6 +177,18 @@ button.danger { color: #d63031; }
 .word .speak { width: auto; min-width: 56px; padding: 8px 14px; font-size: 1.2rem; flex: none; }
 .word .speak:disabled { opacity: 0.5; cursor: default; }
 .word .translation { font-size: 1.15rem; }
+/* П8 (8.2): ✍️ right of the lemma and of the translation; the text is a
+   tap target too. The field takes the line's place. */
+.editable { display: flex; align-items: center; gap: 8px; }
+.editable .editor { flex: 1; margin-top: 0; }
+.translation-line { margin: 0 0 6px; }
+.translation-line .translation { margin: 0; }
+.edit-text { cursor: pointer; }
+.word .edit-pen {
+  width: auto; min-width: 44px; padding: 6px 10px; font-size: 1.1rem; flex: none;
+  background: transparent; color: var(--text);
+}
+.word .edit-pen:disabled { opacity: 0.5; cursor: default; }
 .example-line { display: flex; align-items: flex-start; gap: 8px; margin-top: 8px; }
 .example-line p { flex: 1; }
 .forms, .card-states { list-style: none; margin: 0; padding: 0; }

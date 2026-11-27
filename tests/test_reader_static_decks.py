@@ -57,10 +57,10 @@ def test_request_takes_a_method():
 def test_request_bodies_follow_the_contract():
     assert 'api("api/decks", { body: { name } })' in _function("newDeckBlock")
     assert '{ method: "PATCH", body: { name } }' in _function("renderDeck")
-    assert '{ method: "PATCH", body: { [field]: text } }' in _function("renderNote")
+    assert '{ method: "PATCH", body: { [field]: input } }' in _function("editableRow")
     note = _function("renderNote")
-    assert 'editField("lemma", note.lemma' in note
-    assert 'editField("translation_ru", note.translation_ru' in note
+    assert 'field: "lemma",' in note and "value: note.lemma," in note
+    assert 'field: "translation_ru",' in note and "value: note.translation_ru," in note
     assert "{ body: { deck_id: deck.id } }" in _function("moveNote")
     assert '{ method: "DELETE" }' in _function("deleteNote")
     assert '{ method: "DELETE" }' in _function("deleteDeck")
@@ -119,9 +119,15 @@ def test_word_screen_shows_the_contract_fields():
 def test_card_lines():
     body = _function("cardLine")
     assert 'card.status === "not_introduced"' in body and "ещё не открыта" in body
-    assert "следующее повторение" in body
+    assert "следующее повторение" in body and '"повторить сегодня"' in body
+    assert "пора повторить" not in APP_JS
     assert "повторений ${card.reps || 0}" in body and "забыто ${card.lapses || 0}" in body
-    assert "card.form" in body
+    # П8 8.5.5: the form as the learning names it, the key without a label.
+    assert "card.form_label || card.form" in body
+    lines = _function("cardLines")
+    assert 'card.type === "inflection" && card.status === "not_introduced"' in lines
+    assert 'ещё не открыто: ${closed} ${plural(closed, "форма", "формы", "форм")}' in lines
+    assert "cardLines(cards, new Date())" in _function("renderNote")
     side = _const("CARD_SIDE")
     assert 'recognition: "🇫🇮→🇷🇺"' in side and 'production: "🇷🇺→🇫🇮"' in side
     assert '"дек"' in _const("MONTHS")
@@ -137,7 +143,7 @@ def test_three_tabs_and_screen_parameter():
     assert 'tab("decks", "🗂 Колоды", showDeckList)' in switch
     assert 'switcher("decks")' in _function("showDeckList")
     assert 'else if (screen === "decks") showDeckList();' in APP_JS
-    assert 'else if (screen === "search") showSearch("");' in APP_JS
+    assert 'else if (screen === "search") showSearch(params.get("q") || "");' in APP_JS
     assert "location.hash" not in APP_JS
     assert "pushState" not in APP_JS and "replaceState" not in APP_JS
 
@@ -176,7 +182,8 @@ def test_learn_this_deck():
 def test_deck_header():
     body = _function("renderDeck")
     assert "deckCounters(deck)" in body
-    assert "формы: изучается ${deck.introduced}, ещё не открыто ${deck.not_introduced}" in body
+    # П8 8.5.6: "слов N · к повторению M" is enough, no forms line.
+    assert "формы: изучается" not in APP_JS
     assert '"⋯"' in body and '"✍️ Переименовать"' in body and '"🗑 Удалить колоду"' in body
     # A chapter deck whose book is gone has chapter null.
     assert "if (deck.chapter && deck.chapter.id)" in body and '"📖 Открыть главу"' in body
@@ -404,7 +411,9 @@ async def test_stub_note_detail_move_edit_delete():
         }
         assert note["deck"]["chapter"]["id"] == CHAPTER_ID
         card_keys = {"type", "form", "status", "state", "due", "reps", "lapses"}
-        assert all(card.keys() == card_keys for card in note["cards"])
+        assert all(card.keys() - {"form_label"} == card_keys for card in note["cards"])
+        labelled = [card for card in note["cards"] if card["type"] == "inflection"]
+        assert labelled and all(card["form_label"] for card in labelled)
         assert {card["status"] for card in note["cards"]} == {"introduced", "not_introduced"}
 
         # "talo" is in "Общая" already.
@@ -484,3 +493,39 @@ def test_deck_search_survives_a_word():
     assert 'searchField("Поиск в колоде", query)' in body
     assert "if (search.value.trim()) runSearch();" in body
     assert "renderDeck(view, deck, page, query)" in _function("showDeck")
+
+
+# --- П8: the word screen edits in place ---------------------------------------
+
+
+def test_word_screen_edits_in_place():
+    note = _function("renderNote")
+    # No "✍️ Слово" / "✍️ Перевод" at the bottom; "📂 Перенести", "🗑 Удалить" stay.
+    assert "✍️ Слово" not in APP_JS and "✍️ Перевод" not in APP_JS
+    assert '"📂 Перенести"' in note and '"🗑 Удалить"' in note
+    assert note.count("editableRow(") == 2
+    # 🔊 is the lemma line's own button, after ✍️.
+    assert 'after: speakButton("lemma", "Произнести слово")' in note
+    row = _function("editableRow")
+    assert '"✍️"' in row and "✏️" not in APP_JS
+    assert 'pen.addEventListener("click", open)' in row
+    assert 'text.addEventListener("click", open)' in row
+    assert "line.replaceChildren(editor.node)" in row
+    assert "if (edits.open) edits.open();" in row
+    assert "submitEdit(ed, view" in row and "noteEditErrorText(error, input)" in row
+    editor = _function("inlineEditor")
+    assert 'event.key === "Enter"' in editor and 'event.key === "Escape"' in editor
+    assert ".edit-pen" in STYLE_CSS and ".editable" in STYLE_CSS
+
+
+def test_plural():
+    body = _function("plural")
+    assert "tens >= 11 && tens <= 14" in body and "units === 1" in body
+
+
+def test_search_takes_q_from_the_address():
+    assert 'params.get("q")' in APP_JS
+    # The query goes into the field and the search runs at once.
+    body = _function("showSearch")
+    assert 'searchField("Поиск по всем колодам", query)' in body
+    assert body.rstrip().endswith("run();")
