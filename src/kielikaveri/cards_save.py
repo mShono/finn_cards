@@ -176,10 +176,11 @@ async def store_note(
     context: str | None = None,
     usage: Usage | None = None,
     resolve_forms: ResolveForms = resolve_note_forms,
+    origin: str = "text",
 ) -> SaveOutcome:
     """Step 2: forms, schema, INSERT. `resolve_forms` is
     ingest.resolve_note_forms; /add passes its own module's name for it, the
-    one its tests replace."""
+    one its tests replace. `origin` goes to meta.origin (build_full_note)."""
     candidate = settled.candidate
     logger.debug("event=add.candidate lemma=%s kind=%s", candidate["lemma"], candidate["kind"])
     resolved = None
@@ -223,7 +224,7 @@ async def store_note(
             return SaveOutcome(SaveStatus.duplicate, key[0])
         dedup.seen.add(key)
 
-    full_note = build_full_note(candidate, resolved)
+    full_note = build_full_note(candidate, resolved, origin)
     try:
         load_validator().validate(full_note)
     except jsonschema.ValidationError as error:
@@ -284,6 +285,7 @@ async def save_candidate(
     *,
     context: str | None = None,
     usage: Usage | None = None,
+    origin: str = "text",
 ) -> SaveOutcome:
     """Both steps for one candidate."""
     settled = await settle_lemma(
@@ -303,4 +305,5 @@ async def save_candidate(
         now,
         context=context,
         usage=usage,
+        origin=origin,
     )
