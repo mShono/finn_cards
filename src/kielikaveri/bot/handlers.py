@@ -3,7 +3,7 @@ from __future__ import annotations
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiogram import F, Router
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
@@ -19,18 +19,21 @@ from kielikaveri.config import Settings
 
 router = Router(name="core")
 
-# Persistent menu (plan: no more hunting for /start or remembering command
-# names) - sent once on /start and stays until Telegram clears it. Button
-# labels double as message text the other routers match on directly (see
-# learn_entry and decks_entry below, bot/add.py, bot/main.py's PICKER_BREAKERS)
-# - keep them in sync if these change.
+# Persistent menu (plan 2026-11-20-kirjakaveri-reader, П8/8.1): the app and
+# /add. Sent with /start and /help; is_persistent keeps it shown - without it
+# Telegram lets the user fold it away and never brings it back. Button labels
+# double as message text the other routers match on directly (see app_entry
+# below, bot/add.py, bot/main.py's MENU_TEXTS/PICKER_BREAKERS) - keep them in
+# sync if these change.
+APP_BUTTON_TEXT = "📱 Приложение"
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="📚 Учить"), KeyboardButton(text="💬 Добавить")],
-        [KeyboardButton(text="🗂 Колоды")],
-    ],
+    keyboard=[[KeyboardButton(text=APP_BUTTON_TEXT), KeyboardButton(text="💬 Добавить")]],
     resize_keyboard=True,
+    is_persistent=True,
 )
+# Buttons of the keyboard before П8, still cached by Telegram clients: their
+# texts are answered as before (learn_entry, decks_entry).
+OLD_MENU_TEXTS = {"📚 Учить", "🗂 Колоды"}
 
 
 @router.message(Command("start"))
@@ -39,26 +42,31 @@ async def start(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         "Привет! Kielikaveri на связи - бот для практики финского.\n"
-        "Кнопки внизу - учить, добавлять слова, колоды. "
+        "Кнопки внизу: 📱 Приложение - книги, учёба, колоды; "
+        "💬 Добавить - новые слова. "
         "Добавлять можно и просто текстом: напиши мне слово, текст на "
         "финском или свой перевод - отвечу в чате.",
         reply_markup=MAIN_KEYBOARD,
     )
 
 
+HELP_TEXT = (
+    "/app - 📱 приложение: книги, учёба, колоды (поиск, правка и удаление слов)\n"
+    "/add <текст> - добавить слова: то же самое, что просто написать текст в чат\n"
+    "/help - эта справка\n\n"
+    "Пришли книгу файлом .txt - переведу её на финский по главам, "
+    "читать её можно в приложении."
+)
+
+
 @router.message(Command("help"))
 async def help_(message: Message) -> None:
-    await message.answer(
-        "/start - поздороваться\n"
-        "/help - эта справка\n"
-        "/read - открыть читалку книг\n"
-        "/decks - колоды в читалке: слова, правка, перенос, удаление, поиск\n"
-        "/add <текст> - то же самое, что просто написать текст в чат\n\n"
-        "Пришли книгу файлом .txt - переведу её на финский по главам."
-    )
+    await message.answer(HELP_TEXT, reply_markup=MAIN_KEYBOARD)
 
 
 READER_NOT_CONFIGURED_TEXT = "Читалка не настроена."
+APP_ENTRY_TEXT = "Книги, учёба и колоды - в приложении:"
+APP_BUTTON = "📱 Открыть приложение"
 LEARN_ENTRY_TEXT = "Карточки теперь учатся в читалке:"
 LEARN_MOVED_TEXT = "Учёба теперь в читалке: 📚 Учить"
 DECKS_ENTRY_TEXT = "Колоды теперь в читалке:"
@@ -84,6 +92,25 @@ def with_query_param(url: str, name: str, value: str) -> str:
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
+# The Mini App's entry (plan 2026-11-20-kirjakaveri-reader, П8/8.1): books,
+# learning and decks. Like learn_entry it drops whatever the bot waited for -
+# the deck picker's words included (PICKER_BREAKERS warns about those first).
+# No MAIN_KEYBOARD here: a message has one markup, and this one is the inline
+# web_app button (a reply-keyboard web_app button would get no initData).
+@router.message(Command("app"))
+@router.message(F.text == APP_BUTTON_TEXT)
+async def app_entry(message: Message, state: FSMContext, settings: Settings) -> None:
+    await state.clear()
+    if not settings.reader_url:
+        await message.answer(READER_NOT_CONFIGURED_TEXT)
+        return
+    await message.answer(
+        APP_ENTRY_TEXT, reply_markup=_web_app_markup(APP_BUTTON, settings.reader_url)
+    )
+
+
+# Out of the commands menu since П8 (/app took its place), a typed /read
+# still opens the reader on its default screen.
 @router.message(Command("read"))
 async def read(message: Message, settings: Settings) -> None:
     if not settings.reader_url:
@@ -135,14 +162,18 @@ async def decks_entry(message: Message, settings: Settings) -> None:
 
 
 # Out of the commands menu, but a typed /delete (with a word or without)
-# still gets an answer: the reader's search, where 🗑 is. Here, in the core
-# router, so it wins over bot/add.py's delete_command.
+# still gets an answer: the reader's search, where 🗑 is - with the word
+# already in the search field (plan П8, 8.5.3). Here, in the core router, so
+# it wins over bot/add.py's delete_command.
 @router.message(Command("delete"))
-async def delete_entry(message: Message, settings: Settings) -> None:
+async def delete_entry(message: Message, command: CommandObject, settings: Settings) -> None:
     if not settings.reader_url:
         await message.answer(READER_NOT_CONFIGURED_TEXT)
         return
     url = with_query_param(settings.reader_url, "screen", "search")
+    word = (command.args or "").strip()
+    if word:
+        url = with_query_param(url, "q", word)
     await message.answer(DELETE_ENTRY_TEXT, reply_markup=_web_app_markup("🔎 Найти слово", url))
 
 
