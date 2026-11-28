@@ -87,7 +87,22 @@
               "type": "array",
               "items": { "type": "string" }
             },
-            "origin": { "type": "string", "enum": ["error", "text"] }
+            "surface": {
+              "type": "string",
+              "description": "kind=pattern from the reader (origin=reader_phrase): the phrase exactly as the book spells it."
+            },
+            "phrase_span": {
+              "type": "array",
+              "items": { "type": "integer", "minimum": 0 },
+              "minItems": 2,
+              "maxItems": 2,
+              "description": "kind=pattern from the reader: [start, end) character offsets of the phrase in example_fi, for highlighting."
+            },
+            "is_idiom": {
+              "type": "boolean",
+              "description": "kind=pattern from the reader: a set expression (true) or a free combination of words (false)."
+            },
+            "origin": { "type": "string", "enum": ["error", "text", "reader_phrase"] }
           }
         }
       },

@@ -32,7 +32,16 @@ from kielikaveri.srs.scheduler import Rating
 
 NOW = datetime.now(UTC)
 PAST = NOW - timedelta(days=1)
-CARD_KEYS = {"id", "type", "lemma", "translation_ru", "example_fi", "example_ru"}
+CARD_KEYS = {
+    "id",
+    "type",
+    "lemma",
+    "translation_ru",
+    "example_fi",
+    "example_ru",
+    "kind",
+    "phrase_span",
+}
 # A quizzable form, and its task.
 FORM = next(iter(FORM_TASKS))
 TASK = FORM_TASKS[FORM]
@@ -205,6 +214,8 @@ async def test_start_gives_the_first_card(client, session_factory):
         "translation_ru": "слово-1-n0",
         "example_fi": "Tämä on sana1-n0 lause.",
         "example_ru": "Это предложение 1-n0.",
+        "kind": "word",
+        "phrase_span": None,
     }
 
 
@@ -394,6 +405,8 @@ async def start_card_json(session_factory, card_id) -> dict:
         "translation_ru": note.translation_ru,
         "example_fi": note.example_fi,
         "example_ru": note.example_ru,
+        "kind": "word",
+        "phrase_span": None,
     }
 
 

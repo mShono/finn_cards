@@ -413,7 +413,7 @@ async def lookup(
             cached = row.result if row is not None else None
         if cached is None:
             result = await _explain(client, breaker, model, target, tokens, warmup)
-            await _store(session_factory, key, target, model, result)
+            await _store(session_factory, key, target.chapter_id, model, result)
         else:
             result = cached
     if usage is not None:
@@ -456,19 +456,20 @@ async def lookup(
 async def _store(
     session_factory: async_sessionmaker[AsyncSession],
     key: str,
-    target: Target,
+    chapter_id: str,
     model: str,
     result: dict,
 ) -> None:
+    """Shared with reader/phrase.py: a phrase's answer is kept here too."""
     async with session_factory() as session:
         try:
             await session.execute(
                 insert(LookupCache)
-                .values(key=key, chapter_id=target.chapter_id, model=model, result=result)
+                .values(key=key, chapter_id=chapter_id, model=model, result=result)
                 .on_conflict_do_nothing()
             )
             await session.commit()
         except IntegrityError:
             # The book was deleted while the model was answering: the
             # answer is still given, just not kept.
-            logger.info("event=reader.lookup_not_cached chapter_id=%s", target.chapter_id)
+            logger.info("event=reader.lookup_not_cached chapter_id=%s", chapter_id)
