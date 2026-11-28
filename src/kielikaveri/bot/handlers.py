@@ -163,8 +163,8 @@ async def decks_entry(message: Message, settings: Settings) -> None:
 
 # Out of the commands menu, but a typed /delete (with a word or without)
 # still gets an answer: the reader's search, where 🗑 is - with the word
-# already in the search field (plan П8, 8.5.3). Here, in the core router, so
-# it wins over bot/add.py's delete_command.
+# already in the search field (plan П8, 8.5.3). The bot's own /delete is
+# gone (П6/К4).
 @router.message(Command("delete"))
 async def delete_entry(message: Message, command: CommandObject, settings: Settings) -> None:
     if not settings.reader_url:
@@ -177,9 +177,10 @@ async def delete_entry(message: Message, command: CommandObject, settings: Setti
     await message.answer(DELETE_ENTRY_TEXT, reply_markup=_web_app_markup("🔎 Найти слово", url))
 
 
-# The old deck screens' buttons (bot/decks.py, bot/edit.py, /delete's list)
-# in the chat history - answered like old_learn_button. Not the /add picker's
-# adddeck:/addnewdeck:, which bot/add.py still handles.
+# The old deck screens' buttons (bot/decks.py, bot/edit.py and /delete's
+# list, all gone since П6/К4) in the chat history - answered like
+# old_learn_button. Not the /add picker's adddeck:/addnewdeck:, which
+# bot/add.py still handles.
 @router.callback_query(F.data.startswith("decks:"))
 @router.callback_query(F.data.startswith("noteedit"))
 @router.callback_query(F.data.startswith("delnote:"))

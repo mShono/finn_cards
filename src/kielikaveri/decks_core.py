@@ -1,7 +1,7 @@
 """Decks and their words without Telegram (plan 2026-11-20-kirjakaveri-reader,
-"П6"): the database side of /decks, a word's edit and its deletion. The bot
-(bot/decks.py, bot/edit.py, bot/add.py's delete_confirm) runs on top of it,
-and the reader's deck screens (reader/decks.py) do too.
+"П6"): the database side of the deck list, a word's edit and its deletion.
+The reader's deck screens (reader/decks.py) run on top of it; the bot's
+deck screens, edit and /delete it was cut out of are gone (П6/К4).
 
 No aiogram or HTTP here and no UI text. The LLM call of a lemma edit
 (ingest.resolve_note_forms) stays with the caller: the bot and the reader

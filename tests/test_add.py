@@ -26,6 +26,7 @@ from conftest import add_users, log_fields
 from sqlalchemy import select
 
 from kielikaveri.bot.add import (
+    NEW_DECK_PROMPT,
     AddStates,
     add_command,
     add_deck_choice,
@@ -34,14 +35,10 @@ from kielikaveri.bot.add import (
     add_new_deck_prompt_stray,
     add_new_deck_save,
     chat_message,
-    delete_cancel,
-    delete_command,
-    delete_confirm,
 )
-from kielikaveri.bot.decks import NEW_DECK_PROMPT
 from kielikaveri.db.decks import create_deck, get_or_create_default_deck
 from kielikaveri.db.engine import create_all, make_engine, make_session_factory
-from kielikaveri.db.models import Card, Deck, IngestCache, Note, Review
+from kielikaveri.db.models import Deck, IngestCache, Note
 from kielikaveri.ingest import FORM_CHOICE_SCHEMA_NAME, ResolvedForms, TokenUsage
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
 
@@ -820,150 +817,6 @@ async def test_chat_reports_an_honest_error_instead_of_dying_silently(session_fa
     assert "не получилось" in report.lower()
 
 
-# --- /delete ---------------------------------------------------------------------
-
-
-async def _add_note(session_factory, *, lemma="naapuri", pos="substantiivi", deck_name="Общая"):
-    async with session_factory() as session:
-        deck = await create_deck(session, 1, deck_name)
-        session.add(
-            Note(
-                id=f"note-{lemma}-{deck_name}",
-                user_id=1,
-                lemma=lemma,
-                pos=pos,
-                translation_ru="сосед",
-                example_fi="x",
-                example_ru="y",
-                kind="word",
-                deck_id=deck.id,
-                meta={},
-            )
-        )
-        await session.commit()
-        return deck.id
-
-
-async def test_delete_without_a_word_prompts_for_it(session_factory):
-    message = make_message("/delete")
-
-    await delete_command(message, make_command(None), session_factory)
-
-    assert "слово" in message.answer.call_args.args[0]
-
-
-async def test_delete_reports_no_match(session_factory):
-    message = make_message("/delete naapuri")
-
-    await delete_command(message, make_command("naapuri"), session_factory)
-
-    message.answer.assert_awaited_once_with("Не нашла такое слово.")
-
-
-async def test_delete_shows_a_confirm_button_for_a_single_match(session_factory):
-    await _add_note(session_factory)
-    message = make_message("/delete naapuri")
-
-    await delete_command(message, make_command("naapuri"), session_factory)
-
-    keyboard = message.answer.call_args.kwargs["reply_markup"]
-    buttons = [btn for row in keyboard.inline_keyboard for btn in row]
-    assert any("naapuri" in btn.text for btn in buttons)
-    assert any(btn.callback_data == "delnote:cancel" for btn in buttons)
-
-
-async def test_delete_lists_every_match_when_ambiguous(session_factory):
-    await _add_note(session_factory, deck_name="Общая")
-    await _add_note(session_factory, deck_name="Из книги")
-    message = make_message("/delete naapuri")
-
-    await delete_command(message, make_command("naapuri"), session_factory)
-
-    keyboard = message.answer.call_args.kwargs["reply_markup"]
-    delete_buttons = [
-        btn
-        for row in keyboard.inline_keyboard
-        for btn in row
-        if btn.callback_data.startswith("delnote:") and btn.callback_data != "delnote:cancel"
-    ]
-    assert len(delete_buttons) == 2
-
-
-async def test_delete_matches_a_finnish_capital_letter_case_insensitively(session_factory):
-    # SQLite's built-in lower() only folds ASCII - func.lower('Äiti') stays
-    # 'Äiti', so a SQL-side comparison against the user's typed "äiti" would
-    # silently find nothing. Matching must happen in Python (str.lower()).
-    await _add_note(session_factory, lemma="Äiti")
-    message = make_message("/delete äiti")
-
-    await delete_command(message, make_command("äiti"), session_factory)
-
-    keyboard = message.answer.call_args.kwargs["reply_markup"]
-    buttons = [btn for row in keyboard.inline_keyboard for btn in row]
-    assert any("Äiti" in btn.text for btn in buttons)
-
-
-async def test_delete_confirm_removes_the_note_and_its_cards(session_factory):
-    await _add_note(session_factory)
-    async with session_factory() as session:
-        note = (await session.scalars(select(Note))).one()
-        session.add(Card(id="card-1", note_id=note.id, user_id=1, type="recognition"))
-        await session.commit()
-        session.add(Review(card_id="card-1", user_id=1, rating=3))
-        await session.commit()
-
-    callback = make_callback(f"delnote:{note.id}")
-    await delete_confirm(callback, session_factory)
-
-    async with session_factory() as session:
-        assert (await session.scalars(select(Note))).all() == []
-        assert (await session.scalars(select(Card))).all() == []
-        assert (await session.scalars(select(Review))).all() == []
-    report = callback.message.answer.call_args.args[0]
-    assert "naapuri" in report
-    assert "Осталось 0 слов" in report
-
-
-async def test_delete_confirm_on_an_already_deleted_note_is_honest(session_factory):
-    callback = make_callback("delnote:does-not-exist")
-
-    await delete_confirm(callback, session_factory)
-
-    callback.answer.assert_awaited_once_with("Уже удалено.", show_alert=True)
-
-
-async def test_delete_confirm_concurrent_double_tap_deletes_only_once(session_factory):
-    # Same real-concurrency race class as ingest_cache: two
-    # callback_query updates for one genuine double-tap on the same confirm
-    # button both fetch the note before either commits. Proven with
-    # asyncio.gather() on real aiosqlite, not mocked.
-    await _add_note(session_factory)
-    async with session_factory() as session:
-        note = (await session.scalars(select(Note))).one()
-    callback_1 = make_callback(f"delnote:{note.id}")
-    callback_2 = make_callback(f"delnote:{note.id}")
-
-    await asyncio.gather(
-        delete_confirm(callback_1, session_factory),
-        delete_confirm(callback_2, session_factory),
-    )
-
-    async with session_factory() as session:
-        assert (await session.scalars(select(Note))).all() == []
-    successes = [c for c in (callback_1, callback_2) if c.message.answer.call_args_list]
-    assert len(successes) == 1
-    losers = [c for c in (callback_1, callback_2) if c not in successes]
-    losers[0].answer.assert_awaited_once_with("Уже удалено.", show_alert=True)
-
-
-async def test_delete_cancel_deletes_nothing():
-    callback = make_callback("delnote:cancel")
-
-    await delete_cancel(callback)
-
-    callback.answer.assert_awaited_once_with("Отменено.")
-
-
 # --- application-level logging ---------------------------------------------
 
 
@@ -1224,6 +1077,9 @@ async def test_chat_flags_a_word_the_fst_does_not_know(session_factory, monkeypa
     assert "🇫🇮 xyzquu → спешить ⚠️" in report
     assert "🇫🇮 hakea + partitiivi → искать + партитив\n" in report  # no flag on a pattern
     assert "не нашла в словаре" in report
+    # The way to fix it is the reader's decks now (П8/8.4), not /decks
+    assert "📱 Приложение → 🗂 Колоды" in report
+    assert "/decks" not in report
 
 
 async def test_chat_reports_a_failed_lemma_choice_without_blocking_the_others(

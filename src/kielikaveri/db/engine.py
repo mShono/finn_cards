@@ -39,7 +39,7 @@ def _install_sqlite_events(engine: AsyncEngine, *, file_database: bool) -> None:
     real transaction around every SAVEPOINT.
 
     PRAGMA foreign_keys=ON (plan М14): SQLite leaves it off by default, per
-    connection. The app deletes children first (bot/add.py's delete_confirm)
+    connection. The app deletes children first (decks_core.delete_note)
     and has every parent row in the database before a child is added - the
     unit of work orders INSERTs only along relationship(), and there is none
     from users to anything, from chapters to decks or from cards to
