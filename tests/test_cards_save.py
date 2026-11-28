@@ -3,6 +3,7 @@
 with the reader's ➕. The FST is real; OpenAI is a fake that must not be
 called for these words."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -110,6 +111,46 @@ async def test_a_new_word_is_saved_with_fst_forms(session_factory, deck_id):
     assert note.meta["origin"] == "text"
     assert note.meta["forms_source"] == "fst"
     assert note.meta["principal_forms"]
+
+
+class FormChoiceOpenAI:
+    """Answers resolve_ambiguous_forms' call: the first FST candidate of
+    each form it is asked about."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.responses = SimpleNamespace(create=self._create)
+
+    async def _create(self, **kwargs):
+        self.requests.append(kwargs)
+        properties = kwargs["text"]["format"]["schema"]["properties"]
+        chosen = {name: spec["enum"][0] for name, spec in properties.items()}
+        return SimpleNamespace(
+            output_text=json.dumps(chosen, ensure_ascii=False),
+            usage=SimpleNamespace(input_tokens=1, output_tokens=1, total_tokens=2),
+        )
+
+
+async def test_add_still_asks_the_llm_to_choose_a_form(session_factory, deck_id):
+    # The reader's lemma edit runs resolve_note_forms without a client when
+    # it has no key (plan П8, 8.5.2); /add always hands its client in and
+    # keeps asking the LLM where the FST gives several candidates.
+    client = FormChoiceOpenAI()
+    candidate = {
+        **CANDIDATE,
+        "lemma": "hammas",
+        "example_fi": "Hammas sattuu.",
+        SURFACE_FIELD: "hammas",
+    }
+
+    outcome = await save(session_factory, deck_id, candidate, client=client)
+
+    assert outcome.status is SaveStatus.saved
+    [request] = client.requests
+    assert "monikon_genetiivi" in request["text"]["format"]["schema"]["properties"]
+    [note] = await notes(session_factory)
+    assert note.meta["forms_source"] == "fst+llm"
+    assert note.meta["forms_verified"] is True
 
 
 async def test_no_cards_are_created_learn_does_that(session_factory, deck_id):
