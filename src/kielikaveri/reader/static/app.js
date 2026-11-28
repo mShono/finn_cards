@@ -1,8 +1,9 @@
-// The reader Mini App (plan 2026-11-20-kirjakaveri-reader, "П2"-"П6"):
+// The reader Mini App (plan 2026-11-20-kirjakaveri-reader, "П2"-"П9"):
 // the list of books and chapters, one chapter as paragraphs of word spans, a
-// bottom popup with the tapped word's lookup, 🔊 and ➕, the learning
-// screens (flashcards rated by buttons) and the decks (lists, search, a
-// word's card with its edits).
+// bottom popup with the tapped word's lookup, 🔊 and ➕, phrases picked by a
+// long press and a drag (or two taps), the learning screens (flashcards
+// rated by buttons) and the decks (lists, search, a word's card with its
+// edits).
 // No build step. Book and card text is only ever set through textContent.
 "use strict";
 
@@ -227,9 +228,18 @@ function nextBlock(next) {
 
 function textBlock(chapter) {
   const text = el("div", { class: "text", lang: "fi" }, ...chapter.paragraphs.map(paragraph));
+  // Each paragraph's words by sentence: a phrase stays inside one (П9).
+  const sentences = chapter.paragraphs.map(sentenceIds);
+  const gesture = phraseGesture(text, sentences,
+    (p, start, end) => openPhrase(chapter.id, p, start, end),
+    (span) => openWord(chapter.id, span));
   text.addEventListener("click", (event) => {
+    // The click a long press sends on release is not a tap.
+    if (gesture.swallowsClick()) return;
     const word = event.target.closest("span.w");
-    if (word) openWord(chapter.id, word);
+    if (!word) return;
+    if (phrasePick) pickPhraseEnd(chapter.id, sentences, word);
+    else openWord(chapter.id, word);
   });
   return text;
 }
@@ -260,10 +270,12 @@ async function showChapter(chapterId, back = showBooks) {
 const popup = el("div", { class: "popup", role: "dialog", hidden: "" });
 document.body.append(popup);
 
-// The word the popup is about: {key, span, controller, looked}. key is null
-// after a failed lookup, so tapping the same word again retries. looked is set
-// once the lookup has answered or failed: a later /api/lemma is then ignored.
-// The controller aborts both the lemma and the lookup request.
+// The word (or phrase, П9) the popup is about: {key, span, spans,
+// controller, looked}. key is null after a failed lookup, so tapping the same
+// word again retries. looked is set once the lookup has answered or failed: a
+// later /api/lemma is then ignored. The controller aborts both the lemma and
+// the lookup request. spans are the highlighted words, span the one kept
+// above the popup.
 let current = null;
 let audioController = null;
 
@@ -300,7 +312,7 @@ function openWord(chapterId, span) {
   if (current && current.key === key) return;
   // Another word: the previous lookup (and its sound) is aborted.
   closePopup();
-  const mine = { key, span, controller: new AbortController(), looked: false };
+  const mine = { key, span, spans: [span], controller: new AbortController(), looked: false };
   current = mine;
   span.classList.add("active");
   popup.replaceChildren(el("p", { class: "muted" }, "загружаю…"));
@@ -369,22 +381,27 @@ function renderLookup(data, address) {
   const add = el("button", { class: "add", type: "button", "aria-label": "В колоду" }, "➕");
   const addError = el("p", { class: "muted small" });
   if (data.in_deck) markAdded(add, "duplicate");
-  else add.addEventListener("click", () => addCard(address, add, addError));
-  nodes.push(el("div", { class: "actions" }, speak, add), speakError, addError);
+  else add.addEventListener("click", () => addCard(() => api("api/cards", { body: address }), add, addError));
+  // П9's fallback for a phone where the drag does not work: this word, then
+  // a tap on the phrase's last word.
+  const phrase = el("button", { class: "phrase-start secondary", type: "button" }, "⟷ Выражение");
+  phrase.addEventListener("click", () => startPhrasePick(address));
+  nodes.push(el("div", { class: "actions" }, speak, add, phrase), speakError, addError);
   popup.replaceChildren(...nodes);
   keepVisible(current.span);
 }
 
-// ➕: saves the word as a card in the chapter's deck. The request is not
-// aborted when the popup closes (the card is saved or it is not). Its answer
-// only touches this button and this error line: they belong to the popup they
-// were made for and are detached once another word is shown.
-function addCard(address, button, errorNode) {
+// ➕: saves the word (or the phrase) as a card in the chapter's deck: save()
+// makes the request. It is not aborted when the popup closes (the card is
+// saved or it is not). Its answer only touches this button and this error
+// line: they belong to the popup they were made for and are detached once
+// another word is shown.
+function addCard(save, button, errorNode) {
   if (button.disabled) return;
   button.disabled = true;
   button.textContent = "…";
   errorNode.textContent = "";
-  api("api/cards", { body: address })
+  save()
     .then((data) => markAdded(button, data.status))
     .catch((error) => {
       button.disabled = false;
@@ -496,9 +513,10 @@ async function fetchAndPlay(context, fetchSound, controller, button, errorNode) 
 }
 
 function closePopup() {
+  phrasePick = null;
   if (current) {
     current.controller.abort();
-    current.span.classList.remove("active");
+    for (const span of current.spans) span.classList.remove("active");
     current = null;
   }
   if (audioController) {
@@ -528,6 +546,315 @@ document.addEventListener("click", (event) => {
   if (popup.contains(event.target) || event.target.closest("span.w")) return;
   closePopup();
 });
+
+// --- phrases (П9) -------------------------------------------------------------
+// 2 to 4 words in a row, inside one sentence of one paragraph, picked either
+// by a long press and a drag over the words or, the fallback, by
+// "⟷ Выражение" in the word popup and a tap on the phrase's last word. The
+// address is {chapter_id, paragraph, start, end} in the word numbering of a
+// tap; the server cuts the words and checks the range itself.
+
+const LONG_PRESS_MS = 350;
+const MOVE_SLOP_PX = 10;
+const PHRASE_MAX_WORDS = 4;
+const PHRASE_PICK_TEXT = "Тапни последнее слово выражения.";
+const PHRASE_RANGE_TEXT = "Выражение - от 2 до 4 слов подряд в одном предложении.";
+// Like reader/sentences.py: a sentence ends at . ! ? … (closing quotes after
+// it) before whitespace, unless the dot closes an abbreviation or an initial,
+// and only if what follows opens a sentence (a capital, a digit, a dash or
+// an opening quote before a capital). The client's cut only keeps a drag
+// from growing past the sentence; the server checks the range again.
+const SENTENCE_END_RE = /(?:\.\.\.|[.!?…])+[”»"’)\]]*\s/;
+const NO_BREAK_ABBREVIATIONS = new Set([
+  "esim", "n", "ns", "ts", "mm", "ym", "ks", "vrt", "ko", "klo", "tri", "prof", "s", "v", "nk", "huom",
+]);
+
+function isUpper(ch) {
+  return ch !== ch.toLowerCase() && ch === ch.toUpperCase();
+}
+
+// Whether the gap between two words ends the sentence of `before`.
+function endsSentence(before, gap, after) {
+  const match = SENTENCE_END_RE.exec(gap);
+  if (!match) return false;
+  const punctuation = match[0].replace(/[”»"’)\]\s]+$/, "");
+  if (punctuation === "." && match.index === 0) {
+    if (before.length === 1 && isUpper(before)) return false;
+    if (NO_BREAK_ABBREVIATIONS.has(before.toLowerCase())) return false;
+  }
+  // What follows the whitespace: dashes, spaces and opening quotes, then
+  // the next word.
+  const rest = gap.slice(match.index + match[0].length);
+  if (/[^\s–—\-«„“”"'([]/.test(rest)) return false;
+  const first = after.charAt(0);
+  return isUpper(first) || (rest === "" && first >= "0" && first <= "9");
+}
+
+// The sentence number of each word of a paragraph's pieces
+// ([gap, word, gap, word, ..., gap], words at odd indices).
+function sentenceIds(pieces) {
+  const ids = [];
+  let id = 0;
+  for (let k = 0; 2 * k + 1 < pieces.length; k += 1) {
+    if (k > 0 && endsSentence(pieces[2 * k - 1], pieces[2 * k], pieces[2 * k + 1])) id += 1;
+    ids.push(id);
+  }
+  return ids;
+}
+
+// [start, end] from the first word `anchor` towards `to`, at most
+// PHRASE_MAX_WORDS words and never past the anchor's sentence.
+function phraseRange(sentences, anchor, to) {
+  if (to >= anchor) {
+    let end = Math.min(to, anchor + PHRASE_MAX_WORDS - 1, sentences.length - 1);
+    while (end > anchor && sentences[end] !== sentences[anchor]) end -= 1;
+    return [anchor, end];
+  }
+  let start = Math.max(to, anchor - PHRASE_MAX_WORDS + 1, 0);
+  while (start < anchor && sentences[start] !== sentences[anchor]) start += 1;
+  return [start, anchor];
+}
+
+function paragraphWords(p) {
+  return Array.from(p.querySelectorAll("span.w"));
+}
+
+function haptic() {
+  try {
+    if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
+  } catch (_) {
+    // An old client: no haptics.
+  }
+}
+
+// Telegram 7.7+: a vertical drag would otherwise pull the Mini App down.
+function verticalSwipes(enabled) {
+  if (!tg) return;
+  const call = enabled ? tg.enableVerticalSwipes : tg.disableVerticalSwipes;
+  if (typeof call !== "function") return;
+  try {
+    call.call(tg);
+  } catch (_) {
+    // Not supported by this client version.
+  }
+}
+
+// The long press and the drag over one chapter's text. Touch goes through
+// touch events: the touchmove listener is {passive: false} and calls
+// preventDefault only while a selection is on, so the chapter still scrolls
+// otherwise. A mouse (web.telegram.org) goes through pointer events.
+// onPhrase(p, start, end) gets the released range, onWord(span) a press
+// released on its first word alone.
+function phraseGesture(text, sentences, onPhrase, onWord) {
+  let press = null; // {span, x, y, timer}
+  let selection = null; // {p, words, anchor, start, end}
+  let swallowUntil = 0;
+
+  const mark = () => {
+    selection.words.forEach((word, i) =>
+      word.classList.toggle("sel", i >= selection.start && i <= selection.end));
+  };
+  const cancelPress = () => {
+    if (press) clearTimeout(press.timer);
+    press = null;
+  };
+  const begin = (span, x, y) => {
+    cancelPress();
+    if (selection) return;
+    press = { span, x, y, timer: setTimeout(() => select(span), LONG_PRESS_MS) };
+  };
+  const select = (span) => {
+    press = null;
+    const p = span.closest("p");
+    const anchor = Number(span.dataset.i);
+    closePopup();
+    selection = { p, words: paragraphWords(p), anchor, start: anchor, end: anchor };
+    mark();
+    haptic();
+    verticalSwipes(false);
+    debugNote(`select on p${p.dataset.p}:${anchor}`);
+  };
+  const moved = (x, y) => {
+    if (selection) {
+      extend(x, y);
+      return;
+    }
+    if (press && Math.hypot(x - press.x, y - press.y) > MOVE_SLOP_PX) cancelPress();
+  };
+  const extend = (x, y) => {
+    const target = document.elementFromPoint(x, y);
+    const word = target && target.closest ? target.closest("span.w") : null;
+    // Another paragraph (or no word) under the finger: the range stays.
+    if (!word || word.closest("p") !== selection.p) return;
+    const [start, end] = phraseRange(sentences[Number(selection.p.dataset.p)], selection.anchor,
+      Number(word.dataset.i));
+    if (start === selection.start && end === selection.end) return;
+    selection.start = start;
+    selection.end = end;
+    mark();
+    haptic();
+  };
+  const finish = (cancelled) => {
+    cancelPress();
+    if (!selection) return false;
+    const done = selection;
+    selection = null;
+    for (const word of done.words) word.classList.remove("sel");
+    verticalSwipes(true);
+    // The click a released press may still send is not a tap.
+    swallowUntil = Date.now() + 400;
+    debugNote(`select off ${done.start}-${done.end}${cancelled ? " cancelled" : ""}`);
+    if (cancelled) return true;
+    if (done.end > done.start) onPhrase(done.p, done.start, done.end);
+    else onWord(done.words[done.anchor]);
+    return true;
+  };
+
+  text.addEventListener("touchstart", (event) => {
+    if (event.touches.length !== 1) {
+      finish(true);
+      return;
+    }
+    const span = event.target.closest("span.w");
+    if (span) begin(span, event.touches[0].clientX, event.touches[0].clientY);
+  }, { passive: true });
+  text.addEventListener("touchmove", (event) => {
+    // Only a selection keeps the page from scrolling.
+    if (selection) event.preventDefault();
+    const touch = event.touches[0];
+    if (touch) moved(touch.clientX, touch.clientY);
+  }, { passive: false });
+  text.addEventListener("touchend", (event) => {
+    if (finish(false)) event.preventDefault();
+  });
+  text.addEventListener("touchcancel", () => finish(true));
+  // Android's own text selection and the long-press menu.
+  text.addEventListener("contextmenu", (event) => event.preventDefault());
+
+  // The mouse: the move and the release are listened to on the window while
+  // the button is down, so a release outside the text ends the selection too.
+  const onMove = (event) => moved(event.clientX, event.clientY);
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointercancel", onCancel);
+    finish(false);
+  };
+  const onCancel = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointercancel", onCancel);
+    finish(true);
+  };
+  text.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "touch" || event.button !== 0) return;
+    const span = event.target.closest("span.w");
+    if (!span) return;
+    begin(span, event.clientX, event.clientY);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+  });
+
+  return { swallowsClick: () => Date.now() < swallowUntil };
+}
+
+// "⟷ Выражение": the popup's word is the first, the next tapped word the
+// last (either way round). null when no pick is on.
+let phrasePick = null;
+
+function startPhrasePick(address) {
+  if (!current) return;
+  const hint = el("p", { class: "hint-line" }, PHRASE_PICK_TEXT);
+  const cancel = el("button", { type: "button", class: "secondary" }, "Отмена");
+  cancel.addEventListener("click", closePopup);
+  popup.replaceChildren(hint, cancel);
+  phrasePick = { chapterId: address.chapter_id, p: current.span.closest("p"), index: address.token, hint };
+  debugNote(`pick on p${address.paragraph}:${address.token}`);
+}
+
+function pickPhraseEnd(chapterId, sentences, word) {
+  const pick = phrasePick;
+  const p = word.closest("p");
+  if (pick.chapterId !== chapterId || p !== pick.p) {
+    pick.hint.textContent = `${PHRASE_RANGE_TEXT} ${PHRASE_PICK_TEXT}`;
+    return;
+  }
+  const [start, end] = phraseRange(sentences[Number(p.dataset.p)], pick.index, Number(word.dataset.i));
+  if (end === start) {
+    pick.hint.textContent = `${PHRASE_RANGE_TEXT} ${PHRASE_PICK_TEXT}`;
+    return;
+  }
+  openPhrase(chapterId, p, start, end);
+}
+
+function phraseErrorText(error) {
+  if (error instanceof ApiError && error.status === 400 && error.reason === "bad_range") return PHRASE_RANGE_TEXT;
+  if (error instanceof ApiError && error.status === 503 && error.reason === "no_openai") {
+    return "Выражения сейчас не перевести: OpenAI не подключён.";
+  }
+  return errorText(error);
+}
+
+// The phrase popup: POST /api/phrase {chapter_id, paragraph, start, end},
+// aborted like a word's lookup when the popup closes.
+function openPhrase(chapterId, p, start, end) {
+  const address = { chapter_id: chapterId, paragraph: Number(p.dataset.p), start, end };
+  const key = `${chapterId}:${address.paragraph}:${start}-${end}`;
+  if (current && current.key === key) return;
+  closePopup();
+  const spans = paragraphWords(p).slice(start, end + 1);
+  const mine = { key, span: spans[spans.length - 1], spans, controller: new AbortController(), looked: false };
+  current = mine;
+  for (const span of spans) span.classList.add("active");
+  popup.replaceChildren(el("p", { class: "muted" }, "загружаю…"));
+  popup.hidden = false;
+  document.body.classList.add("with-popup");
+  setBack(closePopup);
+  keepVisible(mine.span);
+  api("api/phrase", { body: address, signal: mine.controller.signal })
+    .then((data) => {
+      if (current !== mine) return;
+      mine.looked = true;
+      renderPhrase(data, address);
+    })
+    .catch((error) => {
+      if (current !== mine || error.name === "AbortError") return;
+      mine.looked = true;
+      mine.key = null;
+      popup.replaceChildren(el("p", { class: "muted" }, phraseErrorText(error)));
+    });
+}
+
+function renderPhrase(data, address) {
+  const nodes = [el("p", { class: "lemma" }, el("b", { lang: "fi" }, data.phrase_fi))];
+  if (data.surface && data.surface !== data.phrase_fi) {
+    nodes.push(el("p", { class: "muted small" }, "в тексте: ", el("span", { lang: "fi" }, data.surface)));
+  }
+  nodes.push(
+    el("p", { class: "form muted" }, data.is_idiom ? "устойчивое выражение" : "свободное сочетание"),
+    el("p", { class: "translation" }, data.translation_ru),
+  );
+  if (data.sentence_ru) {
+    nodes.push(el("p", { class: "sentence muted small" }, "в оригинале: ", data.sentence_ru));
+  }
+  const unknown = Array.isArray(data.unknown_words) ? data.unknown_words.filter(Boolean) : [];
+  if (unknown.length) {
+    nodes.push(el("p", { class: "warn small" }, "⚠️ Словарь не знает: ",
+      el("span", { lang: "fi" }, unknown.join(", ")), ". Может, это имя или ошибка перевода. Проверь."));
+  }
+  const speak = el("button", { class: "speak", type: "button", "aria-label": "Произнести" }, "🔊");
+  const speakError = el("p", { class: "muted small" });
+  speak.addEventListener("click", () =>
+    playSound(speak, speakError, (signal) => request("api/phrase/tts", { body: address, signal })));
+  const add = el("button", { class: "add", type: "button", "aria-label": "В колоду" }, "➕");
+  const addError = el("p", { class: "muted small" });
+  if (data.in_deck) markAdded(add, "duplicate");
+  else add.addEventListener("click", () => addCard(() => api("api/phrase/cards", { body: address }), add, addError));
+  nodes.push(el("div", { class: "actions" }, speak, add), speakError, addError);
+  popup.replaceChildren(...nodes);
+  keepVisible(current.span);
+}
 
 // --- learning (П5) ------------------------------------------------------------
 // Screens: deck (only with more than one deck) -> side -> debt (if the
@@ -725,8 +1052,21 @@ function showEnd(data) {
 }
 
 // The two faces of a card, by its type (plan, "Карточка в ответе"). front:
-// the prompt; answer: the main line of the back; label: the form's name.
+// the prompt; answer: the main line of the back; label: the form's name;
+// context: a sentence under the prompt (a phrase's, П9).
 function cardText(card) {
+  // A phrase (kind "pattern", П9): learnt in its context. 🇫🇮 shows the
+  // dictionary form over the book's sentence with the phrase marked, the
+  // back the translation and the original sentence; 🇷🇺 the translation over
+  // the original sentence, the back the dictionary form and the Finnish one.
+  if (card.kind === "pattern") {
+    if (card.type === "production") {
+      return { flag: "🇷🇺", front: card.translation_ru, frontLang: "ru", answer: card.lemma, answerLang: "fi",
+        context: card.example_ru ? () => el("p", { class: "example muted" }, card.example_ru) : null };
+    }
+    return { flag: "🇫🇮", front: card.lemma, frontLang: "fi", answer: card.translation_ru, answerLang: "ru",
+      context: card.example_fi ? () => phraseExample(card) : null };
+  }
   if (card.type === "production") {
     return { flag: "🇷🇺", front: card.translation_ru, frontLang: "ru", answer: card.lemma, answerLang: "fi" };
   }
@@ -747,6 +1087,23 @@ function cardText(card) {
   return { flag: "🇫🇮", front: card.lemma, frontLang: "fi", answer: card.translation_ru, answerLang: "ru" };
 }
 
+// The phrase's book sentence with the phrase marked: phrase_span is
+// [start, end] (or {start, end}) in characters of example_fi, counted by
+// code points as Python does. A span that does not fit marks nothing.
+function phraseExample(card) {
+  const chars = Array.from(card.example_fi);
+  const span = card.phrase_span;
+  const [start, end] = Array.isArray(span) ? span : span && typeof span === "object" ? [span.start, span.end] : [];
+  const node = el("p", { class: "example", lang: "fi" });
+  if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start < end && end <= chars.length) {
+    node.append(chars.slice(0, start).join(""), el("mark", { class: "phrase" }, chars.slice(start, end).join("")),
+      chars.slice(end).join(""));
+  } else {
+    node.append(card.example_fi);
+  }
+  return node;
+}
+
 function showCard(data) {
   const view = navigate(showSides);
   const card = data.card;
@@ -763,12 +1120,14 @@ function showCard(data) {
 
   const front = el("div", { class: "face front" },
     el("p", { class: "flag" }, text.flag),
-    el("p", { class: "prompt", lang: text.frontLang }, text.front));
+    el("p", { class: "prompt", lang: text.frontLang }, text.front),
+    text.context ? text.context() : null);
   const back = el("div", { class: "face back" },
     el("p", { class: "muted small", lang: text.frontLang }, text.front),
     el("p", { class: "answer", lang: text.answerLang }, text.answer),
     text.label ? el("p", { class: "muted small", lang: "fi" }, text.label) : null);
-  if (card.example_fi) back.append(el("p", { class: "example", lang: "fi" }, card.example_fi));
+  // A phrase's sentence has the phrase marked (П9).
+  if (card.example_fi) back.append(card.kind === "pattern" ? phraseExample(card) : el("p", { class: "example", lang: "fi" }, card.example_fi));
   if (card.example_ru) back.append(el("p", { class: "example muted" }, card.example_ru));
   const speakError = el("p", { class: "muted small" });
   if (card.example_fi) {
@@ -1512,7 +1871,8 @@ function renderNote(view, note, back) {
   if (note.example_ru) nodes.push(el("p", { class: "muted" }, note.example_ru));
   nodes.push(speakError);
 
-  const forms = note.forms_verified && note.forms ? Object.entries(note.forms) : [];
+  // A phrase (kind "pattern", П9) has no forms.
+  const forms = note.kind !== "pattern" && note.forms_verified && note.forms ? Object.entries(note.forms) : [];
   if (forms.length) {
     nodes.push(el("h2", {}, "Формы"), el("ul", { class: "forms" },
       ...forms.map(([key, form]) => el("li", {}, el("span", { class: "muted" }, key), " ",
@@ -1699,6 +2059,66 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
+// --- ?debug=touch (П9) --------------------------------------------------------
+// The last 20 touch and pointer events over the page (type, target,
+// coordinates, defaultPrevented), plus the gesture's own notes: if the drag
+// does not work on some phone, a screenshot shows why. Listened to on the
+// window, passive, after the page's own handlers: defaultPrevented is
+// already set by then. Styled by class (the CSP allows no inline style
+// attributes to be relied on).
+const DEBUG_LINES = 20;
+const DEBUG_EVENTS = [
+  "touchstart", "touchmove", "touchend", "touchcancel",
+  "pointerdown", "pointermove", "pointerup", "pointercancel", "contextmenu",
+];
+let debugLog = null;
+
+function debugNote(line) {
+  if (debugLog) debugLog(line);
+}
+
+function describeTarget(target) {
+  if (!(target instanceof Element)) return String(target && target.nodeName);
+  let text = target.tagName.toLowerCase();
+  if (target.classList.length) text += "." + Array.from(target.classList).join(".");
+  if (target.dataset && target.dataset.i !== undefined) text += `[${target.dataset.i}]`;
+  return text;
+}
+
+function startTouchDebug() {
+  const box = el("div", { class: "debug-touch", "aria-hidden": "true" });
+  const lines = [];
+  let last = null;
+  const draw = () => box.replaceChildren(...lines.map((text) => el("div", {}, text)));
+  const push = (line) => {
+    lines.push(line);
+    while (lines.length > DEBUG_LINES) lines.shift();
+    draw();
+  };
+  debugLog = (line) => {
+    last = null;
+    push(line);
+  };
+  const onEvent = (event) => {
+    const point = event.changedTouches && event.changedTouches[0] ? event.changedTouches[0] : event;
+    const where = `${Math.round(point.clientX || 0)},${Math.round(point.clientY || 0)}`;
+    const line = `${event.type} ${describeTarget(event.target)} ${where}` +
+      `${event.pointerType ? " " + event.pointerType : ""}${event.defaultPrevented ? " prevented" : ""}`;
+    // A run of moves is one line with a count, so the starts stay in view.
+    if (last && last.type === event.type && /move$/.test(event.type)) {
+      last.count += 1;
+      lines[lines.length - 1] = `${line} ×${last.count}`;
+      draw();
+      return;
+    }
+    last = { type: event.type, count: 1 };
+    push(line);
+  };
+  for (const type of DEBUG_EVENTS) window.addEventListener(type, onEvent, { passive: true });
+  document.body.append(box);
+  push("debug=touch");
+}
+
 if (tg) {
   tg.ready();
   tg.expand();
@@ -1710,6 +2130,7 @@ if (tg) {
 // and searches at once.
 const params = new URLSearchParams(window.location.search);
 const screen = params.get("screen");
+if (params.get("debug") === "touch") startTouchDebug();
 if (!tg || !tg.initData) show(el("p", { class: "muted" }, OPEN_FROM_BOT));
 else if (screen === "learn") showLearn();
 else if (screen === "decks") showDeckList();

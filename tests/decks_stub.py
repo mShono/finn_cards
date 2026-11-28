@@ -33,6 +33,19 @@ What to try:
   answers 404 (GET /stub/undelete brings the seed back).
 - Delete every deck: the next list makes "Общая" again, like the bot.
 
+Phrases (П9), in "📖 Книги" -> "Глава 1" (or "📖 Открыть главу"):
+- hold a word 350 ms (the mouse button, or a finger in the dev tools' touch
+  mode), then drag over the next words: at most 4, never past the sentence;
+  release -> the phrase popup. "piti huolta" and "Pidä kiinni" are idioms,
+  "Äänekoski oli" carries ⚠️ (unknown_words), the rest free combinations.
+  ➕ saves a pattern note in "Покаянные дни - гл.1"; the second ➕ (or the
+  popup again) says "✓ уже в колоде".
+- the fallback: tap a word, "⟷ Выражение", tap the phrase's last word.
+- /api/phrase waits --llm-delay seconds and follows GET /stub/llm/<mode>
+  like the lemma edit; a range of 1 or 5 words or across sentences is 400.
+- ?debug=touch on any screen: the last 20 touch/pointer events on top.
+- The learning tab has two phrase cards (🇫🇮 and 🇷🇺) with the phrase marked.
+
 Also used by tests/test_reader_static_decks.py, which keeps it in step with
 the contract.
 """
@@ -45,9 +58,11 @@ from datetime import UTC, datetime, timedelta
 from itertools import count
 
 from aiohttp import web
-from learn_stub import _beep_wav, make_stub_app
+from learn_stub import BOOKS, _beep_wav, make_stub_app
 
 from kielikaveri.grammar import FORM_TASKS
+from kielikaveri.reader.sentences import sentence_of_word, split_sentences
+from kielikaveri.translate.fst_check import split_words
 
 DECK_NAME_MAX = 64
 SEARCH_MAX = 50
@@ -63,6 +78,36 @@ LLM_MODES = {
 GENERAL = "Общая"
 CHAPTER_DECK = "d-chapter"
 CHAPTER_ID = "ch-1"
+CHAPTER_NAME = "Покаянные дни - гл.1"
+BOOK_TITLE = "Покаянные дни"
+
+# The chapter behind "📖 Открыть главу" and the books tab: made-up
+# sentences, cut into words by the real split_words, with the Russian side
+# of each sentence for "в оригинале".
+CHAPTER_TEXT = [
+    ("Hän lähti talosta aikaisin aamulla.", ["Он ушёл из дома рано утром."]),
+    ("Talon ovi oli auki.", ["Дверь дома была открыта."]),
+    (
+        "Hän piti huolta äidistään koko talven. Sitten hän lähti kotoa.",
+        ["Всю зиму он заботился о матери.", "Потом он ушёл из дома."],
+    ),
+    (
+        "– Pidä kiinni kaiteesta! Äänekoski oli kaukana.",
+        ["– Держись за перила!", "До Ээнекоски было далеко."],
+    ),
+]
+# П9: what the model would make of a few ranges (the words lowercased);
+# anything else is a free combination, its words as they stand.
+PHRASES = {
+    ("piti", "huolta"): ("pitää huolta jostakin", "заботиться о ком-то", True),
+    ("piti", "huolta", "äidistään"): ("pitää huolta äidistä", "заботиться о матери", True),
+    ("pidä", "kiinni"): ("pitää kiinni jostakin", "держаться за что-то", True),
+    ("pidä", "kiinni", "kaiteesta"): ("pitää kiinni kaiteesta", "держаться за перила", True),
+}
+# Words the stub's "FST" does not know: they come back in unknown_words.
+UNKNOWN_WORDS = {"äänekoski"}
+PHRASE_MIN_WORDS = 2
+PHRASE_MAX_WORDS = 4
 
 NOUN_FORMS = {
     "genetiivi": "{}n",
@@ -124,6 +169,7 @@ def _note(
     translation: str,
     deck_id: str | None,
     *,
+    kind: str = "word",
     pos: str | None = "noun",
     example_fi: str = "",
     example_ru: str = "",
@@ -136,6 +182,7 @@ def _note(
         {key: pattern.format(lemma) for key, pattern in NOUN_FORMS.items()} if forms else None
     )
     return {
+        "kind": kind,
         "lemma": lemma,
         "pos": pos,
         "translation_ru": translation,
@@ -154,8 +201,8 @@ def _seed() -> tuple[dict[str, dict], list[dict]]:
         "d-general": {"id": "d-general", "name": GENERAL, "chapter": None},
         CHAPTER_DECK: {
             "id": CHAPTER_DECK,
-            "name": "Покаянные дни - гл.1",
-            "chapter": {"id": CHAPTER_ID, "book_title": "Покаянные дни", "number": 1},
+            "name": CHAPTER_NAME,
+            "chapter": {"id": CHAPTER_ID, "book_title": BOOK_TITLE, "number": 1},
         },
         # The book was deleted: decks.chapter_id is NULL, chapter is null.
         "d-orphan": {"id": "d-orphan", "name": "Старая книга - гл.3", "chapter": None},
@@ -191,6 +238,16 @@ def _seed() -> tuple[dict[str, dict], list[dict]]:
         _note("talo", "дом, здание", CHAPTER_DECK, example_fi="Talon ovi oli auki.", forms=True),
         _note("aamu", "утро", CHAPTER_DECK, reviewed=True),
         _note("lähteä", "уходить", CHAPTER_DECK, pos="verb"),
+        # A phrase from the book (П9): no pos, no forms, no inflection cards.
+        _note(
+            "pitää kiinni jostakin",
+            "держаться за что-то",
+            CHAPTER_DECK,
+            kind="pattern",
+            pos=None,
+            example_fi="– Pidä kiinni kaiteesta!",
+            example_ru="– Держись за перила!",
+        ),
         _note("ääni", "звук, голос", "d-orphan"),
         _note("Äänekoski", "Ээнекоски (город)", "d-orphan", pos="propn"),
         # A note from before decks (deck_id NULL): only the search sees it.
@@ -517,27 +574,136 @@ async def note_tts(request: web.Request) -> web.Response:
     return web.Response(body=_beep_wav(), content_type="audio/wav")
 
 
-# --- the chapter behind "📖 Открыть главу", and the stub's own switches ------
+# --- the chapter behind "📖 Открыть главу", the phrases, the stub's switches --
+
+
+def _chapter_json() -> dict:
+    return {
+        "id": CHAPTER_ID,
+        "number": 1,
+        "part": None,
+        "title": "Aamu",
+        "book": {"title": BOOK_TITLE},
+        "paragraphs": [split_words(text) for text, _ in CHAPTER_TEXT],
+        "next": None,
+    }
 
 
 async def chapter(request: web.Request) -> web.Response:
     await _log(request)
     if request.match_info["chapter_id"] != CHAPTER_ID:
         return _reason(404, "not_found")
-    return web.json_response(
-        {
-            "id": CHAPTER_ID,
-            "number": 1,
-            "part": None,
-            "title": "Aamu",
-            "book": {"title": "Покаянные дни"},
-            "paragraphs": [
-                ["", "Hän", " ", "lähti", " ", "talosta", " ", "aikaisin", " ", "aamulla", "."],
-                ["", "Talon", " ", "ovi", " ", "oli", " ", "auki", "."],
-            ],
-            "next": None,
-        }
+    return web.json_response(_chapter_json())
+
+
+def _phrase_range(body: dict) -> tuple[int, list[str], int] | web.Response:
+    """(paragraph, the range's words, the sentence's index) of a valid
+    phrase address, else the server's error (reader-phrase-api): 400 with no
+    body for bad types, 404 another chapter, 422 no such paragraph, 400
+    bad_range unless 2 to 4 words (start, end inclusive) of one sentence."""
+    paragraph, start, end = body.get("paragraph"), body.get("start"), body.get("end")
+    if not isinstance(body.get("chapter_id"), str) or not all(
+        isinstance(v, int) and not isinstance(v, bool) for v in (paragraph, start, end)
+    ):
+        return web.Response(status=400)
+    if body["chapter_id"] != CHAPTER_ID:
+        return _reason(404, "not_found")
+    if not 0 <= paragraph < len(CHAPTER_TEXT):
+        return _reason(422, "no_paragraph")
+    text = CHAPTER_TEXT[paragraph][0]
+    words = split_words(text)[1::2]
+    bad = _reason(400, "bad_range")
+    if not (0 <= start < end < len(words)):
+        return bad
+    if not PHRASE_MIN_WORDS <= end - start + 1 <= PHRASE_MAX_WORDS:
+        return bad
+    sentence = sentence_of_word(text, start)
+    if sentence is None or sentence != sentence_of_word(text, end):
+        return bad
+    return paragraph, words[start : end + 1], split_sentences(text).index(sentence)
+
+
+def _phrase_note(state: DecksState, phrase_fi: str) -> dict | None:
+    return next(
+        (
+            note
+            for note in state.notes.values()
+            if note["kind"] == "pattern"
+            and note["deck_id"] == CHAPTER_DECK
+            and note["lemma"] == phrase_fi
+        ),
+        None,
     )
+
+
+def _phrase(paragraph: int, words: list[str], sentence: int) -> dict:
+    known = PHRASES.get(tuple(word.casefold() for word in words))
+    if known:
+        phrase_fi, translation, is_idiom = known
+    else:
+        phrase_fi, translation, is_idiom = (
+            " ".join(words),
+            "сочетание без перевода (заглушка)",
+            False,
+        )
+    ru = CHAPTER_TEXT[paragraph][1]
+    return {
+        "phrase_fi": phrase_fi,
+        "surface": " ".join(words),
+        "translation_ru": translation,
+        "is_idiom": is_idiom,
+        "sentence_ru": ru[min(sentence, len(ru) - 1)],
+        "unknown_words": [word for word in phrase_fi.split() if word.casefold() in UNKNOWN_WORDS],
+    }
+
+
+async def phrase(request: web.Request) -> web.Response:
+    state = request.app[DECKS_STATE]
+    found = _phrase_range(await _log(request))
+    if isinstance(found, web.Response):
+        return found
+    failure = LLM_MODES[state.llm_mode]
+    if failure == (503, "no_openai"):
+        return _reason(*failure)
+    await asyncio.sleep(state.llm_delay)
+    if failure is not None:
+        return _reason(*failure)
+    answer = _phrase(*found)
+    answer["in_deck"] = _phrase_note(state, answer["phrase_fi"]) is not None
+    return web.json_response(answer)
+
+
+async def phrase_cards(request: web.Request) -> web.Response:
+    state = request.app[DECKS_STATE]
+    found = _phrase_range(await _log(request))
+    if isinstance(found, web.Response):
+        return found
+    answer = _phrase(*found)
+    async with state.lock:
+        if _phrase_note(state, answer["phrase_fi"]) is not None:
+            return web.json_response({"status": "duplicate", "deck": CHAPTER_NAME})
+        paragraph, _, sentence = found
+        text = CHAPTER_TEXT[paragraph][0]
+        start, end = split_sentences(text)[sentence]
+        state.add_note(
+            _note(
+                answer["phrase_fi"],
+                answer["translation_ru"],
+                CHAPTER_DECK,
+                kind="pattern",
+                pos=None,
+                example_fi=text[start:end],
+                example_ru=answer["sentence_ru"],
+            )
+        )
+    return web.json_response({"status": "saved", "deck": CHAPTER_NAME})
+
+
+async def phrase_tts(request: web.Request) -> web.Response:
+    found = _phrase_range(await _log(request))
+    if isinstance(found, web.Response):
+        return found
+    return web.Response(body=_beep_wav(), content_type="audio/wav")
 
 
 async def set_llm(request: web.Request) -> web.Response:
@@ -545,7 +711,7 @@ async def set_llm(request: web.Request) -> web.Response:
     if mode not in LLM_MODES:
         return web.Response(status=404, text=f"modes: {', '.join(LLM_MODES)}\n")
     request.app[DECKS_STATE].llm_mode = mode
-    return web.Response(text=f"the lemma edit now answers: {mode}\n")
+    return web.Response(text=f"the lemma edit and /api/phrase now answer: {mode}\n")
 
 
 async def undelete(request: web.Request) -> web.Response:
@@ -560,6 +726,16 @@ def make_decks_stub_app(
     state = DecksState(llm_delay=llm_delay, llm_mode=llm_mode, delete_delay=delete_delay)
     state.reset()
     app[DECKS_STATE] = state
+    # The books tab lists the chapter: the way in for the phrase drag (П9).
+    app[BOOKS] = [
+        {
+            "id": "b-1",
+            "title": BOOK_TITLE,
+            "chapters": [
+                {"id": CHAPTER_ID, "number": 1, "part": None, "title": "Aamu", "status": "done"}
+            ],
+        }
+    ]
     app.router.add_get("/stub/llm/{mode}", set_llm)
     app.router.add_get("/stub/undelete", undelete)
     app.router.add_get("/api/chapters/{chapter_id}", chapter)
@@ -575,6 +751,9 @@ def make_decks_stub_app(
     app.router.add_delete("/api/notes/{note_id}", delete_note)
     app.router.add_post("/api/notes/{note_id}/move", move_note)
     app.router.add_post("/api/notes/{note_id}/tts", note_tts)
+    app.router.add_post("/api/phrase", phrase)
+    app.router.add_post("/api/phrase/cards", phrase_cards)
+    app.router.add_post("/api/phrase/tts", phrase_tts)
     return app
 
 

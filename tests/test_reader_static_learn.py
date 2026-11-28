@@ -156,7 +156,9 @@ def test_ratings():
 
 
 def test_no_swipe_code_left():
-    js = APP_JS.lower()
+    # The learning screens only: the chapter's phrase drag (П9) is pointer
+    # events, haptics and verticalSwipes on purpose.
+    js = APP_JS.split("// --- learning (П5)", 1)[1].split("// --- decks (П6)", 1)[0].lower()
     for marker in (
         "pointerdown",
         "pointermove",

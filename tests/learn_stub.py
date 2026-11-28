@@ -66,6 +66,10 @@ FAKE_TELEGRAM_JS = """\
       isVersionAtLeast() { return true; },
       // The decks' deletes (tests/decks_stub.py): the browser's own dialog.
       showConfirm(message, callback) { callback(window.confirm(message)); },
+      // The phrase drag (П9): logged, so the console shows them.
+      HapticFeedback: { selectionChanged() { console.log("haptic: selectionChanged"); } },
+      disableVerticalSwipes() { console.log("verticalSwipes: off"); },
+      enableVerticalSwipes() { console.log("verticalSwipes: on"); },
       BackButton: {
         onClick(fn) { handlers.push(fn); },
         offClick(fn) { handlers = handlers.filter((h) => h !== fn); },
@@ -81,6 +85,8 @@ CARDS = [
     {
         "id": "c-talo",
         "type": "recognition",
+        "kind": "word",
+        "phrase_span": None,
         "lemma": "talo",
         "translation_ru": "дом",
         "example_fi": "Hän lähti talosta aikaisin aamulla.",
@@ -89,6 +95,8 @@ CARDS = [
     {
         "id": "c-nahda",
         "type": "production",
+        "kind": "word",
+        "phrase_span": None,
         "lemma": "nähdä",
         "translation_ru": "видеть",
         "example_fi": "Kukaan ei nähnyt, minne hän meni.",
@@ -97,6 +105,8 @@ CARDS = [
     {
         "id": "c-talo-gen",
         "type": "inflection",
+        "kind": "word",
+        "phrase_span": None,
         "lemma": "talo",
         "translation_ru": "дом",
         "example_fi": "Talon ovi oli auki.",
@@ -108,10 +118,34 @@ CARDS = [
     {
         "id": "c-aamu",
         "type": "recognition",
+        "kind": "word",
+        "phrase_span": None,
         "lemma": "aamu",
         "translation_ru": "утро",
         "example_fi": "",
         "example_ru": "",
+    },
+    # A phrase from the book (П9): kind "pattern", phrase_span marks
+    # "piti huolta" in example_fi ([start, end) characters).
+    {
+        "id": "c-phrase",
+        "type": "recognition",
+        "kind": "pattern",
+        "lemma": "pitää huolta jostakin",
+        "translation_ru": "заботиться о ком-то",
+        "example_fi": "Hän piti huolta äidistään koko talven.",
+        "example_ru": "Всю зиму он заботился о матери.",
+        "phrase_span": [4, 15],
+    },
+    {
+        "id": "c-phrase-ru",
+        "type": "production",
+        "kind": "pattern",
+        "lemma": "pitää kiinni jostakin",
+        "translation_ru": "держаться за что-то",
+        "example_fi": "Pidä kiinni kaiteesta!",
+        "example_ru": "Держись за перила!",
+        "phrase_span": [0, 11],
     },
 ]
 DECKS = [{"id": "d-book", "name": "Покаянные дни - гл.1"}, {"id": "d-add", "name": "Мои слова"}]
@@ -132,6 +166,8 @@ class StubState:
 
 
 STATE = web.AppKey("stub_state", StubState)
+# What /api/books lists: empty here, tests/decks_stub.py puts its chapter in.
+BOOKS = web.AppKey("stub_books", list)
 
 
 def _conflict(reason: str, **extra) -> web.Response:
@@ -196,7 +232,7 @@ async def drop_session(request: web.Request) -> web.Response:
 
 
 async def books(request: web.Request) -> web.Response:
-    return web.json_response({"books": []})
+    return web.json_response({"books": request.app[BOOKS]})
 
 
 async def decks(request: web.Request) -> web.Response:
@@ -300,6 +336,7 @@ async def tts(request: web.Request) -> web.Response:
 def make_stub_app(**options) -> web.Application:
     app = web.Application(middlewares=[stub_headers])
     app[STATE] = StubState(**options)
+    app[BOOKS] = []
     app.router.add_get("/", index)
     app.router.add_get("/stub/telegram-web-app.js", telegram_js)
     app.router.add_get("/stub/drop", drop_session)
