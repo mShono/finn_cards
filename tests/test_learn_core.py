@@ -27,9 +27,8 @@ from kielikaveri.db.models import (
 )
 from kielikaveri.grammar import FORM_TASKS, CurriculumLevel
 from kielikaveri.learn_core import (
-    EMPTY_ALL_TEXT,
-    EMPTY_SIDE_TEXT,
-    NO_PRODUCTION_TEXT,
+    EMPTY_DECK_TEXT,
+    EMPTY_TEXT,
     LearnSide,
     build_queue,
     card_view,
@@ -64,11 +63,13 @@ def make_settings(**overrides) -> Settings:
     return Settings(**{**defaults, **overrides})
 
 
-def make_note(note_id: str = "note-1", user_id: int = 1, deck_id: str | None = None) -> Note:
+def make_note(
+    note_id: str = "note-1", user_id: int = 1, deck_id: str | None = None, lemma: str = "hakea"
+) -> Note:
     return Note(
         id=note_id,
         user_id=user_id,
-        lemma="hakea",
+        lemma=lemma,
         translation_ru="искать",
         example_fi="Haen töitä.",
         example_ru="Я ищу работу.",
@@ -343,7 +344,9 @@ async def test_forms_open_only_in_the_chosen_deck_and_join_its_queue(session_fac
     [
         ("fi", {"recognition", "inflection"}),
         ("ru", {"production"}),
-        ("mix", {"recognition", "production", "inflection"}),
+        # Every type, but a word's production waits for a session without
+        # its recognition (the sibling rule).
+        ("mix", {"recognition", "inflection"}),
     ],
 )
 async def test_a_side_queues_only_its_card_types(session_factory, side, expected):
@@ -392,7 +395,6 @@ async def test_the_next_session_picks_up_the_cards_the_cap_left_behind(session_f
     assert second == ["card-2", "card-3"]
 
 
-@pytest.mark.xfail(strict=True, reason="8.3: production opens only past stability 3 days")
 async def test_a_russian_session_of_a_fresh_deck_is_not_empty(session_factory):
     # A note just saved (➕ in a chapter, /add) has no cards yet: the
     # session start creates them, production along with recognition.
@@ -413,60 +415,113 @@ async def test_a_russian_session_of_a_fresh_deck_is_not_empty(session_factory):
     assert (card.type, card.note_id) == (CardType.production, "note-1")
 
 
+# --- siblings: recognition and production of one word -----------------------------
+
+
+@pytest.mark.parametrize("first", [CardType.recognition, CardType.production])
+async def test_a_mixed_session_takes_one_of_a_words_two_cards_the_earlier_one(
+    session_factory, first
+):
+    # The second would give the first one's answer away. The one due
+    # earlier stays; the other is still due and comes next session.
+    now = datetime.now(UTC)
+    other = CardType.production if first is CardType.recognition else CardType.recognition
+    await seed(
+        session_factory,
+        make_card("early", "note-1", now - timedelta(days=2), reps=1, card_type=first),
+        make_card("late", "note-1", now - timedelta(days=1), reps=1, card_type=other),
+    )
+
+    assert (await queue_of(session_factory, LearnSide.mix)).queue == ["early"]
+    await rate_all(session_factory, ["early"])
+    assert (await queue_of(session_factory, LearnSide.mix)).queue == ["late"]
+
+
+async def test_a_held_back_sibling_takes_no_place_in_the_session(session_factory):
+    now = datetime.now(UTC)
+    await seed(
+        session_factory,
+        make_card("a-rec", "note-a", now - timedelta(days=3), reps=1),
+        make_card(
+            "a-prod", "note-a", now - timedelta(days=2), reps=1, card_type=CardType.production
+        ),
+        make_card("b-rec", "note-b", now - timedelta(days=1), reps=1),
+        notes=(make_note("note-a"), make_note("note-b", lemma="puhua")),
+    )
+
+    built = await queue_of(session_factory, LearnSide.mix, session_max_cards=2)
+
+    assert built.queue == ["a-rec", "b-rec"]
+
+
+async def test_the_sibling_rule_leaves_a_words_forms_alone(session_factory):
+    now = datetime.now(UTC)
+    forms = make_card("form", "note-1", now - timedelta(days=1), card_type=CardType.inflection)
+    forms.form = "genetiivi"
+    forms.status = CardStatus.introduced
+    await seed(
+        session_factory,
+        make_card("rec", "note-1", now - timedelta(days=1), reps=1),
+        make_card("prod", "note-1", now - timedelta(days=1), reps=1, card_type=CardType.production),
+        forms,
+    )
+
+    assert (await queue_of(session_factory, LearnSide.mix)).queue == ["rec", "form"]
+    # One side at a time there is no sibling to hold back.
+    assert (await queue_of(session_factory, LearnSide.fi)).queue == ["rec", "form"]
+    assert (await queue_of(session_factory, LearnSide.ru)).queue == ["prod"]
+
+
+async def test_new_production_cards_share_the_daily_new_limit_with_recognition(
+    session_factory,
+):
+    # Production of a fresh word is a new card like its recognition: both
+    # count against the one daily_new_limit, whichever side spends it.
+    async with session_factory() as session:
+        session.add(User(id=1))
+        await session.flush()
+        session.add_all([make_note(f"note-{i}", lemma=f"sana{i}") for i in range(3)])
+        await session.commit()
+
+    await prepare(session_factory, LearnSide.fi, daily_new_limit=4)
+    finnish = (await queue_of(session_factory, LearnSide.fi, daily_new_limit=4)).queue
+    assert len(finnish) == 3
+    await rate_all(session_factory, finnish)
+
+    russian = (await queue_of(session_factory, LearnSide.ru, daily_new_limit=4)).queue
+    # 4 - 3 already met today.
+    assert len(russian) == 1
+    async with session_factory() as session:
+        assert (await session.get(Card, russian[0])).type == CardType.production
+
+
 # --- empty sessions and the end of one ----------------------------------------------
 
 
-async def test_an_empty_russian_side_explains_why_until_a_production_card_exists(
-    session_factory,
-):
-    # Production cards open only after recognition settles - early on a
-    # Russian session is empty, and that is not a bug.
-    past = datetime.now(UTC) - timedelta(days=1)
-    await seed(session_factory, make_card("rec", "note-1", past))
-
-    built = await queue_of(session_factory, LearnSide.ru)
-
-    assert (built.queue, built.no_production) == ([], True)
-    assert built.empty_text == f"{EMPTY_SIDE_TEXT}\n{NO_PRODUCTION_TEXT}"
-
-
-async def test_an_empty_russian_side_with_production_not_due_gives_no_hint(session_factory):
-    now = datetime.now(UTC)
-    await seed(
-        session_factory,
-        make_card("rec", "note-1", now - timedelta(days=1)),
-        make_card("prod", "note-1", now + timedelta(days=3), reps=1, card_type=CardType.production),
-    )
-
-    built = await queue_of(session_factory, LearnSide.ru)
-
-    assert (built.queue, built.no_production) == ([], False)
-    assert built.empty_text == EMPTY_SIDE_TEXT
-
-
-async def test_an_empty_side_does_not_claim_all_is_done(session_factory):
-    # Only the Russian side has work today - "всё выучено" would send the
-    # learner away from it.
-    now = datetime.now(UTC)
-    await seed(
-        session_factory,
-        make_card("rec", "note-1", now + timedelta(days=3), reps=1),
-        make_card("prod", "note-1", now - timedelta(days=1), reps=1, card_type=CardType.production),
-    )
-
-    built = await queue_of(session_factory, LearnSide.fi)
-
-    assert built.queue == []
-    assert built.empty_text == EMPTY_SIDE_TEXT
-
-
-async def test_an_empty_mix_session_says_everything_is_done(session_factory):
+@pytest.mark.parametrize("side", list(LearnSide))
+async def test_an_empty_session_says_all_is_done_for_today_on_any_side(session_factory, side):
+    # No side is "still closed" any more: production opens with the word.
     await seed(session_factory, make_card("rec", "note-1", datetime.now(UTC) + timedelta(days=3)))
 
-    built = await queue_of(session_factory, LearnSide.mix)
+    built = await queue_of(session_factory, side)
 
-    assert (built.queue, built.no_production) == ([], False)
-    assert built.empty_text == EMPTY_ALL_TEXT
+    assert built.queue == []
+    assert built.empty_text == EMPTY_TEXT == "Сейчас нечего повторять — на сегодня всё."
+
+
+@pytest.mark.parametrize("side", list(LearnSide))
+async def test_an_empty_session_of_one_deck_names_the_deck(session_factory, side):
+    async with session_factory() as session:
+        session.add(User(id=1))
+        await session.flush()
+        deck = await create_deck(session, 1, "Общая")
+        await session.commit()
+
+    built = await queue_of(session_factory, side, deck_id=deck.id)
+
+    assert built.queue == []
+    assert built.empty_text == EMPTY_DECK_TEXT
+    assert EMPTY_DECK_TEXT == "В этой колоде сейчас нечего повторять — на сегодня всё."
 
 
 @pytest.mark.parametrize(
@@ -485,16 +540,15 @@ def test_session_end_text(side, remaining, expected):
 # --- record_review --------------------------------------------------------------------
 
 
-async def test_a_rating_that_lifts_recognition_past_the_threshold_opens_production_at_once(
-    session_factory,
-):
-    # The production card is written in the same commit as the review that
-    # earned it, not left for the next session's sync - the deck screen
-    # counts it straight away.
+async def test_a_rating_opens_a_missing_production_card_at_once(session_factory):
+    # A note that somehow has only its recognition card (the session
+    # start's sync normally makes both) gets production in the same commit
+    # as the review, not at the next session's sync - and the rating's
+    # record names it, so an undo can take it back.
     now = datetime.now(UTC)
     card = make_card("card-A", "note-1", now, reps=3)
     card.state = CardState.review
-    card.stability = 2.0  # below the threshold until this rating lifts it
+    card.stability = 2.0
     card.difficulty = 5.0
     await seed(session_factory, card)
     async with session_factory() as session:

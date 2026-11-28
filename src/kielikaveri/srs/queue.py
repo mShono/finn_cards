@@ -45,6 +45,10 @@ _CARD_TYPE_ORDER: dict[CardType, int] = {
 }
 
 
+# The two cards of one word - see build_session_queue's sibling rule.
+_SIBLING_TYPES = frozenset({CardType.recognition, CardType.production})
+
+
 def _syllabus_order() -> tuple:
     """SQL ORDER BY terms placing a card in its note's syllabus.
 
@@ -222,31 +226,35 @@ async def build_session_queue(
     cap, not a per-deck one.
     `card_types` narrows candidates to the side the learner chose to see
     (see learn_core.LearnSide.card_types); None means every type.
+    Recognition and production of one note never go into the same session:
+    the earlier by _due_order() is taken, the other waits (still due).
     """
     new_today = await count_new_cards_today(session, user_id, now, boundary_hour)
     new_budget = max(0, daily_new_limit - new_today)
+    new_limit = min(new_budget, session_max_cards)
 
     # Reviews and new cards are fetched separately, each in a window of its
     # own. One shared window let a backlog of new cards past the daily budget
-    # fill every slot, so due reviews were never fetched at all. Neither
-    # fetch needs more rows than it could ever put into the queue.
+    # fill every slot, so due reviews were never fetched at all. Each window
+    # is wide enough for the sibling rule below: a candidate is only ever
+    # skipped for the one sibling already in the queue, and the queue holds
+    # at most session_max_cards, so that many extra rows always suffice.
     reviews = await due_cards(
         session,
         user_id,
         now,
-        limit=session_max_cards,
+        limit=2 * session_max_cards,
         deck_id=deck_id,
         reviewed_only=True,
         card_types=card_types,
     )
-    new_limit = min(new_budget, session_max_cards)
     new_cards: list[Card] = []
     if new_limit > 0:
         new_cards = await due_cards(
             session,
             user_id,
             now,
-            limit=new_limit,
+            limit=new_limit + session_max_cards,
             deck_id=deck_id,
             new_only=True,
             card_types=card_types,
@@ -256,22 +264,42 @@ async def build_session_queue(
     # Python, so the order keeps a single definition.
     candidate_ids = [card.id for card in (*reviews, *new_cards)]
     queue: list[str] = []
+    siblings_held = 0
     if candidate_ids:
-        result = await session.scalars(
-            select(Card.id)
+        rows = await session.execute(
+            select(Card.id, Card.note_id, Card.type, Card.reps)
             .join(Note, Card.note_id == Note.id)
             .where(Card.id.in_(candidate_ids))
             .order_by(*_due_order())
-            .limit(session_max_cards)
         )
-        queue = list(result.all())
+        # Siblings: recognition and production of one note never share a
+        # session (plan П8, 8.3) - in a mixed one the second would give the
+        # first one's answer away. The earlier by _due_order() stays; the
+        # other remains due and comes in a later session. Forms are not
+        # siblings of anything here.
+        word_cards: dict[str, CardType] = {}
+        new_taken = 0
+        for card_id, note_id, card_type, reps in rows:
+            if len(queue) >= session_max_cards:
+                break
+            is_new = reps == 0
+            if is_new and new_taken >= new_limit:
+                continue
+            if card_type in _SIBLING_TYPES:
+                taken = word_cards.setdefault(note_id, card_type)
+                if taken is not card_type:
+                    siblings_held += 1
+                    continue
+            queue.append(card_id)
+            new_taken += is_new
 
     logger.debug(
-        "event=learn.queue_built reviews=%d new=%d queue=%d new_budget=%d",
+        "event=learn.queue_built reviews=%d new=%d queue=%d new_budget=%d siblings_held=%d",
         len(reviews),
         len(new_cards),
         len(queue),
         new_budget,
+        siblings_held,
     )
     return queue
 

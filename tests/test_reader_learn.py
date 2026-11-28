@@ -26,7 +26,7 @@ from test_reader_tts import WAV, FakeTTS
 
 from kielikaveri.db.models import Card, CardState, CardType, Deck, Note, NoteKind, Review
 from kielikaveri.grammar import FORM_TASKS
-from kielikaveri.learn_core import EMPTY_ALL_TEXT, NO_PRODUCTION_TEXT, record_review
+from kielikaveri.learn_core import EMPTY_DECK_TEXT, EMPTY_TEXT, record_review
 from kielikaveri.reader.app import LEARN_SESSIONS, LOOKUP_CLIENT, TTS_CLIENT, WARMUP, make_app
 from kielikaveri.srs.scheduler import Rating
 
@@ -235,20 +235,22 @@ async def test_a_form_without_a_task_shows_the_lemma_on_both_sides(client, sessi
     assert body["card"]["form_label"] is None
 
 
-async def test_start_with_nothing_due_is_empty(client, session_factory):
-    assert await start(client) == {"state": "empty", "text": EMPTY_ALL_TEXT}
+@pytest.mark.parametrize("side", ["fi", "ru", "mix"])
+async def test_start_with_nothing_due_is_empty(client, session_factory, side):
+    assert await start(client, side=side) == {"state": "empty", "text": EMPTY_TEXT}
+    assert EMPTY_TEXT == "Сейчас нечего повторять — на сегодня всё."
 
 
-async def test_russian_side_says_it_is_still_closed(client, session_factory):
-    await add_words(session_factory, 1)
+@pytest.mark.parametrize("side", ["fi", "ru", "mix"])
+async def test_an_empty_deck_says_so(client, session_factory, side):
+    deck = await add_deck(session_factory)
 
-    body = await start(client, side="ru")
+    body = await start(client, side=side, deck_id=deck)
 
-    assert body["state"] == "empty"
-    assert NO_PRODUCTION_TEXT in body["text"]
+    assert body == {"state": "empty", "text": EMPTY_DECK_TEXT}
+    assert EMPTY_DECK_TEXT == "В этой колоде сейчас нечего повторять — на сегодня всё."
 
 
-@pytest.mark.xfail(strict=True, reason="8.3: production opens only past stability 3 days")
 async def test_russian_side_of_a_fresh_chapter_deck_is_not_empty(client, session_factory):
     # ➕ in a chapter saves the note without cards; the session start makes
     # them (sync_user_card_types). The Russian side must have work from the
@@ -456,7 +458,8 @@ async def test_without_a_session_it_is_gone(client, session_factory):
 async def test_an_empty_start_ends_the_old_session(client, session_factory):
     [card] = await add_words(session_factory, 1)
     old = (await start(client))["session"]
-    assert (await start(client, side="ru"))["state"] == "empty"
+    empty_deck = await add_deck(session_factory, name="Tyhjä")
+    assert (await start(client, side="ru", deck_id=empty_deck))["state"] == "empty"
     assert await (await rate(client, old, card)).json() == {"reason": "session_gone"}
 
 
@@ -646,29 +649,38 @@ async def test_undo_refuses_when_a_newer_review_exists(client, session_factory):
     assert len(await review_rows(session_factory)) == 2
 
 
-async def test_undo_deletes_the_production_card_that_rating_opened(client, session_factory):
+async def test_undo_keeps_the_production_card_the_session_start_made(client, session_factory):
+    # Production opens with the word at the session start (sync), not by a
+    # rating - undoing a rating must not take it away.
     deck = await add_deck(session_factory)
     note = await add_note(session_factory, deck, "n")
-    # Known well enough to be close to the production threshold (3 days).
-    card = await add_card(
-        session_factory,
-        "rec",
-        note,
-        state=CardState.review,
-        stability=2.5,
-        difficulty=5.0,
-        reps=3,
-        due=PAST,
-    )
-    async with session_factory() as db:
-        db.add(Review(card_id=card, user_id=OWNER, rating=3, reviewed_at=NOW - timedelta(days=4)))
-        await db.commit()
+    card = await add_card(session_factory, "rec", note)
     session = (await start(client, side="fi"))["session"]
+    async with session_factory() as db:
+        production = await db.scalar(select(Card.id).where(Card.type == CardType.production))
+    assert production is not None
+
+    assert (await rate(client, session, card, 4)).status == 200
+    assert (await post(client, "undo", {"session": session})).status == 200
+
+    async with session_factory() as db:
+        assert await db.get(Card, production) is not None
+
+
+async def test_undo_deletes_a_card_that_rating_opened(client, session_factory):
+    # A rating still opens what its note lacks (ensure_card_types) - here a
+    # production card gone since the start - and an undo takes it back.
+    deck = await add_deck(session_factory)
+    note = await add_note(session_factory, deck, "n")
+    card = await add_card(session_factory, "rec", note)
+    session = (await start(client, side="fi"))["session"]
+    async with session_factory() as db:
+        await db.execute(delete(Card).where(Card.type == CardType.production))
+        await db.commit()
 
     assert (await rate(client, session, card, 4)).status == 200
     async with session_factory() as db:
-        production = await db.scalar(select(Card).where(Card.type == CardType.production))
-    assert production is not None
+        assert await db.scalar(select(Card).where(Card.type == CardType.production)) is not None
 
     assert (await post(client, "undo", {"session": session})).status == 200
     async with session_factory() as db:
@@ -921,8 +933,12 @@ async def test_an_empty_start_is_logged_without_card_text(client, session_factor
     caplog.set_level(logging.DEBUG)
     logging.getLogger("aiosqlite").setLevel(logging.INFO)
     deck = await add_deck(session_factory)
-    # Words exist, so their text could leak - the Russian side just has none yet.
-    await add_words(session_factory, 2, deck_id=deck)
+    # Words exist, so their text could leak - none of them is due yet.
+    later = NOW + timedelta(days=3)
+    for i, card in enumerate(await add_words(session_factory, 2, deck_id=deck, due=later)):
+        async with session_factory() as db:
+            note_id = (await db.get(Card, card)).note_id
+        await add_card(session_factory, f"prod{i}", note_id, type=CardType.production, due=later)
 
     assert (await start(client, side="ru", deck_id=deck))["state"] == "empty"
 
