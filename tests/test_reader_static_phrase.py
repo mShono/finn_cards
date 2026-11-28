@@ -109,7 +109,7 @@ def test_range_is_capped_by_words_and_sentence():
 
 def test_a_released_press_is_not_a_tap():
     text = _function("textBlock")
-    assert "if (gesture.swallowsClick()) return;" in text
+    assert "if (gesture.swallowsClick()) {" in text
     finish = _function("phraseGesture").split("const finish", 1)[1].split("\n  };", 1)[0]
     assert "verticalSwipes(true)" in finish
     assert "onPhrase(done.p, done.start, done.end)" in finish
@@ -300,3 +300,36 @@ async def test_stub_phrase_contract():
         await client.get("/stub/llm/no_openai")
         response = await client.post("/api/phrase", json=_address(2, 1, 2), headers=AUTH)
         assert (response.status, await response.json()) == (503, {"reason": "no_openai"})
+
+
+# --- review fixes -------------------------------------------------------------
+
+
+def test_phrase_button_click_does_not_close_the_popup():
+    # "⟷ Выражение" replaces the popup's content: the clicked button is
+    # detached, so the document's handler must not see it as outside.
+    render = _function("renderLookup")
+    button = render.split('phrase.addEventListener("click"', 1)[1].split("});", 1)[0]
+    assert "event.stopPropagation();" in button and "startPhrasePick(address)" in button
+    outside = APP_JS.split('document.addEventListener("click"', 1)[1].split("});", 1)[0]
+    assert "!event.target.isConnected" in outside
+    assert outside.index("isConnected") < outside.index("closePopup()")
+
+
+def test_released_drag_click_does_not_close_the_popup():
+    # A mouse let go on another word clicks their common <p>; let go outside
+    # the text, something further up: neither is a tap outside the popup.
+    text = _function("textBlock")
+    assert "if (gesture.swallowsClick()) {\n      event.stopPropagation();" in text
+    outside = APP_JS.split('document.addEventListener("click"', 1)[1].split("});", 1)[0]
+    assert "Date.now() < gestureClickUntil" in outside
+    assert "gestureClickUntil = Date.now() + 400;" in _function("phraseGesture")
+
+
+def test_pattern_back_does_not_repeat_the_context():
+    text = _function("cardText")
+    assert 'contextField: "example_ru"' in text and 'contextField: "example_fi"' in text
+
+
+def test_word_screen_knows_the_kind():
+    assert 'note.kind !== "pattern"' in _function("renderNote")

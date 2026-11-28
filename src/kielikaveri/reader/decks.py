@@ -33,7 +33,7 @@ from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from kielikaveri import decks_core
-from kielikaveri.db.models import Card, Deck, Note
+from kielikaveri.db.models import Card, Deck, Note, NoteKind
 from kielikaveri.decks_core import ChapterRef, DuplicateNoteError
 from kielikaveri.grammar import FORM_TASKS
 from kielikaveri.ingest import LLMNeededError, resolve_note_forms
@@ -140,6 +140,8 @@ async def _note_json(db: AsyncSession, user_id: int, note_id: str) -> dict:
         }
     return {
         "id": note.id,
+        # "word" or "pattern" (a phrase from the book, П9: no forms).
+        "kind": NoteKind(note.kind).value,
         "lemma": note.lemma,
         "pos": note.pos,
         "translation_ru": note.translation_ru,

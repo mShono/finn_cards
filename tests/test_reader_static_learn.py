@@ -98,8 +98,9 @@ def test_card_text_goes_through_text_content_only():
 
 def test_empty_examples_are_hidden():
     body = _function("showCard")
-    assert "if (card.example_fi) back.append(" in body
-    assert "if (card.example_ru) back.append(" in body
+    # Not repeated on the back when the front showed it as context (П9).
+    assert 'if (card.example_fi && text.contextField !== "example_fi") {' in body
+    assert 'if (card.example_ru && text.contextField !== "example_ru") {' in body
     # 🔊 speaks example_fi: no example, no button.
     assert "if (card.example_fi) {" in body
 

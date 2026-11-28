@@ -340,6 +340,7 @@ def _deck_ref(state: DecksState, note: dict, *, chapter: bool) -> dict | None:
 def _note_detail(state: DecksState, note: dict) -> dict:
     return {
         "id": note["id"],
+        "kind": note["kind"],
         "lemma": note["lemma"],
         "pos": note["pos"],
         "translation_ru": note["translation_ru"],

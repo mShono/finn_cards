@@ -235,7 +235,10 @@ function textBlock(chapter) {
     (span) => openWord(chapter.id, span));
   text.addEventListener("click", (event) => {
     // The click a long press sends on release is not a tap.
-    if (gesture.swallowsClick()) return;
+    if (gesture.swallowsClick()) {
+      event.stopPropagation();
+      return;
+    }
     const word = event.target.closest("span.w");
     if (!word) return;
     if (phrasePick) pickPhraseEnd(chapter.id, sentences, word);
@@ -385,7 +388,12 @@ function renderLookup(data, address) {
   // П9's fallback for a phone where the drag does not work: this word, then
   // a tap on the phrase's last word.
   const phrase = el("button", { class: "phrase-start secondary", type: "button" }, "⟷ Выражение");
-  phrase.addEventListener("click", () => startPhrasePick(address));
+  phrase.addEventListener("click", (event) => {
+    // The button leaves the popup at once: the document's click must not
+    // take it for a tap outside and close the pick.
+    event.stopPropagation();
+    startPhrasePick(address);
+  });
   nodes.push(el("div", { class: "actions" }, speak, add, phrase), speakError, addError);
   popup.replaceChildren(...nodes);
   keepVisible(current.span);
@@ -541,8 +549,13 @@ function keepVisible(span) {
 }
 
 // A tap outside the popup (and not on another word) closes it.
+// A target already detached (a popup button that replaced the popup's
+// content, e.g. "⟷ Выражение") was inside the popup too. The click a
+// released long press sends (a mouse let go on another word or outside the
+// text lands on a common ancestor) is not a tap either.
 document.addEventListener("click", (event) => {
   if (popup.hidden) return;
+  if (!event.target.isConnected || Date.now() < gestureClickUntil) return;
   if (popup.contains(event.target) || event.target.closest("span.w")) return;
   closePopup();
 });
@@ -555,6 +568,8 @@ document.addEventListener("click", (event) => {
 // tap; the server cuts the words and checks the range itself.
 
 const LONG_PRESS_MS = 350;
+// Until when a click is the tail of a released long press, not a tap.
+let gestureClickUntil = 0;
 const MOVE_SLOP_PX = 10;
 const PHRASE_MAX_WORDS = 4;
 const PHRASE_PICK_TEXT = "Тапни последнее слово выражения.";
@@ -648,7 +663,6 @@ function verticalSwipes(enabled) {
 function phraseGesture(text, sentences, onPhrase, onWord) {
   let press = null; // {span, x, y, timer}
   let selection = null; // {p, words, anchor, start, end}
-  let swallowUntil = 0;
 
   const mark = () => {
     selection.words.forEach((word, i) =>
@@ -702,7 +716,7 @@ function phraseGesture(text, sentences, onPhrase, onWord) {
     for (const word of done.words) word.classList.remove("sel");
     verticalSwipes(true);
     // The click a released press may still send is not a tap.
-    swallowUntil = Date.now() + 400;
+    gestureClickUntil = Date.now() + 400;
     debugNote(`select off ${done.start}-${done.end}${cancelled ? " cancelled" : ""}`);
     if (cancelled) return true;
     if (done.end > done.start) onPhrase(done.p, done.start, done.end);
@@ -756,7 +770,7 @@ function phraseGesture(text, sentences, onPhrase, onWord) {
     window.addEventListener("pointercancel", onCancel);
   });
 
-  return { swallowsClick: () => Date.now() < swallowUntil };
+  return { swallowsClick: () => Date.now() < gestureClickUntil };
 }
 
 // "⟷ Выражение": the popup's word is the first, the next tapped word the
@@ -1062,10 +1076,11 @@ function cardText(card) {
   if (card.kind === "pattern") {
     if (card.type === "production") {
       return { flag: "🇷🇺", front: card.translation_ru, frontLang: "ru", answer: card.lemma, answerLang: "fi",
-        context: card.example_ru ? () => el("p", { class: "example muted" }, card.example_ru) : null };
+        context: card.example_ru ? () => el("p", { class: "example muted" }, card.example_ru) : null,
+        contextField: "example_ru" };
     }
     return { flag: "🇫🇮", front: card.lemma, frontLang: "fi", answer: card.translation_ru, answerLang: "ru",
-      context: card.example_fi ? () => phraseExample(card) : null };
+      context: card.example_fi ? () => phraseExample(card) : null, contextField: "example_fi" };
   }
   if (card.type === "production") {
     return { flag: "🇷🇺", front: card.translation_ru, frontLang: "ru", answer: card.lemma, answerLang: "fi" };
@@ -1126,9 +1141,15 @@ function showCard(data) {
     el("p", { class: "muted small", lang: text.frontLang }, text.front),
     el("p", { class: "answer", lang: text.answerLang }, text.answer),
     text.label ? el("p", { class: "muted small", lang: "fi" }, text.label) : null);
-  // A phrase's sentence has the phrase marked (П9).
-  if (card.example_fi) back.append(card.kind === "pattern" ? phraseExample(card) : el("p", { class: "example", lang: "fi" }, card.example_fi));
-  if (card.example_ru) back.append(el("p", { class: "example muted" }, card.example_ru));
+  // A phrase's sentence has the phrase marked (П9). The sentence the front
+  // already showed as context is not repeated: a phrase's (or an /add
+  // construction's) back is the answer and the other side's sentence.
+  if (card.example_fi && text.contextField !== "example_fi") {
+    back.append(card.kind === "pattern" ? phraseExample(card) : el("p", { class: "example", lang: "fi" }, card.example_fi));
+  }
+  if (card.example_ru && text.contextField !== "example_ru") {
+    back.append(el("p", { class: "example muted" }, card.example_ru));
+  }
   const speakError = el("p", { class: "muted small" });
   if (card.example_fi) {
     const speak = el("button", { class: "speak", type: "button", "aria-label": "Произнести пример" }, "🔊");
