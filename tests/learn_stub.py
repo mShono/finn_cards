@@ -247,7 +247,9 @@ async def start(request: web.Request) -> web.Response:
     if body.get("side") not in ("fi", "ru", "mix"):
         return web.json_response({"reason": "bad_request"}, status=400)
     if state.empty:
-        return web.json_response({"state": "empty", "text": "Сейчас нечего повторять."})
+        return web.json_response(
+            {"state": "empty", "text": "Сейчас нечего повторять — на сегодня всё."}
+        )
     state.session = uuid.uuid4().hex
     state.queue = list(range(len(CARDS)))
     state.done = 0

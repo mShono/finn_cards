@@ -543,7 +543,8 @@ async def test_a_pattern_gets_no_inflection_cards(client, book, session_factory)
         await sync_user_card_types(session, OWNER, now)
         await session.commit()
         cards = (await session.scalars(select(Card))).all()
-        assert [c.type for c in cards] == [CardType.recognition]
+        # Recognition and, since 8.3, production right away; no inflection.
+        assert sorted(c.type for c in cards) == sorted([CardType.recognition, CardType.production])
         # Even a pattern with verified forms (never made so, but a guard):
         # no forms to quiz.
         note = (await session.scalars(select(Note))).one()
@@ -565,7 +566,7 @@ async def test_card_view_gives_kind_and_phrase_span(client, book, session_factor
     async with session_factory() as session:
         await sync_user_card_types(session, OWNER, datetime.now(UTC))
         await session.commit()
-        card = (await session.scalars(select(Card))).one()
+        card = (await session.scalars(select(Card).where(Card.type == CardType.recognition))).one()
         note = await session.get(Note, card.note_id)
 
     body = card_view(card, note).as_json()
