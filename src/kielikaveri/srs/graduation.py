@@ -1,9 +1,13 @@
 """Gradual opening of card types per note (see plans/.../kielikaveri-bot.md, 3.3).
 
-recognition opens immediately, production once recognition's interval
-(stability) crosses a threshold, inflection once the note's principal_forms
-are FST-verified - and there it is one card per form, not one per note, so
-each form carries its own FSRS schedule.
+recognition and production open immediately, together (plan
+2026-11-20-kirjakaveri-reader, П8 8.3: a stability threshold on recognition
+left the Russian side of a fresh deck empty; FSRS schedules each card on its
+own, so it never needed one). Both are new cards and share
+build_session_queue's `daily_new_limit`, and build_session_queue keeps the
+two of one note out of the same session. inflection opens once the note's
+principal_forms are FST-verified - and there it is one card per form, not
+one per note, so each form carries its own FSRS schedule.
 
 Creating a dozen inflection cards at once does not flood a session: they
 are created `not_introduced`, and srs/curriculum.py opens them a few per
@@ -21,8 +25,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from kielikaveri.db.models import Card, CardStatus, CardType, Note, NoteKind, Review
 from kielikaveri.grammar import FORM_TASKS
-
-PRODUCTION_STABILITY_THRESHOLD_DAYS = 3.0
 
 
 async def cards_by_note(
@@ -72,37 +74,22 @@ async def ensure_card_types(
     by_type = {card.type: card for card in existing}
     created: list[Card] = []
 
-    if CardType.recognition not in by_type:
+    for card_type in (CardType.recognition, CardType.production):
+        if card_type in by_type:
+            continue
+        # One card per note each, opened at once - no need to route them
+        # through the curriculum's form budget.
         card = Card(
             note_id=note.id,
             user_id=note.user_id,
-            type=CardType.recognition,
+            type=card_type,
             due=now,
             status=CardStatus.introduced,
             introduced_at=now,
         )
         session.add(card)
         created.append(card)
-        by_type[CardType.recognition] = card
-
-    recognition = by_type.get(CardType.recognition)
-    if (
-        CardType.production not in by_type
-        and recognition is not None
-        and (recognition.stability or 0.0) >= PRODUCTION_STABILITY_THRESHOLD_DAYS
-    ):
-        # One card per note, opened by a condition of its own - no need to
-        # route it through the curriculum's form budget.
-        card = Card(
-            note_id=note.id,
-            user_id=note.user_id,
-            type=CardType.production,
-            due=now,
-            status=CardStatus.introduced,
-            introduced_at=now,
-        )
-        session.add(card)
-        created.append(card)
+        by_type[card_type] = card
 
     # A pattern (a construction, a reader phrase) has no forms to quiz.
     if note.kind == NoteKind.word and note.meta.get("forms_verified") is True:
