@@ -8,11 +8,14 @@ a note queue on one lock per note, renaming and deleting a deck on one per
 deck (KeyedLocks), and the loser of a double 🗑 finds the note gone - 404,
 which the client shows as "already deleted".
 
-A new lemma needs its forms again (ingest.resolve_note_forms, an LLM call
-for some words): it goes through the reader's client and breaker, not the
-bot's, and a failure changes nothing - unlike ✍️ Слово in the bot, which
+A new lemma needs its forms again (ingest.resolve_note_forms). The FST
+first: when it settles them alone (one part of speech, no form with
+several candidates) the lemma is saved with no OpenAI call and no key
+needed (plan П8, 8.5.2). Only a choice goes to the LLM - through the
+reader's client and breaker, not the bot's - and then no key is 503
+no_openai and a failure changes nothing, unlike ✍️ Слово in the bot, which
 saves the lemma without forms. A pattern or a word with no part of speech
-needs no LLM, nor a key.
+needs no forms at all.
 
 Logs: event=decks.* source=reader, with ids and numbers - never a lemma, a
 translation or a deck's name (that is the user's text too). The lemma's
@@ -32,7 +35,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from kielikaveri import decks_core
 from kielikaveri.db.models import Card, Deck, Note
 from kielikaveri.decks_core import ChapterRef, DuplicateNoteError
-from kielikaveri.ingest import resolve_note_forms
+from kielikaveri.grammar import FORM_TASKS
+from kielikaveri.ingest import LLMNeededError, resolve_note_forms
 from kielikaveri.llm.breaker import CallBreaker
 from kielikaveri.reader.lookup import KeyedLocks, _book_text_in_flight
 
@@ -106,9 +110,13 @@ async def _deck_json(db: AsyncSession, user_id: int, deck: Deck, now: datetime) 
 
 
 def _card_json(card: Card) -> dict:
+    # The form's name as learning shows it (learn_core.card_view); None for
+    # a word card and for a form with no FORM_TASKS entry.
+    task = FORM_TASKS.get(card.form) if card.form is not None else None
     return {
         "type": card.type.value,
         "form": card.form,
+        "form_label": task.label if task is not None else None,
         "status": card.status.value,
         "state": card.state.value,
         "due": card.due.isoformat(),
@@ -288,8 +296,9 @@ async def set_lemma(
 ) -> dict:
     """✍️ Слово: the new lemma, its forms again, the inflection cards to
     match. Raises NotFoundError, ConflictError("duplicate"), NoOpenAIError
-    and what resolve_note_forms raises (CircuitOpenError, OpenAI's errors) -
-    the note is left as it was on all of them."""
+    (the LLM is needed, there is no key) and what resolve_note_forms raises
+    (CircuitOpenError, OpenAI's errors) - the note is left as it was on all
+    of them."""
     flag = _book_text_in_flight.set(True)
     try:
         async with locks.hold(_note_key(note_id)):
@@ -327,17 +336,20 @@ async def _set_lemma(
 
     resolved = None
     if decks_core.needs_forms(current):
-        if not has_key:
-            raise NoOpenAIError
-        resolved, _usage = await resolve_note_forms(
-            client,
-            breaker,
-            model,
-            new_lemma,
-            current.pos,
-            datetime.now(UTC),
-            context=current.example_fi,
-        )
+        try:
+            # No key - no client: the FST alone may still settle the forms,
+            # and only a choice it leaves needs one (LLMNeededError).
+            resolved, _usage = await resolve_note_forms(
+                client if has_key else None,
+                breaker,
+                model,
+                new_lemma,
+                current.pos,
+                datetime.now(UTC),
+                context=current.example_fi,
+            )
+        except LLMNeededError:
+            raise NoOpenAIError from None
 
     async with session_factory() as db:
         try:

@@ -132,6 +132,7 @@ def _cards(
         {
             "type": "recognition",
             "form": None,
+            "form_label": None,
             "status": "introduced",
             "state": "review" if reviewed else "learning",
             "due": _iso(timedelta(days=7) if reviewed else timedelta(hours=-1)),
@@ -141,6 +142,7 @@ def _cards(
         {
             "type": "production",
             "form": None,
+            "form_label": None,
             "status": "introduced",
             "state": "learning",
             "due": _iso(timedelta(hours=-2)),
@@ -149,18 +151,20 @@ def _cards(
         },
     ]
     for i, key in enumerate(forms or {}):
-        card = {
-            "type": "inflection",
-            "form": key,
-            "status": "introduced" if i == 0 else "not_introduced",
-            "state": "learning",
-            "due": _iso(timedelta(days=400 if i == 0 else 0)),
-            "reps": 1 if i == 0 else 0,
-            "lapses": 0,
-        }
-        if labels:
-            card["form_label"] = FORM_TASKS[key].label
-        cards.append(card)
+        cards.append(
+            {
+                "type": "inflection",
+                "form": key,
+                # As GET /api/notes/{id}: FORM_TASKS' label, None without one
+                # (`labels=False` shows the frontend's fallback to the key).
+                "form_label": FORM_TASKS[key].label if labels and key in FORM_TASKS else None,
+                "status": "introduced" if i == 0 else "not_introduced",
+                "state": "learning",
+                "due": _iso(timedelta(days=400 if i == 0 else 0)),
+                "reps": 1 if i == 0 else 0,
+                "lapses": 0,
+            }
+        )
     return cards
 
 

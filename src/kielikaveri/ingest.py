@@ -116,6 +116,20 @@ class ResolvedLemma:
     in_dictionary: bool
 
 
+class LLMNeededError(Exception):
+    """The FST left a choice only the LLM can make (several parts of speech,
+    several candidates for a form), and the caller passed no client - so
+    nothing was decided. A caller without an OpenAI key passes client=None
+    and gets its forms whenever the FST alone settles them."""
+
+
+def _llm(client: AsyncOpenAI | None, op: str) -> AsyncOpenAI:
+    if client is None:
+        logger.info("event=llm.needed_no_client op=%s", op)
+        raise LLMNeededError(op)
+    return client
+
+
 def _load_note_schema() -> dict:
     return json.loads(SCHEMA_PATH.read_text())
 
@@ -481,7 +495,7 @@ async def choose_pos(
 
 
 async def resolve_note_pos(
-    client: AsyncOpenAI,
+    client: AsyncOpenAI | None,
     breaker: CallBreaker,
     model: str,
     lemma: str,
@@ -510,6 +524,8 @@ async def resolve_note_pos(
     * the answer is outside the set and the set holds several - "hakea" is
       both a real verb and a real noun, and only the sentence says which -
       so ask the LLM again, constrained to the FST's set (choose_pos()).
+
+    `client` None: only the last case needs it - it raises LLMNeededError.
     """
     if pos is None:
         return None, None
@@ -537,7 +553,9 @@ async def resolve_note_pos(
         pos,
         ",".join(sorted(allowed)),
     )
-    chosen, usage = await choose_pos(client, breaker, model, lemma, sorted(allowed), context, now)
+    chosen, usage = await choose_pos(
+        _llm(client, "choose_pos"), breaker, model, lemma, sorted(allowed), context, now
+    )
     if chosen not in allowed:
         # The strict enum should make this unreachable; if it ever happens,
         # fall back to the LLM's original answer rather than to an arbitrary
@@ -574,7 +592,7 @@ def _add_usage(first: TokenUsage | None, second: TokenUsage | None) -> TokenUsag
 
 
 async def resolve_note_forms(
-    client: AsyncOpenAI,
+    client: AsyncOpenAI | None,
     breaker: CallBreaker,
     model: str,
     lemma: str,
@@ -600,6 +618,11 @@ async def resolve_note_forms(
     strict_schema._make_strict() drops (no strict-mode equivalent), so pos
     is nullable there regardless of kind. Treat both as "FST has nothing"
     rather than letting the ValueError crash the /add confirmation handler.
+
+    `client` None: the forms come from the FST alone when it settles them
+    (one part of speech, no form with several candidates); a choice the LLM
+    would make raises LLMNeededError instead, nothing decided. /add always
+    passes its client and behaves as it always did.
     """
     pos, usage = await resolve_note_pos(client, breaker, model, lemma, pos, context, now)
     try:
@@ -630,7 +653,13 @@ async def resolve_note_forms(
             list(result.ambiguous),
         )
         chosen, forms_usage = await resolve_ambiguous_forms(
-            client, breaker, model, lemma, pos, result.ambiguous, now
+            _llm(client, "resolve_ambiguous_forms"),
+            breaker,
+            model,
+            lemma,
+            pos,
+            result.ambiguous,
+            now,
         )
         usage = _add_usage(usage, forms_usage)
         # The strict enum should make an answer outside the FST candidates

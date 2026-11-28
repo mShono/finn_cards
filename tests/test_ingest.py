@@ -10,6 +10,7 @@ from conftest import add_users, log_fields
 from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import Note, NoteKind
 from kielikaveri.ingest import (
+    LLMNeededError,
     ResolvedLemma,
     TokenUsage,
     _capitalized_mid_sentence,
@@ -336,6 +337,34 @@ async def test_resolve_note_forms_asks_the_llm_only_for_the_ambiguous_form():
     )  # untouched FST form survives the merge
     assert usage is not None
     client.responses.create.assert_called_once()
+
+
+async def test_resolve_note_forms_without_a_client_settles_what_the_fst_settles():
+    # The reader's lemma edit with no OpenAI key (plan П8, 8.5.2).
+    resolved, usage = await resolve_note_forms(
+        None, make_breaker(), "gpt-5.6-terra", "hakea", "verbi", NOW
+    )
+
+    assert (resolved.forms_source, resolved.forms_verified) == ("fst", True)
+    assert resolved.principal_forms["preesens_1s"] == "haen"
+    assert usage is None
+
+
+@pytest.mark.parametrize(
+    ("lemma", "pos"),
+    [
+        ("hammas", "substantiivi"),  # several plural genitives
+        ("hakea", "adverbi"),  # verb or noun - only the sentence says
+    ],
+)
+async def test_resolve_note_forms_without_a_client_refuses_a_choice(lemma, pos):
+    breaker = CallBreaker(max_calls=1, window=timedelta(minutes=10))
+
+    with pytest.raises(LLMNeededError):
+        await resolve_note_forms(None, breaker, "gpt-5.6-terra", lemma, pos, NOW)
+
+    # Nothing was spent: the breaker still allows its one call.
+    breaker.check(NOW)
 
 
 @pytest.mark.parametrize(

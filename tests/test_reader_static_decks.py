@@ -410,8 +410,8 @@ async def test_stub_note_detail_move_edit_delete():
             "cards",
         }
         assert note["deck"]["chapter"]["id"] == CHAPTER_ID
-        card_keys = {"type", "form", "status", "state", "due", "reps", "lapses"}
-        assert all(card.keys() - {"form_label"} == card_keys for card in note["cards"])
+        card_keys = {"type", "form", "form_label", "status", "state", "due", "reps", "lapses"}
+        assert all(card.keys() == card_keys for card in note["cards"])
         labelled = [card for card in note["cards"] if card["type"] == "inflection"]
         assert labelled and all(card["form_label"] for card in labelled)
         assert {card["status"] for card in note["cards"]} == {"introduced", "not_introduced"}
