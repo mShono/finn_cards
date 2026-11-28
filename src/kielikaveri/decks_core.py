@@ -3,8 +3,9 @@
 (bot/decks.py, bot/edit.py, bot/add.py's delete_confirm) runs on top of it,
 and the reader's deck screens (reader/decks.py) do too.
 
-No aiogram or HTTP here and no UI text. The LLM call of a lemma edit
-(ingest.resolve_note_forms) stays with the caller: the bot and the reader
+No aiogram or HTTP here and no UI text. The forms of a lemma edit
+(ingest.resolve_note_forms - the FST, the LLM for a choice) stay with the
+caller: the bot and the reader
 each have their own client and breaker, and their own answer when it
 fails. This module settles the lemma, finds a clash, and saves.
 
@@ -169,8 +170,9 @@ def settle_lemma(note: Note, raw_value: str) -> str:
 
 
 def needs_forms(note: Note) -> bool:
-    """Whether a new lemma needs its forms again (resolve_note_forms, an
-    LLM call). A pattern or a word with no part of speech has none."""
+    """Whether a new lemma needs its forms again (resolve_note_forms: the
+    FST, and the LLM only for a choice the FST leaves). A pattern or a word
+    with no part of speech has none."""
     return note.kind == NoteKind.word and note.pos is not None
 
 

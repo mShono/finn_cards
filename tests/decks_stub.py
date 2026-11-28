@@ -42,6 +42,8 @@ from itertools import count
 from aiohttp import web
 from learn_stub import _beep_wav, make_stub_app
 
+from kielikaveri.grammar import FORM_TASKS
+
 DECK_NAME_MAX = 64
 SEARCH_MAX = 50
 PAGE_DEFAULT = 50
@@ -76,6 +78,7 @@ def _cards(pos: str | None, forms: dict | None, *, reviewed: bool) -> list[dict]
         {
             "type": "recognition",
             "form": None,
+            "form_label": None,
             "status": "introduced",
             "state": "review" if reviewed else "learning",
             "due": _iso(timedelta(days=7) if reviewed else timedelta(hours=-1)),
@@ -85,6 +88,7 @@ def _cards(pos: str | None, forms: dict | None, *, reviewed: bool) -> list[dict]
         {
             "type": "production",
             "form": None,
+            "form_label": None,
             "status": "introduced",
             "state": "learning",
             "due": _iso(timedelta(hours=-2)),
@@ -97,6 +101,8 @@ def _cards(pos: str | None, forms: dict | None, *, reviewed: bool) -> list[dict]
             {
                 "type": "inflection",
                 "form": key,
+                # As GET /api/notes/{id}: FORM_TASKS' label, None without one.
+                "form_label": FORM_TASKS[key].label if key in FORM_TASKS else None,
                 "status": "introduced" if i == 0 else "not_introduced",
                 "state": "learning",
                 "due": _iso(timedelta(days=400 if i == 0 else 0)),
