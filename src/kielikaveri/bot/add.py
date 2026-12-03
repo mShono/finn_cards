@@ -288,7 +288,7 @@ async def _handle_chat_turn(
             logger.exception("ingest.check_and_suggest failed")
             await message.answer(
                 "OpenAI сейчас недоступен - попробуй позже. "
-                "Учить карточки (📚 Учить) при этом можно как обычно."
+                "Учить карточки (📱 Приложение → 📚 Учить) при этом можно как обычно."
             )
             return
 

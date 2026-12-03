@@ -15,7 +15,7 @@ from kielikaveri.bot.books import router as books_router
 from kielikaveri.bot.books import send_chapter_event
 from kielikaveri.bot.decks import DeckStates
 from kielikaveri.bot.edit import CANCEL_WORDS, EditStates
-from kielikaveri.bot.handlers import MAIN_KEYBOARD, router
+from kielikaveri.bot.handlers import APP_BUTTON_TEXT, MAIN_KEYBOARD, OLD_MENU_TEXTS, router
 from kielikaveri.bot.middleware import (
     InputEscapeMiddleware,
     RequestLoggingMiddleware,
@@ -31,17 +31,14 @@ from kielikaveri.logging_config import setup_logging
 from kielikaveri.reader.app import make_app
 from kielikaveri.translate.worker import Translator
 
-# Shown behind Telegram's "/" menu button. Kept short - the persistent
-# keyboard (bot/handlers.py's MAIN_KEYBOARD) is the primary way in; /read is
-# the reader's entry point (see bot/handlers.py's read). No /learn: learning
-# lives in the Mini App, reached by the 📚 button (bot/handlers.py's learn_entry).
-# /decks stays: it hands out the reader's decks button (decks_entry), and the
-# menu is where it's found. No /delete: words are deleted in the reader's
-# search (a typed /delete still points there - delete_entry).
+# Shown behind Telegram's "/" menu button (plan 2026-11-20-kirjakaveri-reader,
+# П8/8.1): only the app, /add and /help. /app opens the Mini App - books,
+# learning, decks (bot/handlers.py's app_entry). /read, /learn, /decks and
+# /delete are out of the menu, but typed by hand they still answer with a
+# button to their own screen (read, learn_entry, decks_entry, delete_entry).
 BOT_COMMANDS = [
-    BotCommand(command="read", description="📖 Читать"),
+    BotCommand(command="app", description="📱 Приложение: книги, учёба, колоды"),
     BotCommand(command="add", description="Добавить слова из текста"),
-    BotCommand(command="decks", description="Колоды"),
     BotCommand(command="help", description="Справка"),
 ]
 
@@ -55,10 +52,13 @@ INPUT_STATES = {
     AddStates.awaiting_instruction.state,
     DeckStates.naming.state,
 }
-MENU_TEXTS = {button.text for row in MAIN_KEYBOARD.keyboard for button in row}
+# The keyboard's buttons, and the old keyboard's - still cached by clients
+# and still answered (bot/handlers.py's OLD_MENU_TEXTS).
+MENU_TEXTS = {button.text for row in MAIN_KEYBOARD.keyboard for button in row} | OLD_MENU_TEXTS
 # The deck picker itself survives browsing (🗂 Колоды, /help) - its buttons
-# still work after. Only these overwrite its state and kill it.
-PICKER_BREAKERS = {"/learn", "/start", "📚 Учить"}
+# still work after. Only these overwrite its state and kill it (app_entry and
+# learn_entry clear the state, as /start does).
+PICKER_BREAKERS = {"/app", "/learn", "/start", APP_BUTTON_TEXT, "📚 Учить"}
 
 
 def drops_unsaved_words(raw_state: str | None, text: str) -> bool:
@@ -79,7 +79,7 @@ async def set_up_menu(bot: Bot) -> None:
     """The commands list and the menu button that shows it."""
     await bot.set_my_commands(BOT_COMMANDS)
     # Always the commands button: a Mini App button here would replace the
-    # command list. The reader opens from /read's inline button instead. Set
+    # command list. The reader opens from /app's inline button instead. Set
     # explicitly, so a WebApp button left by an older deploy is undone.
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
 

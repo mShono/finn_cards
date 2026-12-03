@@ -86,8 +86,9 @@ def web_app_urls(message: SendMessage) -> list[str]:
     return [b.web_app.url for row in markup.inline_keyboard for b in row if b.web_app]
 
 
-def test_read_is_in_bot_commands():
-    assert "read" in [c.command for c in BOT_COMMANDS]
+def test_read_is_out_of_bot_commands():
+    # П8/8.1: /app took its place; typed by hand /read still works (below)
+    assert "read" not in [c.command for c in BOT_COMMANDS]
 
 
 async def test_read_replies_with_inline_web_app_button(routed):
