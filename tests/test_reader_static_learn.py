@@ -98,8 +98,9 @@ def test_card_text_goes_through_text_content_only():
 
 def test_empty_examples_are_hidden():
     body = _function("showCard")
-    assert "if (card.example_fi) back.append(" in body
-    assert "if (card.example_ru) back.append(" in body
+    # Not repeated on the back when the front showed it as context (П9).
+    assert 'if (card.example_fi && text.contextField !== "example_fi") {' in body
+    assert 'if (card.example_ru && text.contextField !== "example_ru") {' in body
     # 🔊 speaks example_fi: no example, no button.
     assert "if (card.example_fi) {" in body
 
@@ -156,7 +157,9 @@ def test_ratings():
 
 
 def test_no_swipe_code_left():
-    js = APP_JS.lower()
+    # The learning screens only: the chapter's phrase drag (П9) is pointer
+    # events, haptics and verticalSwipes on purpose.
+    js = APP_JS.split("// --- learning (П5)", 1)[1].split("// --- decks (П6)", 1)[0].lower()
     for marker in (
         "pointerdown",
         "pointermove",

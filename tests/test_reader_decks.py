@@ -48,6 +48,7 @@ DUE = datetime(2026, 12, 3, 9, 30, tzinfo=UTC)
 DECK_KEYS = {"id", "name", "notes", "due", "introduced", "not_introduced", "chapter"}
 NOTE_KEYS = {
     "id",
+    "kind",
     "lemma",
     "pos",
     "translation_ru",
@@ -489,6 +490,7 @@ async def test_note_contract(client, session_factory):
     assert r.status == 200
     assert await r.json() == {
         "id": "n",
+        "kind": "word",
         "lemma": "talo",
         "pos": "substantiivi",
         "translation_ru": "перевод-n",

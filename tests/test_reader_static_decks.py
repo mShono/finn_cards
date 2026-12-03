@@ -398,6 +398,7 @@ async def test_stub_note_detail_move_edit_delete():
         assert status == 200
         assert note.keys() == {
             "id",
+            "kind",
             "lemma",
             "pos",
             "translation_ru",

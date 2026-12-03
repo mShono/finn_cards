@@ -29,6 +29,9 @@ LEARN_PREFIX = "/api/learn/"
 # П6's /api/decks* and /api/notes/* come from the server branch (decks-api),
 # checked against make_app once it is merged (test_reader_static_decks.py).
 DECKS_PREFIXES = ("/api/decks", "/api/notes/")
+# П9's /api/phrase* come from the server branch (reader-phrase-api),
+# checked against make_app once it is merged (test_reader_static_phrase.py).
+PHRASE_PREFIX = "/api/phrase"
 
 
 def learn_merged(routes: dict[str, set[str]]) -> bool:
@@ -39,12 +42,18 @@ def decks_merged(routes: dict[str, set[str]]) -> bool:
     return "/api/decks" in routes
 
 
+def phrase_merged(routes: dict[str, set[str]]) -> bool:
+    return "/api/phrase" in routes
+
+
 def unmerged(path: str, routes: dict[str, set[str]]) -> bool:
     """A path whose server branch is not merged yet."""
     if path.startswith(LEARN_PREFIX):
         return not learn_merged(routes)
     if path.startswith(DECKS_PREFIXES):
         return not decks_merged(routes)
+    if path.startswith(PHRASE_PREFIX):
+        return not phrase_merged(routes)
     return False
 
 
