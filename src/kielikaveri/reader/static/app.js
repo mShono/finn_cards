@@ -1015,7 +1015,7 @@ function noteItem(note, back, withDeck) {
 }
 
 // An input with "Сохранить" and "Отмена" under it and the error line under
-// those. onSubmit(value, editor) gets the trimmed value; while its request
+// those; Enter saves, Esc cancels. onSubmit(value, editor) gets the trimmed value; while its request
 // runs the screen's guard keeps every button disabled and the save button
 // reads "…".
 function inlineEditor(guard, { value = "", placeholder = "", maxLength = 0, label = "Сохранить",
@@ -1036,6 +1036,9 @@ function inlineEditor(guard, { value = "", placeholder = "", maxLength = 0, labe
     if (event.key === "Enter") {
       event.preventDefault();
       submit();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      if (!guard.busy) onCancel();
     }
   });
   cancel.addEventListener("click", () => {
@@ -1236,8 +1239,7 @@ function renderDeck(view, deck, page, query) {
   const nodes = [el("h1", {}, deck.name)];
   if (deck.chapter) nodes.push(el("p", { class: "muted small" }, deckCaption(deck.chapter)));
   nodes.push(
-    el("p", { class: "muted small counters" }, deckCounters(deck), el("br"),
-      `формы: изучается ${deck.introduced}, ещё не открыто ${deck.not_introduced}`),
+    el("p", { class: "muted small counters" }, deckCounters(deck)),
     el("div", { class: "deck-head" }, learnButton, menuButton),
     menu,
     editArea,
@@ -1394,17 +1396,42 @@ async function showNote(noteId, back) {
   if (view === navigation) renderNote(view, note, back);
 }
 
-// "🇫🇮→🇷🇺: следующее повторение 3 дек, повторений 5, забыто 1".
+// "🇫🇮→🇷🇺: следующее повторение 3 дек, повторений 5, забыто 1"; a form
+// is named as in the learning (form_label), its key when the server sends
+// none. Forms not opened yet are one line: "ещё не открыто: 7 форм".
+function cardLines(cards, now) {
+  const lines = [];
+  let closed = 0;
+  for (const card of cards) {
+    if (card.type === "inflection" && card.status === "not_introduced") closed += 1;
+    else lines.push(cardLine(card, now));
+  }
+  if (closed) lines.push(`🔤 ещё не открыто: ${closed} ${plural(closed, "форма", "формы", "форм")}`);
+  return lines;
+}
+
 function cardLine(card, now) {
-  const side = CARD_SIDE[card.type] || `🔤 ${card.form || "форма"}`;
+  const side = CARD_SIDE[card.type] || `🔤 ${card.form_label || card.form || "форма"}`;
   if (card.status === "not_introduced") return `${side}: ещё не открыта`;
   const parts = [];
   const due = card.due ? new Date(card.due) : null;
   if (due && !Number.isNaN(due.getTime())) {
-    parts.push(due <= now ? "пора повторить" : `следующее повторение ${shortDate(due, now)}`);
+    // Due by the end of today (the phone's day): "повторить сегодня".
+    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    parts.push(due < endOfToday ? "повторить сегодня" : `следующее повторение ${shortDate(due, now)}`);
   }
   parts.push(`повторений ${card.reps || 0}`, `забыто ${card.lapses || 0}`);
   return `${side}: ${parts.join(", ")}`;
+}
+
+// Russian plural: 1 форма, 2 формы, 5 форм, 11 форм, 21 форма.
+function plural(n, one, few, many) {
+  const tens = n % 100;
+  const units = n % 10;
+  if (tens >= 11 && tens <= 14) return many;
+  if (units === 1) return one;
+  if (units >= 2 && units <= 4) return few;
+  return many;
 }
 
 function shortDate(date, now) {
@@ -1443,15 +1470,41 @@ function renderNote(view, note, back) {
     return button;
   };
 
-  const nodes = [
-    el("div", { class: "word-head" }, el("h1", { lang: "fi" }, note.lemma),
-      speakButton("lemma", "Произнести слово")),
-  ];
+  // ✍️ right of the lemma and of the translation (П8, 8.2): a tap on it or
+  // on the text itself opens the field in the text's place. 🔊 is its own
+  // button and opens nothing.
+  const errorNode = el("p", { class: "error small" });
+  const editArea = el("div", {});
+  // open: closes the field that is open; aside: what the field takes over
+  // from (the move's deck choice).
+  const edits = { open: null, aside: () => editArea.replaceChildren() };
+  const lemmaRow = editableRow(view, guard, edits, errorNode, {
+    cls: "word-head",
+    text: el("h1", { lang: "fi" }, note.lemma),
+    label: "Изменить слово",
+    after: speakButton("lemma", "Произнести слово"),
+    field: "lemma",
+    value: note.lemma,
+    placeholder: "Слово по-фински",
+    note,
+    reopen,
+  });
+  const translationRow = editableRow(view, guard, edits, errorNode, {
+    cls: "translation-line",
+    text: el("p", { class: "translation" }, note.translation_ru),
+    label: "Изменить перевод",
+    field: "translation_ru",
+    value: note.translation_ru,
+    placeholder: "Перевод",
+    note,
+    reopen,
+  });
+  const nodes = [lemmaRow];
   if (note.pos) nodes.push(el("p", { class: "muted small" }, note.pos));
   if (note.puhekieli) {
     nodes.push(el("p", { class: "muted small" }, "разговорное: ", el("span", { lang: "fi" }, note.puhekieli)));
   }
-  nodes.push(el("p", { class: "translation" }, note.translation_ru));
+  nodes.push(translationRow);
   if (note.example_fi) {
     nodes.push(el("div", { class: "example-line" },
       el("p", { lang: "fi" }, note.example_fi), speakButton("example", "Произнести пример")));
@@ -1476,39 +1529,11 @@ function renderNote(view, note, back) {
       onclick: () => showChapter(chapterId, reopen) }, "📖 Открыть главу"));
   }
 
-  const now = new Date();
   const cards = note.cards || [];
   nodes.push(el("h2", {}, "Карточки"), cards.length
-    ? el("ul", { class: "card-states" }, ...cards.map((card) => el("li", {}, cardLine(card, now))))
+    ? el("ul", { class: "card-states" }, ...cardLines(cards, new Date()).map((line) => el("li", {}, line)))
     : el("p", { class: "muted small" }, "Карточек нет."));
 
-  const editArea = el("div", {});
-  const errorNode = el("p", { class: "error small" });
-  const closeEdit = () => editArea.replaceChildren();
-  const editField = (field, value, placeholder) => {
-    const editor = inlineEditor(guard, {
-      value,
-      placeholder,
-      onCancel: closeEdit,
-      onSubmit: (text, ed) => {
-        if (!text) {
-          ed.error.textContent = EMPTY_VALUE_TEXT;
-          return;
-        }
-        if (text === value) {
-          closeEdit();
-          return;
-        }
-        // ✍️ Слово is an LLM call (the forms): "…" until it answers.
-        submitEdit(ed, view,
-          () => api(`api/notes/${encodeURIComponent(note.id)}`, { method: "PATCH", body: { [field]: text } }),
-          reopen, (error) => noteEditErrorText(error, text));
-      },
-    });
-    errorNode.textContent = "";
-    editArea.replaceChildren(editor.node);
-    editor.input.focus();
-  };
   const action = (label, onTap, cls = "secondary") => {
     const button = guardButton(guard, el("button", { type: "button", class: cls }, label));
     button.addEventListener("click", () => {
@@ -1518,14 +1543,65 @@ function renderNote(view, note, back) {
   };
   nodes.push(
     el("div", { class: "word-actions" },
-      action("✍️ Слово", () => editField("lemma", note.lemma, "Слово по-фински")),
-      action("✍️ Перевод", () => editField("translation_ru", note.translation_ru, "Перевод")),
-      action("📂 Перенести", () => pickTargetDeck(view, note, guard, editArea, errorNode, reopen)),
+      action("📂 Перенести", () => {
+        if (edits.open) edits.open();
+        pickTargetDeck(view, note, guard, editArea, errorNode, reopen);
+      }),
       action("🗑 Удалить", () => deleteNote(view, note, guard, errorNode, back), "secondary danger")),
     editArea,
     errorNode,
   );
   show(el("div", { class: "word" }, ...nodes));
+}
+
+// A line of the word screen that edits in place: the text, ✍️ right of it
+// (and after it, e.g. the lemma's 🔊). A tap on ✍️ or on the text puts
+// inlineEditor in the line's place: Enter or "Сохранить" saves, Esc or
+// "Отмена" brings the text back. One field at a time: edits.open closes the
+// one that is open. Errors (and the lemma's "…" while the model works) are
+// under the field.
+function editableRow(view, guard, edits, errorNode, row) {
+  const { cls, text, label, after, field, value, placeholder, note, reopen } = row;
+  const line = el("div", { class: `editable ${cls}` });
+  const pen = guardButton(guard, el("button", { type: "button", class: "edit-pen", "aria-label": label }, "✍️"));
+  const showText = () => line.replaceChildren(text, pen, ...(after ? [after] : []));
+  const close = () => {
+    if (edits.open === close) edits.open = null;
+    showText();
+  };
+  const open = () => {
+    if (guard.busy) return;
+    if (edits.open) edits.open();
+    edits.aside();
+    errorNode.textContent = "";
+    const editor = inlineEditor(guard, {
+      value,
+      placeholder,
+      onCancel: close,
+      onSubmit: (input, ed) => {
+        if (!input) {
+          ed.error.textContent = EMPTY_VALUE_TEXT;
+          return;
+        }
+        if (input === value) {
+          close();
+          return;
+        }
+        // The lemma may be an LLM call (the forms): "…" until it answers.
+        submitEdit(ed, view,
+          () => api(`api/notes/${encodeURIComponent(note.id)}`, { method: "PATCH", body: { [field]: input } }),
+          reopen, (error) => noteEditErrorText(error, input));
+      },
+    });
+    edits.open = close;
+    line.replaceChildren(editor.node);
+    editor.input.focus();
+  };
+  pen.addEventListener("click", open);
+  text.classList.add("edit-text");
+  text.addEventListener("click", open);
+  showText();
+  return line;
 }
 
 // "📂 Перенести": the decks as buttons, this word's deck among them marked.
@@ -1630,9 +1706,12 @@ if (tg) {
 // reader_url?screen=learn opens the learning screens, ?screen=decks the
 // decks, ?screen=search the search (the bot's /delete). A query parameter,
 // not the hash: Telegram keeps tgWebAppData there.
-const screen = new URLSearchParams(window.location.search).get("screen");
+// ?screen=search&q=hakea (the bot's /delete hakea) types q into the field
+// and searches at once.
+const params = new URLSearchParams(window.location.search);
+const screen = params.get("screen");
 if (!tg || !tg.initData) show(el("p", { class: "muted" }, OPEN_FROM_BOT));
 else if (screen === "learn") showLearn();
 else if (screen === "decks") showDeckList();
-else if (screen === "search") showSearch("");
+else if (screen === "search") showSearch(params.get("q") || "");
 else showBooks();

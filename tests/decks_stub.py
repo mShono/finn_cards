@@ -8,8 +8,9 @@ tab is empty, and chapter "ch-1" opens for "📖 Открыть главу".
     uv run python tests/decks_stub.py [--port 8099] [--llm-delay 1.5]
                                       [--llm-mode ok] [--delete-delay 0.4]
 
-then open http://localhost:8099/?screen=decks (or ?screen=search; a
-phone-sized window in the browser's dev tools shows the phone layout).
+then open http://localhost:8099/?screen=decks (or ?screen=search, or
+?screen=search&q=talo; a phone-sized window in the browser's dev tools shows
+the phone layout).
 The fake Telegram's BackButton is a floating "← Back" button and
 tg.showConfirm is the browser's confirm. Every API call is printed.
 
@@ -20,10 +21,14 @@ What to try:
 - "Покаянные дни - гл.1": a chapter deck, "📖 Открыть главу"; its "talo"
   moved to "Общая" answers 409 duplicate_in_target.
 - "Старая книга - гл.3": a chapter deck whose book is gone (chapter null).
-- ✍️ Слово waits --llm-delay seconds ("…" on the button); renaming a word to
-  one already in the deck (talo -> äiti in "Общая") answers 409 duplicate.
-  GET /stub/llm/<mode> switches ✍️ Слово to answer no_openai (503), rate or
-  daily (503), openai (502), or ok again.
+- A word's screen: ✍️ (or a tap on the text) right of the lemma and of the
+  translation opens the field in place; Enter saves, Esc cancels. "talo" in
+  "Общая" shows the forms by form_label ("genetiivi - kenen? ..."), "äiti"
+  by their keys (no form_label), the rest collapsed: "ещё не открыто: 3 формы".
+- The lemma's edit waits --llm-delay seconds ("…" on the button); renaming a
+  word to one already in the deck (talo -> äiti in "Общая") answers 409
+  duplicate. GET /stub/llm/<mode> switches it to answer no_openai (503), rate
+  or daily (503), openai (502), or ok again.
 - 🗑 Удалить waits --delete-delay seconds; a second delete of the same word
   answers 404 (GET /stub/undelete brings the seed back).
 - Delete every deck: the next list makes "Общая" again, like the bot.
@@ -71,9 +76,13 @@ def _iso(delta: timedelta) -> str:
     return (datetime.now(UTC) + delta).isoformat()
 
 
-def _cards(pos: str | None, forms: dict | None, *, reviewed: bool) -> list[dict]:
+def _cards(
+    pos: str | None, forms: dict | None, *, reviewed: bool, labels: bool = True
+) -> list[dict]:
     """Two word cards (one reviewed a few times when `reviewed`), plus an
-    inflection card per form: the first introduced, the rest not yet."""
+    inflection card per form: the first introduced, the rest not yet. With
+    `labels` the inflection cards carry form_label (FORM_TASKS[form].label,
+    as GET /api/notes/{id} does since П8 8.5.5); without, the old shape."""
     cards = [
         {
             "type": "recognition",
@@ -101,8 +110,9 @@ def _cards(pos: str | None, forms: dict | None, *, reviewed: bool) -> list[dict]
             {
                 "type": "inflection",
                 "form": key,
-                # As GET /api/notes/{id}: FORM_TASKS' label, None without one.
-                "form_label": FORM_TASKS[key].label if key in FORM_TASKS else None,
+                # As GET /api/notes/{id}: FORM_TASKS' label, None without one
+                # (`labels=False` shows the frontend's fallback to the key).
+                "form_label": FORM_TASKS[key].label if labels and key in FORM_TASKS else None,
                 "status": "introduced" if i == 0 else "not_introduced",
                 "state": "learning",
                 "due": _iso(timedelta(days=400 if i == 0 else 0)),
@@ -124,6 +134,7 @@ def _note(
     puhekieli: str | None = None,
     forms: bool = False,
     reviewed: bool = False,
+    labels: bool = True,
 ) -> dict:
     principal = (
         {key: pattern.format(lemma) for key, pattern in NOUN_FORMS.items()} if forms else None
@@ -138,7 +149,7 @@ def _note(
         "forms": principal,
         "forms_verified": forms,
         "deck_id": deck_id,
-        "cards": _cards(pos, principal, reviewed=reviewed),
+        "cards": _cards(pos, principal, reviewed=reviewed, labels=labels),
     }
 
 
@@ -164,7 +175,10 @@ def _seed() -> tuple[dict[str, dict], list[dict]]:
             forms=True,
             reviewed=True,
         ),
-        _note("äiti", "мама", "d-general", example_fi="Äiti tuli kotiin.", forms=True),
+        # Without form_label (a server before П8 8.5.5): the form keys show.
+        _note(
+            "äiti", "мама", "d-general", example_fi="Äiti tuli kotiin.", forms=True, labels=False
+        ),
         _note("pää", "голова", "d-general"),
         _note("hyvä", "хороший", "d-general", pos="adj"),
         _note(
@@ -454,7 +468,7 @@ async def edit_note(request: web.Request) -> web.Response:
     if not isinstance(value, str) or not value.strip():
         return _reason(400, "bad_request")
     lemma = value.strip()
-    # Checked before the model call, like the bot's ✍️ Слово.
+    # Checked before the model call, like the bot's lemma edit.
     if _clash(state, note, lemma, note["deck_id"]):
         return web.json_response({"reason": "duplicate", "lemma": lemma}, status=409)
     failure = LLM_MODES[state.llm_mode]
@@ -535,7 +549,7 @@ async def set_llm(request: web.Request) -> web.Response:
     if mode not in LLM_MODES:
         return web.Response(status=404, text=f"modes: {', '.join(LLM_MODES)}\n")
     request.app[DECKS_STATE].llm_mode = mode
-    return web.Response(text=f"✍️ Слово now answers: {mode}\n")
+    return web.Response(text=f"the lemma edit now answers: {mode}\n")
 
 
 async def undelete(request: web.Request) -> web.Response:
@@ -571,7 +585,7 @@ def make_decks_stub_app(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--port", type=int, default=8099)
-    parser.add_argument("--llm-delay", type=float, default=1.5, help="seconds ✍️ Слово takes")
+    parser.add_argument("--llm-delay", type=float, default=1.5, help="seconds a lemma edit takes")
     parser.add_argument("--llm-mode", choices=sorted(LLM_MODES), default="ok")
     parser.add_argument("--delete-delay", type=float, default=0.4, help="seconds a delete takes")
     args = parser.parse_args()

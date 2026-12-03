@@ -118,7 +118,8 @@ def test_front_face_by_card_type():
 
 
 def test_screen_learn_query_parameter_and_no_hash_writes():
-    assert 'const screen = new URLSearchParams(window.location.search).get("screen");' in APP_JS
+    assert "const params = new URLSearchParams(window.location.search);" in APP_JS
+    assert 'const screen = params.get("screen");' in APP_JS
     assert 'else if (screen === "learn") showLearn();' in APP_JS
     # Telegram keeps tgWebAppData in the hash: never write it.
     assert "location.hash" not in APP_JS
