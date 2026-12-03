@@ -155,7 +155,7 @@ async def resync_inflection_cards(
 
     So they are deleted, with their reviews - and their reviews especially:
     queue.count_new_cards_today counts rows in `reviews` without joining
-    `cards` (no ON DELETE CASCADE anywhere, see bot/add.py's delete_confirm),
+    `cards` (no ON DELETE CASCADE anywhere, see decks_core.delete_note),
     so leaving them behind would keep a deleted card eating today's new-card
     budget. Creation stays where it was: _ensure_inflection_cards, under the
     same forms_verified gate ensure_card_types applies.

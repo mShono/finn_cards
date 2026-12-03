@@ -38,8 +38,6 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from kielikaveri.bot.decks import NEW_DECK_PROMPT
-from kielikaveri.bot.edit import CANCEL_WORDS
 from kielikaveri.bot.text import split_message
 from kielikaveri.cards_save import (
     DedupState,
@@ -51,7 +49,6 @@ from kielikaveri.cards_save import (
 from kielikaveri.config import Settings
 from kielikaveri.db.decks import create_deck, get_or_create_default_deck, list_decks
 from kielikaveri.db.models import Deck, Note
-from kielikaveri.decks_core import delete_note
 from kielikaveri.ingest import (
     build_chat_input,
     check_and_suggest,
@@ -73,9 +70,11 @@ ADD_PROMPT = "Просто напиши мне текст на финском и
 UNKNOWN_COMMAND_TEXT = "Не знаю такой команды. Список команд - /help"
 RESEND_HINT = "Чтобы сохранить, пришли текст ещё раз."
 WORDS_NOT_SAVED_TEXT = f"Слова из прошлого текста не сохранила. {RESEND_HINT}"
-NOT_IN_DICTIONARY_HINT = (
-    "⚠️ - не нашла в словаре, проверь написание: /decks → колода → слово → «✍️ Слово»."
-)
+NOT_IN_DICTIONARY_HINT = "⚠️ - не нашла в словаре, проверь написание: 📱 Приложение → 🗂 Колоды."
+NEW_DECK_PROMPT = "Как назвать новую колоду? Пришли название (или «отмена»)."
+# Answered to a pending input (the new deck's name) as a cancel, never taken
+# as the value - see also bot/main.py's InputEscapeMiddleware.
+CANCEL_WORDS = {"отмена", "cancel", "/cancel"}
 
 
 class AddStates(StatesGroup):
@@ -107,71 +106,6 @@ async def add_command(
     await _handle_chat_turn(message, state, session_factory, settings, breaker, command.args)
 
 
-@router.message(Command("delete"))
-async def delete_command(
-    message: Message,
-    command: CommandObject,
-    session_factory: async_sessionmaker[AsyncSession],
-) -> None:
-    word = (command.args or "").strip()
-    if not word:
-        await message.answer("Какое слово удалить? Например: /delete naapuri")
-        return
-
-    user_id = message.from_user.id
-    async with session_factory() as session:
-        # Matched in Python, not SQL: SQLite's built-in lower() only folds
-        # ASCII, so func.lower('Äiti') stays 'Äiti' and would never match a
-        # user typing "äiti" - str.lower() handles Finnish's ä/ö/å correctly.
-        all_notes = (await session.scalars(select(Note).where(Note.user_id == user_id))).all()
-        word_lower = word.lower()
-        notes = [note for note in all_notes if note.lemma.lower() == word_lower]
-        if not notes:
-            await message.answer("Не нашла такое слово.")
-            return
-
-        rows = []
-        for note in notes:
-            deck = await session.get(Deck, note.deck_id) if note.deck_id else None
-            deck_name = deck.name if deck else "без колоды"
-            pos_suffix = f" ({note.pos})" if note.pos else ""
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"🗑 {note.lemma}{pos_suffix} - «{deck_name}»",
-                        callback_data=f"delnote:{note.id}",
-                    )
-                ]
-            )
-    rows.append([InlineKeyboardButton(text="Отмена", callback_data="delnote:cancel")])
-    await message.answer("Что удалить?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-
-
-@router.callback_query(F.data == "delnote:cancel")
-async def delete_cancel(callback: CallbackQuery) -> None:
-    await callback.answer("Отменено.")
-
-
-@router.callback_query(F.data.startswith("delnote:"))
-async def delete_confirm(
-    callback: CallbackQuery, session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    note_id = callback.data.split(":", 1)[1]
-    async with session_factory() as session:
-        # A double tap deletes once: the loser finds nothing (None) -
-        # decks_core.delete_note guards on the DELETE's rowcount.
-        deleted = await delete_note(session, callback.from_user.id, note_id)
-    if deleted is None:
-        await callback.answer("Уже удалено.", show_alert=True)
-        return
-
-    deck_name = "без колоды" if deleted.deck_name is None else deleted.deck_name
-    await callback.answer()
-    await callback.message.answer(
-        f"Удалила «{deleted.lemma}» из колоды «{deck_name}». Осталось {deleted.remaining} слов."
-    )
-
-
 # Must stay above chat_message: aiogram stops propagation at the first
 # handler whose filters pass, in registration order, and chat_message has no
 # state filter - registered after it, the new deck's name went to the LLM
@@ -188,7 +122,7 @@ async def add_new_deck_save(
     if not name:
         await message.answer(NEW_DECK_PROMPT)
         return
-    # Same cancel words as a card edit - they used to become a deck's name
+    # Cancel words used to become a deck's name
     if name.lower() in CANCEL_WORDS:
         logger.debug("event=add.new_deck_cancelled")
         await state.clear()
@@ -288,7 +222,7 @@ async def _handle_chat_turn(
             logger.exception("ingest.check_and_suggest failed")
             await message.answer(
                 "OpenAI сейчас недоступен - попробуй позже. "
-                "Учить карточки (📚 Учить) при этом можно как обычно."
+                "Учить карточки (📱 Приложение → 📚 Учить) при этом можно как обычно."
             )
             return
 
@@ -420,7 +354,7 @@ async def add_deck_choice(
     # batch_id above only proves the picker is this chat's current one - the
     # deck id is whatever the callback_data says, and a forged one would land
     # this user's words in someone else's deck (or a nonexistent one). Same
-    # ownership check as decks_open/noteedit/delnote. The batch is gone by
+    # ownership check as decks_core.own_deck. The batch is gone by
     # now; only forged callback_data gets here, so no restoring it.
     async with session_factory() as session:
         deck = await session.get(Deck, deck_id)

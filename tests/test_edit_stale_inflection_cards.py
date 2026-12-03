@@ -1,20 +1,21 @@
-"""The lifecycle of a note's inflection cards across /edit.
+"""The lifecycle of a note's inflection cards across a lemma edit.
 
-/edit rewrites meta.principal_forms wholesale when the lemma changes - and
+A lemma edit (decks_core.save_lemma - the reader's ✍️ Слово, the bot's old
+/edit) rewrites meta.principal_forms wholesale when the lemma changes - and
 with it the part of speech, when the new lemma can't carry the stored one
 (ingest.resolve_note_pos). The cards are keyed by form name, so a rewritten
 form set leaves cards quizzing forms the note no longer has: card_view
 falls back to the bare lemma for them, and they still sit in the queue,
 spend the daily form budget and hold up the curriculum's level gate.
 
-graduation.resync_inflection_cards is what /edit now runs inside the same
+graduation.resync_inflection_cards is what save_lemma runs inside the same
 transaction as the save: cards whose form is gone are deleted with their
 reviews, the forms the note has get cards through the usual
 _ensure_inflection_cards path, and a form set that did not change is left
 completely alone (puhua -> hakea keeps every card and its FSRS history).
 
-Real SQLite, real FST, real resolve_note_forms, real queue/curriculum/
-learn_core; OpenAI is replaced at the client boundary only.
+Real SQLite, real FST, real resolve_note_forms, real decks_core/queue/
+curriculum/learn_core; OpenAI is replaced at the client boundary only.
 """
 
 import json
@@ -24,16 +25,13 @@ from unittest.mock import AsyncMock
 
 import openai
 import pytest
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.storage.base import StorageKey
-from aiogram.fsm.storage.memory import MemoryStorage
 from sqlalchemy import func, select
 
 from finn_cards.morphology import NOMINAL_FORMS, VERB_FORMS
-from kielikaveri.bot.edit import EditStates, note_edit_apply
 from kielikaveri.config import Settings
 from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import Card, CardStatus, CardType, Note, NoteKind, Review, User
+from kielikaveri.decks_core import find_lemma_clash, needs_forms, save_lemma, settle_lemma
 from kielikaveri.grammar import FORM_TASKS
 from kielikaveri.ingest import resolve_note_forms
 from kielikaveri.learn_core import (
@@ -45,7 +43,7 @@ from kielikaveri.learn_core import (
     prepare_session,
     record_review,
 )
-from kielikaveri.llm.breaker import CallBreaker
+from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
 from kielikaveri.srs.curriculum import introduce_due_forms
 from kielikaveri.srs.graduation import sync_user_card_types
 from kielikaveri.srs.queue import build_session_queue, card_counters, overdue_count
@@ -87,16 +85,16 @@ def llm_response(payload: dict) -> SimpleNamespace:
     )
 
 
+# The OpenAI client edit_lemma hands resolve_note_forms - set by patch_openai.
+OPENAI = SimpleNamespace(client=None)
+
+
 def patch_openai(monkeypatch, *responses) -> AsyncMock:
-    # The only mocked boundary: the OpenAI client /edit builds.
+    # The only mocked boundary: the OpenAI client of the edit.
     create = AsyncMock(side_effect=list(responses))
     client = SimpleNamespace(responses=SimpleNamespace(create=create))
-    monkeypatch.setattr("kielikaveri.bot.edit.make_client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(OPENAI, "client", client)
     return create
-
-
-def make_fsm() -> FSMContext:
-    return FSMContext(storage=MemoryStorage(), key=StorageKey(bot_id=0, chat_id=1, user_id=1))
 
 
 async def answer(session_factory, card_id: str, rating: Rating, at: datetime) -> None:
@@ -173,19 +171,37 @@ async def create_learned_note(session_factory, lemma: str, pos: str, created: da
     await answer(session_factory, opened[0].id, Rating.Good, opened_at + timedelta(hours=1))
 
 
-async def edit_lemma(session_factory, value: str, breaker: CallBreaker | None = None) -> list:
-    state = make_fsm()
-    await state.set_state(EditStates.awaiting_value)
-    await state.update_data(note_id="n1", field="lemma")
-    message = SimpleNamespace(text=value, from_user=SimpleNamespace(id=1), answer=AsyncMock())
-    await note_edit_apply(
-        message, state, session_factory, make_settings(), breaker or make_breaker()
-    )
-    return [call.args[0] for call in message.answer.call_args_list]
+async def edit_lemma(session_factory, value: str, breaker: CallBreaker | None = None) -> bool:
+    """A lemma edit of n1 through decks_core, as reader/decks.py drives it
+    (settle, clash lookup, resolve_note_forms, save_lemma). A failed
+    recompute saves the lemma with no forms (resolved=None), as the bot's
+    old edit did. Whether the forms were recomputed."""
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        note = await session.get(Note, "n1")
+        new_lemma = settle_lemma(note, value)
+        assert await find_lemma_clash(session, note, new_lemma) is None
+    resolved = None
+    if needs_forms(note):
+        try:
+            resolved, _usage = await resolve_note_forms(
+                OPENAI.client,
+                breaker or make_breaker(),
+                "m",
+                new_lemma,
+                note.pos,
+                now,
+                context=note.example_fi,
+            )
+        except (CircuitOpenError, openai.APIError):
+            resolved = None
+    async with session_factory() as session:
+        assert await save_lemma(session, "n1", new_lemma, resolved, now) is not None
+    return resolved is not None
 
 
 async def snapshot(session_factory) -> dict[str, tuple]:
-    """Every card keyed by id: the fields /edit could conceivably have touched."""
+    """Every card keyed by id: the fields an edit could conceivably have touched."""
     async with session_factory() as session:
         cards = (await session.scalars(select(Card))).all()
         reviews = dict(
@@ -288,9 +304,9 @@ async def test_verb_to_noun_replaces_the_verb_cards_with_the_noun_ones(
     assert {c.form for c in before_cards if c.type == CardType.inflection} == VERB_CARD_FORMS
     create = patch_openai(monkeypatch, *llm)
 
-    replies = await edit_lemma(session_factory, new_lemma)
+    recomputed = await edit_lemma(session_factory, new_lemma)
 
-    assert replies == [f"Слово: «puhua» → «{new_lemma}»."]  # no error surfaced
+    assert recomputed  # no error on the way
     assert create.await_count == len(llm)
     note, cards = await load(session_factory)
     assert (note.lemma, note.pos) == (new_lemma, "substantiivi")
@@ -358,7 +374,7 @@ async def test_lemma_change_without_recompute_deletes_the_cards_and_creates_none
     session_factory, monkeypatch, failure
 ):
     # puhua -> mennä: mennä has FST-ambiguous forms, so the recompute needs
-    # the LLM; when it can't run, /edit drops the old forms - and the cards
+    # the LLM; when it can't run, the edit drops the old forms - and the cards
     # built from them have nothing left to quiz.
     now = datetime.now(UTC)
     await create_learned_note(session_factory, "puhua", "verbi", now - timedelta(days=10))
@@ -372,9 +388,9 @@ async def test_lemma_change_without_recompute_deletes_the_cards_and_creates_none
         patch_openai(monkeypatch, openai.APIConnectionError(request=SimpleNamespace()))
         breaker = make_breaker()
 
-    replies = await edit_lemma(session_factory, "mennä", breaker)
+    recomputed = await edit_lemma(session_factory, "mennä", breaker)
 
-    assert any("не пересчитала" in r for r in replies)
+    assert not recomputed
     note, cards = await load(session_factory)
     assert (note.lemma, note.pos) == ("mennä", "verbi")
     assert "principal_forms" not in note.meta
@@ -515,7 +531,7 @@ async def test_an_unchanged_form_set_keeps_every_card_and_its_history(
 async def test_same_lemma_with_a_pos_the_fst_rules_out_builds_the_new_tables_cards(
     session_factory, monkeypatch
 ):
-    # The only way /edit changes POS without changing the lemma: the stored
+    # The only way an edit changes POS without changing the lemma: the stored
     # one is outside the FST's set. tuli/verbi is the LLM mistake
     # resolve_note_pos exists for; such a note never had verified forms, so
     # there are no cards to delete - only the noun's to create.

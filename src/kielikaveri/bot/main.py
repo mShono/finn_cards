@@ -9,13 +9,11 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand, MenuButtonCommands
 from aiohttp import web
 
-from kielikaveri.bot.add import WORDS_NOT_SAVED_TEXT, AddStates
+from kielikaveri.bot.add import CANCEL_WORDS, WORDS_NOT_SAVED_TEXT, AddStates
 from kielikaveri.bot.add import router as add_router
 from kielikaveri.bot.books import router as books_router
 from kielikaveri.bot.books import send_chapter_event
-from kielikaveri.bot.decks import DeckStates
-from kielikaveri.bot.edit import CANCEL_WORDS, EditStates
-from kielikaveri.bot.handlers import MAIN_KEYBOARD, router
+from kielikaveri.bot.handlers import APP_BUTTON_TEXT, MAIN_KEYBOARD, OLD_MENU_TEXTS, router
 from kielikaveri.bot.middleware import (
     InputEscapeMiddleware,
     RequestLoggingMiddleware,
@@ -31,34 +29,33 @@ from kielikaveri.logging_config import setup_logging
 from kielikaveri.reader.app import make_app
 from kielikaveri.translate.worker import Translator
 
-# Shown behind Telegram's "/" menu button. Kept short - the persistent
-# keyboard (bot/handlers.py's MAIN_KEYBOARD) is the primary way in; /read is
-# the reader's entry point (see bot/handlers.py's read). No /learn: learning
-# lives in the Mini App, reached by the 📚 button (bot/handlers.py's learn_entry).
-# /decks stays: it hands out the reader's decks button (decks_entry), and the
-# menu is where it's found. No /delete: words are deleted in the reader's
-# search (a typed /delete still points there - delete_entry).
+# Shown behind Telegram's "/" menu button (plan 2026-11-20-kirjakaveri-reader,
+# П8/8.1): only the app, /add and /help. /app opens the Mini App - books,
+# learning, decks (bot/handlers.py's app_entry). /read, /learn, /decks and
+# /delete are out of the menu, but typed by hand they still answer with a
+# button to their own screen (read, learn_entry, decks_entry, delete_entry).
 BOT_COMMANDS = [
-    BotCommand(command="read", description="📖 Читать"),
+    BotCommand(command="app", description="📱 Приложение: книги, учёба, колоды"),
     BotCommand(command="add", description="Добавить слова из текста"),
-    BotCommand(command="decks", description="Колоды"),
     BotCommand(command="help", description="Справка"),
 ]
 
 # States whose handler takes the next message as a value - see
 # InputEscapeMiddleware for why commands and menu buttons must skip them.
-# DeckStates/EditStates are no longer routed (decks and edit moved to the
-# reader, П6) - kept until bot/decks.py and bot/edit.py go (К4).
+# The old deck and edit screens' states (DeckStates, EditStates) went with
+# bot/decks.py and bot/edit.py (П6/К4): FSM storage is in memory, so none
+# survives the restart of that deploy.
 INPUT_STATES = {
-    EditStates.awaiting_value.state,
     AddStates.naming_new_deck.state,
     AddStates.awaiting_instruction.state,
-    DeckStates.naming.state,
 }
-MENU_TEXTS = {button.text for row in MAIN_KEYBOARD.keyboard for button in row}
+# The keyboard's buttons, and the old keyboard's - still cached by clients
+# and still answered (bot/handlers.py's OLD_MENU_TEXTS).
+MENU_TEXTS = {button.text for row in MAIN_KEYBOARD.keyboard for button in row} | OLD_MENU_TEXTS
 # The deck picker itself survives browsing (🗂 Колоды, /help) - its buttons
-# still work after. Only these overwrite its state and kill it.
-PICKER_BREAKERS = {"/learn", "/start", "📚 Учить"}
+# still work after. Only these overwrite its state and kill it (app_entry and
+# learn_entry clear the state, as /start does).
+PICKER_BREAKERS = {"/app", "/learn", "/start", APP_BUTTON_TEXT, "📚 Учить"}
 
 
 def drops_unsaved_words(raw_state: str | None, text: str) -> bool:
@@ -79,7 +76,7 @@ async def set_up_menu(bot: Bot) -> None:
     """The commands list and the menu button that shows it."""
     await bot.set_my_commands(BOT_COMMANDS)
     # Always the commands button: a Mini App button here would replace the
-    # command list. The reader opens from /read's inline button instead. Set
+    # command list. The reader opens from /app's inline button instead. Set
     # explicitly, so a WebApp button left by an older deploy is undone.
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
 
@@ -104,8 +101,8 @@ def build_dispatcher(whitelist: set[int]) -> Dispatcher:
     dp.message.outer_middleware(InputEscapeMiddleware(INPUT_STATES, MENU_TEXTS, CANCEL_WORDS))
     # No learning, decks or edit routers: those live in the Mini App, the
     # bot only hands out their buttons (bot/handlers.py's learn_entry,
-    # decks_entry). The core router first - its /delete and old-button
-    # handlers win over bot/add.py's delete_command/delete_confirm.
+    # decks_entry, delete_entry). bot/decks.py and bot/edit.py are gone
+    # (П6/К4); their old buttons are answered by the core router.
     dp.include_router(router)
     dp.include_router(books_router)
     # add_router last - chat_message's plain-text catch-all would otherwise
