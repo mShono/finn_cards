@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -174,6 +175,37 @@ async def _add_card(
     word = await lookup(
         session_factory, client, breaker, model, lookup_locks, target, warmup, usage=usage
     )
+
+    async def save(deck_id: str, name: str, dedup: DedupState) -> CardResult:
+        return await _save_in_deck(
+            session_factory,
+            client,
+            breaker,
+            model,
+            warmup,
+            user_id,
+            target,
+            usage,
+            word,
+            deck_id,
+            name,
+            dedup,
+        )
+
+    return await save_in_chapter_deck(session_factory, deck_locks, user_id, chapter, book, save)
+
+
+async def save_in_chapter_deck(
+    session_factory: async_sessionmaker[AsyncSession],
+    deck_locks: KeyedLocks,
+    user_id: int,
+    chapter: BookChapter,
+    book: Book,
+    save: Callable[[str, str, DedupState], Awaitable[CardResult]],
+) -> CardResult:
+    """`save(deck_id, deck_name, dedup)` run in the chapter's deck (created
+    on first use), with the deck's lock held from the dedup to the INSERT.
+    Shared by ➕ of a word and of a phrase (reader/phrase.py)."""
     while True:
         async with session_factory() as session:
             deck = await get_or_create_chapter_deck(
@@ -188,20 +220,7 @@ async def _add_card(
                     # next round makes it again, empty.
                     continue
                 dedup = DedupState(await existing_note_keys(session, user_id, deck_id=deck_id))
-            return await _save_in_deck(
-                session_factory,
-                client,
-                breaker,
-                model,
-                warmup,
-                user_id,
-                target,
-                usage,
-                word,
-                deck_id,
-                name,
-                dedup,
-            )
+            return await save(deck_id, name, dedup)
 
 
 async def _save_in_deck(

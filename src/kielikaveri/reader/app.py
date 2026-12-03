@@ -23,6 +23,9 @@ debt, review, undo and tts - the session's queue on the server.
 П6 adds 🗂 decks (reader/decks.py): /api/decks - the list, a new deck,
 renaming and deleting one, its words page by page - and /api/notes - the
 search, a word's screen, its edits, moving it, deleting it and its 🔊.
+
+П9 adds phrases (reader/phrase.py): POST /api/phrase, /api/phrase/cards
+and /api/phrase/tts, all with {"chapter_id", "paragraph", "start", "end"}.
 """
 
 from __future__ import annotations
@@ -62,6 +65,13 @@ from kielikaveri.reader.lookup import (
     lookup,
     resolve_target,
 )
+from kielikaveri.reader.phrase import (
+    BadRangeError,
+    PhraseTarget,
+    add_phrase_card,
+    phrase,
+    resolve_phrase,
+)
 from kielikaveri.reader.speech import EmptySpeechError, speak, speak_text
 from kielikaveri.reader.warmup import Warmup
 from kielikaveri.srs.scheduler import Rating
@@ -91,6 +101,7 @@ TTS_CLIENT = web.AppKey("tts_client", AsyncOpenAI)
 LOOKUP_LOCKS = web.AppKey("lookup_locks", KeyedLocks)
 TTS_LOCKS = web.AppKey("tts_locks", KeyedLocks)
 CARD_LOCKS = web.AppKey("card_locks", KeyedLocks)
+PHRASE_LOCKS = web.AppKey("phrase_locks", KeyedLocks)
 # 📚 learning (reader/learn.py): one session per user, and the user's lock
 # every learn call takes.
 LEARN_SESSIONS = web.AppKey("learn_sessions", dict)
@@ -840,6 +851,125 @@ async def notes_tts(request: web.Request) -> web.Response:
     return web.Response(body=audio, content_type="audio/wav")
 
 
+# --- П9 phrases (reader/phrase.py) ---------------------------------------------------
+
+
+async def _phrase_in_chapter(request: web.Request) -> tuple[PhraseTarget, BookChapter, Book]:
+    """The body's phrase, checked: 400 for a bad body and 400 {"reason":
+    "bad_range"} for a range that is not 2-4 words of one sentence of the
+    paragraph; 404/409 for the chapter (user_chapter); 422 for a paragraph
+    that isn't there or has no original."""
+    body = await _json_body(request)
+    if not isinstance(body.get("chapter_id"), str) or not all(
+        _is_index(body.get(name)) for name in ("paragraph", "start", "end")
+    ):
+        raise web.HTTPBadRequest()
+    async with request.app[SESSION_FACTORY]() as session:
+        chapter, book = await user_chapter(session, body["chapter_id"], request[USER_ID])
+        try:
+            target = resolve_phrase(chapter, body["paragraph"], body["start"], body["end"])
+        except BadRangeError:
+            raise web.HTTPBadRequest(
+                text=json.dumps({"reason": "bad_range"}), content_type="application/json"
+            ) from None
+        except NoSuchWordError:
+            raise web.HTTPUnprocessableEntity() from None
+    return target, chapter, book
+
+
+async def _phrase_answer(app: web.Application, target: PhraseTarget) -> dict:
+    return await phrase(
+        app[SESSION_FACTORY],
+        app[LOOKUP_CLIENT],
+        app[READER_BREAKER],
+        app[SETTINGS].openai_text_model,
+        app[PHRASE_LOCKS],
+        target,
+        app[WARMUP],
+    )
+
+
+async def lookup_phrase(request: web.Request) -> web.Response:
+    """{phrase_fi, surface, translation_ru, is_idiom, sentence_ru,
+    unknown_words, in_deck}; the errors of /api/lookup."""
+    target, _chapter, _book = await _phrase_in_chapter(request)
+    app = request.app
+    if (refused := _no_openai(app)) is not None:
+        return refused
+    try:
+        answer = await _phrase_answer(app, target)
+    except (CircuitOpenError, LookupFailedError, OpenAIError) as exc:
+        return _call_failed("reader.phrase_failed", target.ids, exc)
+    del answer["cached"]
+    # Asked every time, cached answer or not: ➕ changes it.
+    answer["in_deck"] = await in_chapter_deck(
+        app[SESSION_FACTORY], target.chapter_id, answer["phrase_fi"], None
+    )
+    return web.json_response(answer)
+
+
+async def save_phrase(request: web.Request) -> web.Response:
+    """➕ of a phrase: {"status": "saved" | "duplicate", "deck": name}; the
+    errors of /api/cards."""
+    target, chapter, book = await _phrase_in_chapter(request)
+    app = request.app
+    if (refused := _no_openai(app)) is not None:
+        return refused
+    try:
+        result = await add_phrase_card(
+            app[SESSION_FACTORY],
+            app[LOOKUP_CLIENT],
+            app[READER_BREAKER],
+            app[SETTINGS].openai_text_model,
+            app[PHRASE_LOCKS],
+            app[CARD_LOCKS],
+            app[DECK_LOCKS],
+            app[WARMUP],
+            request[USER_ID],
+            chapter,
+            book,
+            target,
+        )
+    except (CircuitOpenError, LookupFailedError, OpenAIError) as exc:
+        return _call_failed("reader.phrase_card_failed", target.ids, exc)
+    except Exception as exc:  # noqa: BLE001 - logged by class, then 500
+        logger.error("event=reader.phrase_card_failed %s error=%s", target.ids, type(exc).__name__)
+        raise web.HTTPInternalServerError() from None
+    if result.status is SaveStatus.failed:
+        if isinstance(result.error, CircuitOpenError | OpenAIError):
+            return _call_failed("reader.phrase_card_failed", target.ids, result.error)
+        return web.json_response({"reason": "save_failed"}, status=422)
+    return web.json_response({"status": result.status.value, "deck": result.deck})
+
+
+async def speak_phrase(request: web.Request) -> web.Response:
+    """🔊 of the phrase's dictionary form (phrase_fi): WAV. The text is the
+    server's - the cached /api/phrase answer, or a fresh one on a miss - so
+    the body is the phrase's address, as for /api/phrase. The errors of
+    /api/tts."""
+    target, _chapter, _book = await _phrase_in_chapter(request)
+    app = request.app
+    if (refused := _no_openai(app)) is not None:
+        return refused
+    settings = app[SETTINGS]
+    ids = f"{target.ids} source=phrase"
+    try:
+        answer = await _phrase_answer(app, target)
+        audio = await speak_text(
+            app[TTS_CLIENT],
+            app[READER_BREAKER],
+            settings.reader_tts_model,
+            settings.reader_tts_speed,
+            Path(settings.reader_tts_cache_dir),
+            app[TTS_LOCKS],
+            answer["phrase_fi"],
+            ids,
+        )
+    except (CircuitOpenError, LookupFailedError, OpenAIError, EmptySpeechError) as exc:
+        return _call_failed("reader.tts_failed", ids, exc)
+    return web.Response(body=audio, content_type="audio/wav")
+
+
 async def _stop_warmup(app: web.Application) -> None:
     await app[WARMUP].stop()
 
@@ -877,6 +1007,7 @@ def make_app(
     app[LOOKUP_LOCKS] = KeyedLocks()
     app[TTS_LOCKS] = KeyedLocks()
     app[CARD_LOCKS] = KeyedLocks()
+    app[PHRASE_LOCKS] = KeyedLocks()
     app[LEARN_SESSIONS] = {}
     app[LEARN_LOCKS] = KeyedLocks()
     app[DECK_LOCKS] = KeyedLocks()
@@ -892,6 +1023,9 @@ def make_app(
     app.router.add_post("/api/tts", speak_word)
     app.router.add_post("/api/lemma", lemma_word)
     app.router.add_post("/api/cards", save_word)
+    app.router.add_post("/api/phrase", lookup_phrase)
+    app.router.add_post("/api/phrase/cards", save_phrase)
+    app.router.add_post("/api/phrase/tts", speak_phrase)
     app.router.add_get("/api/learn/decks", learn_decks)
     app.router.add_post("/api/learn/start", learn_start)
     app.router.add_post("/api/learn/debt", learn_debt)

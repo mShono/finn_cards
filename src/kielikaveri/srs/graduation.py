@@ -23,7 +23,7 @@ from datetime import datetime
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from kielikaveri.db.models import Card, CardStatus, CardType, Note, Review
+from kielikaveri.db.models import Card, CardStatus, CardType, Note, NoteKind, Review
 from kielikaveri.grammar import FORM_TASKS
 
 
@@ -91,7 +91,8 @@ async def ensure_card_types(
         created.append(card)
         by_type[card_type] = card
 
-    if note.meta.get("forms_verified") is True:
+    # A pattern (a construction, a reader phrase) has no forms to quiz.
+    if note.kind == NoteKind.word and note.meta.get("forms_verified") is True:
         created.extend(_ensure_inflection_cards(session, note, existing, now))
 
     return created

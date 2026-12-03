@@ -65,8 +65,21 @@ INSTRUCTIONS_PATH = REPO_ROOT / "cards" / "instructions.md"
 # Filled by our own code, never asked of the LLM - see cards/instructions.md's
 # "Strict-схема для LLM" section. `origin` is added here on top of that list:
 # phase 3 ingest is always origin="text" (phase 6's origin="error" is a
-# different entry point), so there's nothing for the LLM to decide.
-EXCLUDED_FIELDS = frozenset({"id", "principal_forms", "forms_source", "forms_verified", "origin"})
+# different entry point), so there's nothing for the LLM to decide. The
+# reader's phrase fields (surface, phrase_span, is_idiom - reader/phrase.py)
+# are its own too: /add never asks for them.
+EXCLUDED_FIELDS = frozenset(
+    {
+        "id",
+        "principal_forms",
+        "forms_source",
+        "forms_verified",
+        "origin",
+        "surface",
+        "phrase_span",
+        "is_idiom",
+    }
+)
 
 CHAT_SCHEMA_NAME = "kielikaveri_chat_reply"
 FORM_CHOICE_SCHEMA_NAME = "kielikaveri_form_choice"
@@ -999,11 +1012,14 @@ def _drop_nulls(value):
 def build_full_note(
     candidate: dict,
     resolved: ResolvedForms | None,
+    origin: str = "text",
 ) -> dict:
-    """Fill in the fields excluded from the LLM's schema (see EXCLUDED_FIELDS)."""
+    """Fill in the fields excluded from the LLM's schema (see EXCLUDED_FIELDS).
+    `origin` - "text" for /add and the reader's ➕ of a word, "reader_phrase"
+    for the reader's phrases (reader/phrase.py)."""
     candidate = _drop_nulls(candidate)
     meta = candidate.get("meta", {})
-    meta["origin"] = "text"
+    meta["origin"] = origin
     if resolved is not None:
         meta["principal_forms"] = resolved.principal_forms
         meta["forms_source"] = resolved.forms_source

@@ -21,7 +21,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from kielikaveri.config import Settings
-from kielikaveri.db.models import Card, CardState, CardType, Note, Review
+from kielikaveri.db.models import Card, CardState, CardType, Note, NoteKind, Review
 from kielikaveri.grammar import FORM_TASKS
 from kielikaveri.srs.curriculum import introduce_due_forms
 from kielikaveri.srs.graduation import ensure_card_types, sync_user_card_types
@@ -283,6 +283,12 @@ class CardView:
     translation_ru: str
     example_fi: str
     example_ru: str
+    # The note's kind: "word", or "pattern" - a phrase from the reader
+    # ("П9") or a construction from /add.
+    kind: NoteKind = NoteKind.word
+    # A reader phrase only: [start, end) of the phrase in example_fi, for
+    # highlighting (meta.phrase_span); None for everything else.
+    phrase_span: tuple[int, int] | None = None
     # Inflection only. A form with no FORM_TASKS entry has no cue: it shows
     # the lemma on both sides (form_answer is the lemma, no label).
     cue: str | None = None
@@ -297,6 +303,8 @@ class CardView:
             "translation_ru": self.translation_ru,
             "example_fi": self.example_fi,
             "example_ru": self.example_ru,
+            "kind": self.kind.value,
+            "phrase_span": list(self.phrase_span) if self.phrase_span is not None else None,
         }
         if self.type == CardType.inflection:
             body |= {
@@ -307,6 +315,22 @@ class CardView:
         return body
 
 
+def _phrase_span(note: Note) -> tuple[int, int] | None:
+    """meta.phrase_span of a pattern note, if it is a usable [start, end)
+    inside example_fi; None otherwise (a word, an /add construction)."""
+    if note.kind != NoteKind.pattern:
+        return None
+    span = (note.meta or {}).get("phrase_span")
+    if (
+        isinstance(span, list)
+        and len(span) == 2
+        and all(isinstance(n, int) and not isinstance(n, bool) for n in span)
+        and 0 <= span[0] < span[1] <= len(note.example_fi)
+    ):
+        return span[0], span[1]
+    return None
+
+
 def card_view(card: Card, note: Note) -> CardView:
     view = CardView(
         id=card.id,
@@ -315,6 +339,8 @@ def card_view(card: Card, note: Note) -> CardView:
         translation_ru=note.translation_ru,
         example_fi=note.example_fi,
         example_ru=note.example_ru,
+        kind=NoteKind(note.kind),
+        phrase_span=_phrase_span(note),
     )
     if card.type != CardType.inflection:
         return view
