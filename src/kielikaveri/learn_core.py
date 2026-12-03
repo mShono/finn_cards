@@ -30,11 +30,8 @@ from kielikaveri.srs.scheduler import Rating, apply_review
 
 logger = logging.getLogger(__name__)
 
-EMPTY_ALL_TEXT = "Нечего повторять - все карточки выучены на сегодня."
-EMPTY_SIDE_TEXT = "На этой стороне сейчас нечего повторять."
-NO_PRODUCTION_TEXT = (
-    "Русская сторона открывается для слова, когда его финская уже хорошо запомнилась."
-)
+EMPTY_TEXT = "Сейчас нечего повторять — на сегодня всё."
+EMPTY_DECK_TEXT = "В этой колоде сейчас нечего повторять — на сегодня всё."
 
 
 class LearnSide(StrEnum):
@@ -104,13 +101,11 @@ async def prepare_session(
 class SessionQueue:
     queue: list[str]
     side: LearnSide
-    # The Russian side is empty because no word has opened it yet (only
-    # ever True for an empty queue of LearnSide.ru).
-    no_production: bool
+    deck_id: str | None
 
     @property
     def empty_text(self) -> str:
-        return empty_session_text(self.side, self.no_production)
+        return empty_session_text(self.deck_id)
 
 
 async def build_queue(
@@ -131,29 +126,14 @@ async def build_queue(
         deck_id=deck_id,
         card_types=side.card_types,
     )
-    no_production = (
-        side is LearnSide.ru and not queue and not await has_production(session, user_id, deck_id)
-    )
-    return SessionQueue(queue, side, no_production)
+    return SessionQueue(queue, side, deck_id)
 
 
-async def has_production(session: AsyncSession, user_id: int, deck_id: str | None) -> bool:
-    stmt = select(Card.id).where(Card.user_id == user_id, Card.type == CardType.production)
-    if deck_id is not None:
-        stmt = stmt.join(Note, Card.note_id == Note.id).where(Note.deck_id == deck_id)
-    return await session.scalar(stmt.limit(1)) is not None
-
-
-def empty_session_text(side: LearnSide, no_production: bool) -> str:
-    if side is LearnSide.mix:
-        return EMPTY_ALL_TEXT
-    # Only this side is done - the other may still have cards waiting.
-    text = EMPTY_SIDE_TEXT
-    if no_production:
-        # Production cards open only once the Finnish side is known well
-        # (graduation.py) - until the first one does, Russian is empty.
-        text += "\n" + NO_PRODUCTION_TEXT
-    return text
+def empty_session_text(deck_id: str | None) -> str:
+    """The same on every side: each side opens with the word (production
+    along with recognition, srs/graduation.py), so an empty one is simply
+    done for today."""
+    return EMPTY_DECK_TEXT if deck_id is not None else EMPTY_TEXT
 
 
 def session_end_text(reviewed: int, remaining: int, side: LearnSide, continue_hint: str) -> str:
@@ -165,7 +145,7 @@ def session_end_text(reviewed: int, remaining: int, side: LearnSide, continue_hi
     elif side == LearnSide.mix:
         text += " - всё на сегодня!"
     else:
-        # Only this side is done - see empty_session_text.
+        # Only this side is done - the other may still have cards waiting.
         text += " - на этой стороне всё на сегодня!"
     return text
 

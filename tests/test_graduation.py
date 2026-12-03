@@ -4,12 +4,8 @@ import pytest
 from sqlalchemy import select
 
 from kielikaveri.db.engine import create_all, make_engine, make_session_factory
-from kielikaveri.db.models import Card, CardType, Note, NoteKind, User
-from kielikaveri.srs.graduation import (
-    PRODUCTION_STABILITY_THRESHOLD_DAYS,
-    ensure_card_types,
-    sync_user_card_types,
-)
+from kielikaveri.db.models import Card, CardStatus, CardType, Note, NoteKind, User
+from kielikaveri.srs.graduation import ensure_card_types, sync_user_card_types
 
 NOW = datetime(2026, 8, 24, 10, 0, tzinfo=UTC)
 
@@ -46,7 +42,9 @@ async def _cards_for(session_factory, note_id) -> dict[CardType, Card]:
     return {c.type: c for c in cards}
 
 
-async def test_a_note_with_no_cards_gets_a_recognition_card(session_factory):
+async def test_a_note_with_no_cards_gets_recognition_and_production_at_once(session_factory):
+    # No threshold on recognition first (plan П8, 8.3): the Russian side of
+    # a fresh deck has its cards from day one.
     async with session_factory() as session:
         session.add(User(id=1))
         await session.flush()
@@ -57,12 +55,15 @@ async def test_a_note_with_no_cards_gets_a_recognition_card(session_factory):
         created = await ensure_card_types(session, note, NOW)
         await session.commit()
 
-    assert {c.type for c in created} == {CardType.recognition}
+    assert [c.type for c in created] == [CardType.recognition, CardType.production]
     cards = await _cards_for(session_factory, "note-1")
-    assert cards[CardType.recognition].due == NOW
+    for card_type in (CardType.recognition, CardType.production):
+        assert cards[card_type].due == NOW
+        assert cards[card_type].status == CardStatus.introduced
+        assert cards[card_type].reps == 0
 
 
-async def test_calling_ensure_card_types_twice_does_not_duplicate_recognition(session_factory):
+async def test_calling_ensure_card_types_twice_does_not_duplicate_word_cards(session_factory):
     async with session_factory() as session:
         session.add(User(id=1))
         await session.flush()
@@ -76,11 +77,13 @@ async def test_calling_ensure_card_types_twice_does_not_duplicate_recognition(se
     cards = await _cards_for(session_factory, "note-1")
     async with session_factory() as session:
         count = len((await session.scalars(select(Card).where(Card.note_id == "note-1"))).all())
-    assert count == 1
-    assert CardType.recognition in cards
+    assert count == 2
+    assert set(cards) == {CardType.recognition, CardType.production}
 
 
-async def test_production_opens_once_recognition_stability_crosses_threshold(session_factory):
+async def test_production_opens_whatever_recognitions_stability(session_factory):
+    # An old word with an unsettled recognition card gets its production
+    # card at the next sync (the session start), not when stability grows.
     async with session_factory() as session:
         session.add(User(id=1))
         await session.flush()
@@ -93,47 +96,19 @@ async def test_production_opens_once_recognition_stability_crosses_threshold(ses
                 user_id=1,
                 type=CardType.recognition,
                 due=NOW,
-                stability=1.0,
+                stability=0.5,
+                reps=1,
             )
         )
         await session.flush()
 
-        created = await ensure_card_types(session, note, NOW)
-        assert created == []  # stability below threshold - production stays closed
-
-        (await session.get(Card, "rec-1")).stability = 3.5
-        created = await ensure_card_types(session, note, NOW)
+        created = await sync_user_card_types(session, 1, NOW)
         await session.commit()
 
-    assert {c.type for c in created} == {CardType.production}
-
-
-async def test_production_opens_at_exactly_the_threshold_not_only_above_it(session_factory):
-    # The boundary itself: a recognition card whose stability lands exactly
-    # on the threshold has earned production, a hair below has not.
+    assert [c.type for c in created] == [CardType.production]
     async with session_factory() as session:
-        session.add(User(id=1))
-        await session.flush()
-        note = make_note("note-1", 1)
-        session.add(note)
-        session.add(
-            Card(
-                id="rec-1",
-                note_id="note-1",
-                user_id=1,
-                type=CardType.recognition,
-                due=NOW,
-                stability=PRODUCTION_STABILITY_THRESHOLD_DAYS - 0.01,
-            )
-        )
-        await session.flush()
-
-        assert await ensure_card_types(session, note, NOW) == []
-
-        (await session.get(Card, "rec-1")).stability = PRODUCTION_STABILITY_THRESHOLD_DAYS
-        created = await ensure_card_types(session, note, NOW)
-
-    assert {c.type for c in created} == {CardType.production}
+        rec = await session.get(Card, "rec-1")
+    assert (rec.stability, rec.reps) == (0.5, 1)
 
 
 async def test_inflection_opens_only_when_forms_are_filled_and_verified(session_factory):

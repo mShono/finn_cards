@@ -229,9 +229,9 @@ async def test_three_nouns_create_all_their_form_cards_without_introducing_them(
     assert len(inflection) == 3 * len(QUIZZABLE_NOUN_FORMS) == 36
     # Every one of them exists and none of them is the learner's problem yet.
     assert all(c.status == CardStatus.not_introduced for c in inflection)
-    assert counters.total == 39  # 36 inflection + 3 recognition
+    assert counters.total == 42  # 36 inflection + 3 recognition + 3 production
     assert counters.not_introduced == 36
-    assert counters.introduced == 3
+    assert counters.introduced == 6
     assert counters.overdue == 0
 
 
@@ -245,8 +245,10 @@ async def test_not_introduced_forms_are_neither_due_nor_overdue(session_factory)
             session, 1, NOW, session_max_cards=20, daily_new_limit=10, boundary_hour=4
         )
 
-    assert counters.due == 3  # only the three recognition cards
+    assert counters.due == 6  # only the three words' recognition and production
     assert debt == 0
+    # One card per word: its production waits for a session without its
+    # recognition (the sibling rule).
     assert len(queue) == 3
 
 
@@ -635,8 +637,8 @@ async def test_suspended_cards_are_never_shown(session_factory):
         counters = await card_counters(session, 1, NOW)
 
     assert card.id not in queue
-    assert counters.due == 2
-    assert counters.introduced == 2
+    assert counters.due == 5
+    assert counters.introduced == 5
 
 
 # --- 4-7: FSRS still owns everything that has been introduced -----------------
@@ -800,12 +802,6 @@ async def test_session_max_cards_still_caps_the_queue(session_factory):
 
 async def test_rerunning_sync_creates_no_duplicates_and_keeps_introductions(session_factory):
     await seed_three_nouns(session_factory)
-    # Three correct answers, not the two the unlock gate asks for: two
-    # "Good" in one sitting leave stability at ~2.3 days, still under
-    # graduation's 3.0 threshold, so they open no production card. The third
-    # answer, two days later, is what genuinely makes the card worth
-    # producing - and gives this test the one legitimate creation it
-    # distinguishes from a duplicate below.
     await learn_word(session_factory, "n0", times=3)
     async with session_factory() as session:
         opened = await introduce_due_forms(session, 1, NOW, daily_new_forms=2, boundary_hour=4)
@@ -823,11 +819,10 @@ async def test_rerunning_sync_creates_no_duplicates_and_keeps_introductions(sess
         ]
 
     inflection = [c for c in cards if c.type == CardType.inflection]
-    # Not a duplicate: n0's recognition card crossed the production
-    # threshold, which is exactly the condition that opens its production
-    # card. No inflection card is created twice, and nothing already
-    # introduced falls back.
-    assert [c.type for c in created_again] == [CardType.production]
+    # Every card already exists (production opened with the word): nothing
+    # is created twice, and nothing already introduced falls back.
+    assert created_again == []
+    assert len([c for c in cards if c.type == CardType.production]) == 3
     assert len(inflection) == 36
     assert len({(c.note_id, c.form) for c in inflection}) == 36
     assert sorted(still_introduced) == sorted(opened_ids)

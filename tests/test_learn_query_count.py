@@ -138,7 +138,8 @@ async def test_sync_user_card_types_reads_cards_once_whatever_the_note_count(cou
         created = await sync_user_card_types(session, 1, NOW)
         await session.commit()
 
-    assert len(created) == note_count * (1 + len(QUIZZABLE_NOUN_FORMS))
+    # Recognition, production and a card per form.
+    assert len(created) == note_count * (2 + len(QUIZZABLE_NOUN_FORMS))
     assert counter.card_selects == 1
 
 

@@ -379,15 +379,17 @@ async def test_lemma_change_without_recompute_deletes_the_cards_and_creates_none
     assert (note.lemma, note.pos) == ("mennä", "verbi")
     assert "principal_forms" not in note.meta
     assert by_form(cards) == {}
-    assert [c.type for c in cards] == [CardType.recognition]
+    assert [c.type for c in cards] == [CardType.recognition, CardType.production]
     assert (await snapshot(session_factory))[word.id] == before[word.id]
     assert await orphan_reviews(session_factory) == set()
     assert await review_owners(session_factory) == {word.id}
 
-    # Learning sees the word card and nothing else: no unanswerable leftovers,
-    # and no verified forms for the sync to build new cards from.
+    # Learning sees one of the word's cards (the sibling rule) and nothing
+    # else: no unanswerable leftovers, and no verified forms for the sync to
+    # build new cards from.
     shown = await run_learn(session_factory)
-    assert [view.id for view in shown] == [word.id]
+    word_cards = {c.id for c in cards if c.type in (CardType.recognition, CardType.production)}
+    assert len(shown) == 1 and shown[0].id in word_cards
     _note, cards_after = await load(session_factory)
     assert by_form(cards_after) == {}
 
@@ -526,7 +528,7 @@ async def test_same_lemma_with_a_pos_the_fst_rules_out_builds_the_new_tables_car
         now - timedelta(days=3),
     )
     _note, cards = await load(session_factory)
-    assert [c.type for c in cards] == [CardType.recognition]
+    assert [c.type for c in cards] == [CardType.recognition, CardType.production]
     patch_openai(monkeypatch)
 
     await edit_lemma(session_factory, "tuli")
@@ -547,7 +549,6 @@ async def test_learn_never_serves_a_card_of_the_previous_part_of_speech(
     await create_learned_note(session_factory, "puhua", "verbi", now - timedelta(days=10))
     _note, before_cards = await load(session_factory)
     verb_ids = {c.id for c in before_cards if c.type == CardType.inflection}
-    word = word_card(before_cards)
     patch_openai(monkeypatch)
 
     await edit_lemma(session_factory, "talo")
@@ -555,15 +556,20 @@ async def test_learn_never_serves_a_card_of_the_previous_part_of_speech(
     async with session_factory() as session:
         queue = await build_session_queue(session, 1, now, 50, 50, 4)
         assert set(queue) & verb_ids == set()
-        assert queue == [word.id]  # the noun forms are not introduced yet
+        # The noun forms are not introduced yet. Of the word's two cards one
+        # goes (the sibling rule): production, due since the note was made,
+        # before the answered recognition.
+        production = next(c for c in before_cards if c.type == CardType.production)
+        assert queue == [production.id]
         # Only the word card is overdue now; the three answered verb forms
-        # are gone, and with them their share of the debt.
-        assert await overdue_count(session, 1, now) == 1
+        # are gone, and with them their share of the debt. Production is due
+        # but new, so it is no debt.
+        assert await overdue_count(session, 1, now) == 2
         assert await overdue_count(session, 1, now, reviewed_only=True) == 1
         counters = await card_counters(session, 1, now)
-    # 12 asked nominal forms (nominatiivi has no card) plus the word card.
-    assert (counters.total, counters.introduced, counters.not_introduced) == (13, 1, 12)
-    assert (counters.due, counters.overdue) == (1, 1)
+    # 12 asked nominal forms (nominatiivi has no card) plus the two word cards.
+    assert (counters.total, counters.introduced, counters.not_introduced) == (14, 2, 12)
+    assert (counters.due, counters.overdue) == (2, 1)
 
     shown = await run_learn(session_factory)
     _note, cards = await load(session_factory)
