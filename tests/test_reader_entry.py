@@ -22,7 +22,6 @@ from bot_helpers import (
 )
 
 from kielikaveri.bot.add import WORDS_NOT_SAVED_TEXT, AddStates
-from kielikaveri.bot.decks import DeckStates
 from kielikaveri.bot.handlers import (
     LEARN_ENTRY_TEXT,
     LEARN_MOVED_TEXT,
@@ -106,7 +105,7 @@ async def test_read_without_reader_url_says_not_configured(routed):
 
 
 async def test_read_escapes_deck_naming(routed):
-    await routed["storage"].set_state(routed["key"], DeckStates.naming)
+    await routed["storage"].set_state(routed["key"], AddStates.naming_new_deck)
 
     sent = await routed["send"]("/read")
 

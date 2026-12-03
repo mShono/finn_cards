@@ -9,12 +9,10 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand, MenuButtonCommands
 from aiohttp import web
 
-from kielikaveri.bot.add import WORDS_NOT_SAVED_TEXT, AddStates
+from kielikaveri.bot.add import CANCEL_WORDS, WORDS_NOT_SAVED_TEXT, AddStates
 from kielikaveri.bot.add import router as add_router
 from kielikaveri.bot.books import router as books_router
 from kielikaveri.bot.books import send_chapter_event
-from kielikaveri.bot.decks import DeckStates
-from kielikaveri.bot.edit import CANCEL_WORDS, EditStates
 from kielikaveri.bot.handlers import APP_BUTTON_TEXT, MAIN_KEYBOARD, OLD_MENU_TEXTS, router
 from kielikaveri.bot.middleware import (
     InputEscapeMiddleware,
@@ -44,13 +42,12 @@ BOT_COMMANDS = [
 
 # States whose handler takes the next message as a value - see
 # InputEscapeMiddleware for why commands and menu buttons must skip them.
-# DeckStates/EditStates are no longer routed (decks and edit moved to the
-# reader, П6) - kept until bot/decks.py and bot/edit.py go (К4).
+# The old deck and edit screens' states (DeckStates, EditStates) went with
+# bot/decks.py and bot/edit.py (П6/К4): FSM storage is in memory, so none
+# survives the restart of that deploy.
 INPUT_STATES = {
-    EditStates.awaiting_value.state,
     AddStates.naming_new_deck.state,
     AddStates.awaiting_instruction.state,
-    DeckStates.naming.state,
 }
 # The keyboard's buttons, and the old keyboard's - still cached by clients
 # and still answered (bot/handlers.py's OLD_MENU_TEXTS).
@@ -104,8 +101,8 @@ def build_dispatcher(whitelist: set[int]) -> Dispatcher:
     dp.message.outer_middleware(InputEscapeMiddleware(INPUT_STATES, MENU_TEXTS, CANCEL_WORDS))
     # No learning, decks or edit routers: those live in the Mini App, the
     # bot only hands out their buttons (bot/handlers.py's learn_entry,
-    # decks_entry). The core router first - its /delete and old-button
-    # handlers win over bot/add.py's delete_command/delete_confirm.
+    # decks_entry, delete_entry). bot/decks.py and bot/edit.py are gone
+    # (П6/К4); their old buttons are answered by the core router.
     dp.include_router(router)
     dp.include_router(books_router)
     # add_router last - chat_message's plain-text catch-all would otherwise

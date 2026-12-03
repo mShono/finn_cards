@@ -4,6 +4,7 @@ at the reader's search, old deck/edit/delete buttons are answered - and /add,
 which stays in the bot, still picks and creates decks as before. All routed
 through bot/main.py's real Dispatcher."""
 
+import importlib.util
 import subprocess
 import sys
 from unittest.mock import AsyncMock
@@ -26,8 +27,7 @@ from bot_helpers import (
 from conftest import add_users
 from sqlalchemy import select
 
-from kielikaveri.bot.add import WORDS_NOT_SAVED_TEXT, AddStates
-from kielikaveri.bot.decks import NEW_DECK_PROMPT
+from kielikaveri.bot.add import NEW_DECK_PROMPT, WORDS_NOT_SAVED_TEXT, AddStates
 from kielikaveri.bot.handlers import (
     DECKS_ENTRY_TEXT,
     DECKS_MOVED_TEXT,
@@ -177,6 +177,19 @@ def test_no_decks_or_edit_router_is_in_the_dispatcher():
         "assert 'decks' not in names and 'edit' not in names, names\n"
     )
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+@pytest.mark.parametrize("module", ["kielikaveri.bot.decks", "kielikaveri.bot.edit"])
+def test_the_old_deck_and_edit_modules_are_gone(module):
+    # П6/К4: deleted once the reader's decks were checked on the phone
+    assert importlib.util.find_spec(module) is None
+
+
+def test_add_keeps_no_delete_handlers():
+    from kielikaveri.bot import add
+
+    for name in ("delete_command", "delete_confirm", "delete_cancel"):
+        assert not hasattr(add, name), name
 
 
 # --- /delete ------------------------------------------------------------------------

@@ -1,9 +1,9 @@
 """Plan М14: PRAGMA foreign_keys=ON on every connection (db/engine.py).
 
 What it takes for the app to keep working with it: a whitelisted user's
-`users` row is created on their first update (bot/middleware.py), /delete
-removes reviews and cards before their note (bot/add.py), and deleting a
-book leaves its chapter decks in place with chapter_id NULL.
+`users` row is created on their first update (bot/middleware.py), deleting
+a word removes reviews and cards before their note (decks_core.delete_note),
+and deleting a book leaves its chapter decks in place with chapter_id NULL.
 """
 
 from types import SimpleNamespace
@@ -15,11 +15,11 @@ from conftest import add_users, delete_book
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
-from kielikaveri.bot.add import delete_confirm
 from kielikaveri.bot.middleware import DECLINE_TEXT, WhitelistMiddleware
 from kielikaveri.db.decks import get_or_create_chapter_deck
 from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import Book, BookChapter, Card, Deck, Note, NoteKind, Review, User
+from kielikaveri.decks_core import delete_note
 
 USER_ID = 1
 
@@ -175,24 +175,13 @@ async def test_delete_of_a_word_with_cards_and_reviews_then_again(session_factor
         )
         await session.commit()
 
-    def callback() -> SimpleNamespace:
-        return SimpleNamespace(
-            data="delnote:n1",
-            from_user=SimpleNamespace(id=USER_ID),
-            answer=AsyncMock(),
-            message=SimpleNamespace(answer=AsyncMock()),
-        )
-
-    first = callback()
-    await delete_confirm(first, session_factory)
-    report = first.message.answer.call_args.args[0]
-    assert "Удалила «naapuri» из колоды «Общая»" in report
+    async with session_factory() as session:
+        first = await delete_note(session, USER_ID, "n1")
+    assert (first.lemma, first.deck_name) == ("naapuri", "Общая")
 
     for model in (Note, Card, Review):
         assert await _count(session_factory, model) == 0
     assert await _count(session_factory, Deck) == 1
 
-    second = callback()
-    await delete_confirm(second, session_factory)
-    second.answer.assert_awaited_once_with("Уже удалено.", show_alert=True)
-    second.message.answer.assert_not_called()
+    async with session_factory() as session:
+        assert await delete_note(session, USER_ID, "n1") is None

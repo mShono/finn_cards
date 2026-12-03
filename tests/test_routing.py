@@ -26,12 +26,9 @@ from kielikaveri.bot.add import (
     WORDS_NOT_SAVED_TEXT,
     AddStates,
 )
-from kielikaveri.bot.decks import DeckStates
-from kielikaveri.bot.edit import EditStates
 from kielikaveri.bot.handlers import DECKS_ENTRY_TEXT, DELETE_ENTRY_TEXT
-from kielikaveri.db.decks import get_or_create_default_deck
 from kielikaveri.db.engine import create_all, make_engine, make_session_factory
-from kielikaveri.db.models import Deck, Note, NoteKind
+from kielikaveri.db.models import Deck, Note
 from kielikaveri.ingest import TokenUsage
 
 READER_URL = "https://reader.example/"
@@ -98,83 +95,36 @@ async def routed(tmp_path, monkeypatch):
     await engine.dispose()
 
 
-async def _add_note(session_factory) -> Note:
-    async with session_factory() as session:
-        deck = await get_or_create_default_deck(session, 1)
-        note = Note(
-            id="n1",
-            user_id=1,
-            lemma="hakea",
-            pos="verbi",
-            translation_ru="искать",
-            example_fi="Haen töitä.",
-            example_ru="Я ищу работу.",
-            kind=NoteKind.word,
-            deck_id=deck.id,
-            meta={},
-        )
-        session.add(note)
-        await session.commit()
-    return note
-
-
-async def _note(session_factory) -> Note:
-    async with session_factory() as session:
-        return await session.get(Note, "n1")
-
-
 async def _deck_names(session_factory) -> list[str]:
     async with session_factory() as session:
         return list((await session.scalars(select(Deck.name))).all())
 
 
-# --- EditStates.awaiting_value (the old card edit, no longer routed) --------------
-# Its own handler is gone from the Dispatcher (edits are in the reader), but
-# the state is still an input state - navigation drops it.
-
-
-@pytest.mark.parametrize(
-    "field, text, expected_reply",
-    [
-        ("translation_ru", "/delete hakea", DELETE_ENTRY_TEXT),
-        ("translation_ru", "/add", "Просто напиши мне текст"),
-        ("lemma", "/add", "Просто напиши мне текст"),
-        ("translation_ru", "💬 Добавить", "Просто напиши мне текст"),
-    ],
-)
-async def test_command_during_card_edit_runs_the_command_and_leaves_the_card(
-    routed, field, text, expected_reply
-):
-    await _add_note(routed["session_factory"])
-    await routed["set_state"](EditStates.awaiting_value, {"note_id": "n1", "field": field})
-
-    replies = await routed["send"](text)
-
-    assert replies[0].startswith(expected_reply)
-    note = await _note(routed["session_factory"])
-    assert (note.lemma, note.translation_ru) == ("hakea", "искать")
-    assert await routed["get_state"]() is None
-
-
-async def test_decks_button_during_card_edit_drops_the_edit(routed):
-    await _add_note(routed["session_factory"])
-    await routed["set_state"](
-        EditStates.awaiting_value, {"note_id": "n1", "field": "translation_ru"}
-    )
-
-    replies = await routed["send"]("🗂 Колоды")
-    assert replies == [DECKS_ENTRY_TEXT]
-    assert await routed["get_state"]() is None
-
-    # The next word is chat again, not the card's new translation
-    await routed["send"]("talo")
-    routed["check"].assert_awaited_once()
-    assert (await _note(routed["session_factory"])).translation_ru == "искать"
-
-
 # --- AddStates.naming_new_deck ------------------------------------------------------
 
 NAMING_DATA = {"batch_id": "abc123", "candidates": [WORD_CANDIDATE]}
+
+
+@pytest.mark.parametrize(
+    "text, expected_reply",
+    [
+        ("/delete hakea", DELETE_ENTRY_TEXT),
+        ("🗂 Колоды", DECKS_ENTRY_TEXT),
+        ("/help", "/app"),
+    ],
+)
+async def test_command_during_deck_naming_runs_the_command_and_creates_no_deck(
+    routed, text, expected_reply
+):
+    await routed["set_state"](AddStates.naming_new_deck, NAMING_DATA)
+
+    replies = await routed["send"](text)
+
+    # After the warning about the unsaved words
+    assert replies[0] == WORDS_NOT_SAVED_TEXT
+    assert replies[1].startswith(expected_reply)
+    assert await routed["get_state"]() is None
+    assert await _deck_names(routed["session_factory"]) == []
 
 
 @pytest.mark.parametrize("text", ["💬 Добавить", "/add"])
@@ -226,31 +176,6 @@ async def test_new_deck_prompt_names_a_word_that_cancels_it(routed):
     assert await routed["get_state"]() is None
 
 
-# --- DeckStates.naming (the old 🗂 Колоды → ➕, no longer routed) ------------------
-# Its own handler is gone from the Dispatcher (decks are in the reader), but
-# the state is still an input state - navigation drops it.
-
-
-@pytest.mark.parametrize(
-    "text, expected_reply",
-    [
-        ("/add", "Просто напиши мне текст"),
-        ("💬 Добавить", "Просто напиши мне текст"),
-        ("/delete hakea", DELETE_ENTRY_TEXT),
-    ],
-)
-async def test_command_during_decks_naming_runs_the_command_and_creates_no_deck(
-    routed, text, expected_reply
-):
-    await routed["set_state"](DeckStates.naming)
-
-    replies = await routed["send"](text)
-
-    assert replies[0].startswith(expected_reply)
-    assert await routed["get_state"]() is None
-    assert await _deck_names(routed["session_factory"]) == []
-
-
 # --- AddStates.awaiting_instruction (clarifying question) ---------------------------
 
 QUESTION_DATA = {"pending_text": "kuusi"}
@@ -300,7 +225,8 @@ async def test_add_button_only_prompts(routed):
     "state, data",
     [
         (AddStates.naming_new_deck, NAMING_DATA),
-        (EditStates.awaiting_value, {"note_id": "n1", "field": "lemma"}),
+        # A state no router knows (a flow since removed)
+        ("OldStates:waiting", {"note_id": "n1"}),
     ],
 )
 async def test_start_resets_any_state(routed, state, data):
@@ -323,7 +249,7 @@ async def test_unknown_command_gets_an_answer(routed, text):
 
 
 async def test_unknown_command_during_input_drops_the_input(routed):
-    await routed["set_state"](DeckStates.naming)
+    await routed["set_state"](AddStates.naming_new_deck)
 
     assert await routed["send"]("/foo") == [UNKNOWN_COMMAND_TEXT]
     assert await routed["get_state"]() is None
