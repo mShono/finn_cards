@@ -38,6 +38,7 @@ from kielikaveri.db.models import (
     NoteKind,
     Review,
 )
+from kielikaveri.grammar import FORM_TASKS
 from kielikaveri.ingest import ResolvedForms
 from kielikaveri.llm.breaker import CircuitOpenError
 from kielikaveri.reader.app import LOOKUP_CLIENT, READER_BREAKER
@@ -505,6 +506,7 @@ async def test_note_contract(client, session_factory):
             {
                 "type": "recognition",
                 "form": None,
+                "form_label": None,
                 "status": "introduced",
                 "state": "review",
                 "due": "2026-12-03T09:30:00+00:00",
@@ -514,6 +516,8 @@ async def test_note_contract(client, session_factory):
             {
                 "type": "inflection",
                 "form": "partitiivi",
+                # The form's name as learning shows it (plan П8, 8.5.5).
+                "form_label": FORM_TASKS["partitiivi"].label,
                 "status": "not_introduced",
                 "state": "learning",
                 "due": "2026-12-03T09:30:00+00:00",
@@ -683,7 +687,65 @@ async def test_edit_lemma_lost_race_is_409(client, session_factory, monkeypatch)
     assert (await get_note(session_factory, "n")).lemma == "talo"
 
 
-async def test_edit_lemma_without_a_key_is_503_and_changes_nothing(
+async def test_edit_lemma_the_fst_settles_needs_no_key(make_client, session_factory):
+    # One part of speech, no form with variants: the FST alone gives the
+    # forms, OpenAI is never asked (plan П8, 8.5.2).
+    client = await make_client(openai_api_key="")
+    await add_deck(session_factory, "a")
+    await add_note(session_factory, "n", "a", lemma="talo", meta=talo_meta())
+
+    r = await client.patch("/api/notes/n", json={"lemma": "kissa"}, headers=header())
+
+    assert r.status == 200
+    note = (await r.json())["note"]
+    assert note["lemma"] == "kissa"
+    assert note["forms"] == generate_forms("kissa", "substantiivi").principal_forms
+    assert note["forms_verified"] is True
+    assert client.server.app[LOOKUP_CLIENT].requests == []
+
+
+async def test_edit_lemma_the_fst_settles_ignores_a_tripped_breaker(make_client, session_factory):
+    # No LLM call - so nothing for the breaker to refuse.
+    client = await make_client(reader_breaker_max_calls=1)
+    client.server.app[READER_BREAKER].check(datetime.now(UTC))
+    await add_deck(session_factory, "a")
+    await add_note(session_factory, "n", "a", lemma="talo", meta=talo_meta())
+
+    r = await client.patch("/api/notes/n", json={"lemma": "kissa"}, headers=header())
+
+    assert r.status == 200
+    assert (await r.json())["note"]["forms_verified"] is True
+
+
+@pytest.mark.parametrize(
+    ("lemma", "pos"),
+    [
+        # Several candidates for the plural genitive (omenoiden/omenien/...).
+        ("omena", "substantiivi"),
+        # The FST allows verb and noun, the note's part of speech is neither:
+        # the sentence has to decide (resolve_note_pos).
+        ("hakea", "adjektiivi"),
+    ],
+)
+async def test_edit_lemma_needing_a_choice_without_a_key_is_503_and_changes_nothing(
+    make_client, session_factory, lemma, pos
+):
+    client = await make_client(openai_api_key="")
+    await add_deck(session_factory, "a")
+    await add_note(session_factory, "n", "a", lemma="talo", pos=pos, meta=talo_meta())
+
+    r = await client.patch("/api/notes/n", json={"lemma": lemma}, headers=header())
+
+    assert (r.status, await r.json()) == (503, {"reason": "no_openai"})
+    assert client.server.app[LOOKUP_CLIENT].requests == []
+    note = await get_note(session_factory, "n")
+    assert (note.lemma, note.pos, note.meta) == ("talo", pos, talo_meta())
+    # A translation needs no key.
+    r = await client.patch("/api/notes/n", json={"translation_ru": "дом"}, headers=header())
+    assert r.status == 200
+
+
+async def test_edit_lemma_without_a_key_hands_resolve_no_client(
     make_client, session_factory, resolve
 ):
     client = await make_client(openai_api_key="")
@@ -692,13 +754,10 @@ async def test_edit_lemma_without_a_key_is_503_and_changes_nothing(
 
     r = await client.patch("/api/notes/n", json={"lemma": "kissa"}, headers=header())
 
-    assert (r.status, await r.json()) == (503, {"reason": "no_openai"})
-    assert resolve.calls == []
-    note = await get_note(session_factory, "n")
-    assert note.lemma == "talo" and note.meta == talo_meta()
-    # A translation needs no key.
-    r = await client.patch("/api/notes/n", json={"translation_ru": "дом"}, headers=header())
     assert r.status == 200
+    [call] = resolve.calls
+    assert call["client"] is None
+    assert call["breaker"] is client.server.app[READER_BREAKER]
 
 
 async def test_a_pattern_needs_no_llm_nor_a_key(make_client, session_factory, resolve):
