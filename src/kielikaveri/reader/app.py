@@ -28,6 +28,11 @@ search, a word's screen, its edits, moving it, deleting it and its 🔊.
 and /api/phrase/tts, all with {"chapter_id", "paragraph", "start", "end"}.
 П10 lets a phrase run to 5 words and adds its breakdown (words, note_ru)
 and a suggestion of a better range to learn.
+
+П11 (Т1) adds texts and folders (texts_core.py): /api/folders and
+/api/texts. A Finnish text (source_lang "fi") is read like a book, but its
+lookups and phrases go through reader/fi_lookup.py and reader/fi_phrase.py
+(the model translates the sentence) and ➕ goes into the folder's deck.
 """
 
 from __future__ import annotations
@@ -46,10 +51,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from finn_cards.morphology import lemmatize
+from kielikaveri import texts_core
 from kielikaveri.cards_save import SaveStatus
 from kielikaveri.config import Settings
 from kielikaveri.db.books import chapter_by_number, mark_opened
-from kielikaveri.db.models import Book, BookChapter, ChapterStatus
+from kielikaveri.db.models import FINNISH, Book, BookChapter, ChapterStatus
 from kielikaveri.learn_core import LearnSide
 from kielikaveri.llm.breaker import BudgetExceededError, CallBreaker, CircuitOpenError
 from kielikaveri.llm.client import make_client
@@ -57,6 +63,8 @@ from kielikaveri.logging_context import new_trace_id, trace_id_var
 from kielikaveri.reader import decks, learn
 from kielikaveri.reader.auth import AuthError, user_id_from_header
 from kielikaveri.reader.cards import add_card, in_chapter_deck
+from kielikaveri.reader.fi_lookup import lookup_fi, resolve_fi_target
+from kielikaveri.reader.fi_phrase import add_fi_phrase_card, phrase_fi, resolve_fi_phrase
 from kielikaveri.reader.lookup import (
     KeyedLocks,
     LookupFailedError,
@@ -136,6 +144,9 @@ CONTENT_SECURITY_POLICY = "; ".join(CSP_DIRECTIVES)
 SERVER_HEADER = "kirjakaveri"
 # The lookup, TTS and learn bodies are a few short fields; the rest of /api is GET.
 CLIENT_MAX_SIZE = 16 * 1024
+# A new text or its edited paragraphs (П11): up to texts_core.MAX_TEXT_CHARS
+# characters, two bytes for ä and ö, JSON escapes on top.
+TEXT_MAX_SIZE = 512 * 1024
 # The OpenAI clients' key when OPENAI_API_KEY is empty (see make_app).
 NO_API_KEY = "unset"
 # A reader tap is a person waiting: one SDK retry, not ingest's three.
@@ -254,7 +265,19 @@ async def list_books(request: web.Request) -> web.Response:
             }
         )
     return web.json_response(
-        {"books": [{"id": b.id, "title": b.title, "chapters": chapters[b.id]} for b in books]}
+        {
+            "books": [
+                {
+                    "id": b.id,
+                    "title": b.title,
+                    "kind": b.kind,
+                    "source_lang": b.source_lang,
+                    "folder_id": b.folder_id,
+                    "chapters": chapters[b.id],
+                }
+                for b in books
+            ]
+        }
     )
 
 
@@ -294,7 +317,13 @@ async def get_chapter(request: web.Request) -> web.Response:
             "number": chapter.number,
             "part": chapter.part,
             "title": chapter.title,
-            "book": {"id": book.id, "title": book.title},
+            "book": {
+                "id": book.id,
+                "title": book.title,
+                "kind": book.kind,
+                "source_lang": book.source_lang,
+                "folder_id": book.folder_id,
+            },
             "paragraphs": [split_words(p) for p in chapter.fi_paragraphs or []],
             "prev": _neighbour(previous),
             "next": _neighbour(following),
@@ -347,8 +376,9 @@ async def _word_in_chapter(request: web.Request) -> tuple[Target, BookChapter, B
         raise web.HTTPBadRequest()
     async with request.app[SESSION_FACTORY]() as session:
         chapter, book = await user_chapter(session, body["chapter_id"], request[USER_ID])
+        resolve = resolve_fi_target if book.source_lang == FINNISH else resolve_target
         try:
-            target = resolve_target(chapter, body["paragraph"], body["token"])
+            target = resolve(chapter, body["paragraph"], body["token"])
         except NoSuchWordError:
             raise web.HTTPUnprocessableEntity() from None
     return target, chapter, book
@@ -372,12 +402,13 @@ def _call_failed(event: str, target: Target | str, exc: Exception) -> web.Respon
 
 
 async def lookup_word(request: web.Request) -> web.Response:
-    target = await _word_target(request)
+    target, _chapter, book = await _word_in_chapter(request)
     app = request.app
     if (refused := _no_openai(app)) is not None:
         return refused
+    explain = lookup_fi if book.source_lang == FINNISH else lookup
     try:
-        body = await lookup(
+        body = await explain(
             app[SESSION_FACTORY],
             app[LOOKUP_CLIENT],
             app[READER_BREAKER],
@@ -868,8 +899,9 @@ async def _phrase_in_chapter(request: web.Request) -> tuple[PhraseTarget, BookCh
         raise web.HTTPBadRequest()
     async with request.app[SESSION_FACTORY]() as session:
         chapter, book = await user_chapter(session, body["chapter_id"], request[USER_ID])
+        resolve = resolve_fi_phrase if book.source_lang == FINNISH else resolve_phrase
         try:
-            target = resolve_phrase(chapter, body["paragraph"], body["start"], body["end"])
+            target = resolve(chapter, body["paragraph"], body["start"], body["end"])
         except BadRangeError:
             raise web.HTTPBadRequest(
                 text=json.dumps({"reason": "bad_range"}), content_type="application/json"
@@ -879,8 +911,9 @@ async def _phrase_in_chapter(request: web.Request) -> tuple[PhraseTarget, BookCh
     return target, chapter, book
 
 
-async def _phrase_answer(app: web.Application, target: PhraseTarget) -> dict:
-    return await phrase(
+async def _phrase_answer(app: web.Application, target: PhraseTarget, book: Book) -> dict:
+    explain = phrase_fi if book.source_lang == FINNISH else phrase
+    return await explain(
         app[SESSION_FACTORY],
         app[LOOKUP_CLIENT],
         app[READER_BREAKER],
@@ -896,12 +929,12 @@ async def lookup_phrase(request: web.Request) -> web.Response:
     unknown_words, in_deck, words: [{surface, lemma, form_ru,
     translation_ru}], note_ru, suggestion: null | {start, end, surface,
     phrase_ru}}; the errors of /api/lookup."""
-    target, _chapter, _book = await _phrase_in_chapter(request)
+    target, _chapter, book = await _phrase_in_chapter(request)
     app = request.app
     if (refused := _no_openai(app)) is not None:
         return refused
     try:
-        answer = await _phrase_answer(app, target)
+        answer = await _phrase_answer(app, target, book)
     except (CircuitOpenError, LookupFailedError, OpenAIError) as exc:
         return _call_failed("reader.phrase_failed", target.ids, exc)
     del answer["cached"]
@@ -919,8 +952,9 @@ async def save_phrase(request: web.Request) -> web.Response:
     app = request.app
     if (refused := _no_openai(app)) is not None:
         return refused
+    add = add_fi_phrase_card if book.source_lang == FINNISH else add_phrase_card
     try:
-        result = await add_phrase_card(
+        result = await add(
             app[SESSION_FACTORY],
             app[LOOKUP_CLIENT],
             app[READER_BREAKER],
@@ -952,14 +986,14 @@ async def speak_phrase(request: web.Request) -> web.Response:
     server's - the cached /api/phrase answer, or a fresh one on a miss - so
     the body is the phrase's address, as for /api/phrase. The errors of
     /api/tts."""
-    target, _chapter, _book = await _phrase_in_chapter(request)
+    target, _chapter, book = await _phrase_in_chapter(request)
     app = request.app
     if (refused := _no_openai(app)) is not None:
         return refused
     settings = app[SETTINGS]
     ids = f"{target.ids} source=phrase"
     try:
-        answer = await _phrase_answer(app, target)
+        answer = await _phrase_answer(app, target, book)
         audio = await speak_text(
             app[TTS_CLIENT],
             app[READER_BREAKER],
@@ -973,6 +1007,173 @@ async def speak_phrase(request: web.Request) -> web.Response:
     except (CircuitOpenError, LookupFailedError, OpenAIError, EmptySpeechError) as exc:
         return _call_failed("reader.tts_failed", ids, exc)
     return web.Response(body=audio, content_type="audio/wav")
+
+
+# --- П11 texts and folders (texts_core.py) ------------------------------------------
+
+
+async def _texts_call(ids: str, call: Awaitable[dict | None]) -> web.Response:
+    """A texts call's answer (None - 204), its errors as the contract says:
+    404 for what isn't the user's, 409 and 422 with a reason. Anything else
+    is logged by class only - a traceback could quote the text - and is a
+    500."""
+    try:
+        body = await call
+    except web.HTTPException:
+        raise
+    except texts_core.NotFoundError:
+        raise web.HTTPNotFound() from None
+    except texts_core.ConflictError as exc:
+        return _conflict(exc.reason)
+    except texts_core.BadInputError as exc:
+        return web.json_response({"reason": exc.reason}, status=422)
+    except Exception as exc:  # noqa: BLE001 - logged by class, then 500
+        logger.error("event=texts.failed %s error=%s", ids, type(exc).__name__)
+        raise web.HTTPInternalServerError() from None
+    if body is None:
+        return web.Response(status=204)
+    return web.json_response(body)
+
+
+async def _large_json_body(request: web.Request) -> dict:
+    """A body up to TEXT_MAX_SIZE (the app's own limit is 16 KB): 413 above."""
+    return await _json_body(request.clone(client_max_size=TEXT_MAX_SIZE))
+
+
+def _optional_string(body: dict, name: str) -> str | None:
+    value = body.get(name)
+    if value is not None and not isinstance(value, str):
+        raise web.HTTPBadRequest()
+    return value
+
+
+async def folders_list(request: web.Request) -> web.Response:
+    return await _texts_call(
+        "op=folders",
+        texts_core.list_folders(request.app[SESSION_FACTORY], request[USER_ID]),
+    )
+
+
+async def folders_create(request: web.Request) -> web.Response:
+    name = _name(await _json_body(request))
+    return await _texts_call(
+        "op=folder_create",
+        texts_core.create_folder(request.app[SESSION_FACTORY], request[USER_ID], name),
+    )
+
+
+async def folders_rename(request: web.Request) -> web.Response:
+    folder_id = request.match_info["folder_id"]
+    name = _name(await _json_body(request))
+    return await _texts_call(
+        f"op=folder_rename folder_id={folder_id}",
+        texts_core.rename_folder(request.app[SESSION_FACTORY], request[USER_ID], folder_id, name),
+    )
+
+
+async def folders_delete(request: web.Request) -> web.Response:
+    folder_id = request.match_info["folder_id"]
+    return await _texts_call(
+        f"op=folder_delete folder_id={folder_id}",
+        texts_core.delete_folder(request.app[SESSION_FACTORY], request[USER_ID], folder_id),
+    )
+
+
+async def folders_texts(request: web.Request) -> web.Response:
+    folder_id = request.match_info["folder_id"]
+    return await _texts_call(
+        f"op=folder_texts folder_id={folder_id}",
+        texts_core.folder_texts(request.app[SESSION_FACTORY], request[USER_ID], folder_id),
+    )
+
+
+async def texts_create(request: web.Request) -> web.Response:
+    """{"text", "folder_id"?} -> {"text", "duplicate"}. Works without
+    OpenAI: the title is then the text's first words."""
+    body = await _large_json_body(request)
+    text = body.get("text")
+    if not isinstance(text, str):
+        raise web.HTTPBadRequest()
+    folder_id = _optional_string(body, "folder_id")
+    app = request.app
+    settings = app[SETTINGS]
+    # The reader's client and breaker; without a key the text is named by
+    # its first words and no call is made.
+    make_title = (
+        texts_core.title_maker(app[LOOKUP_CLIENT], app[READER_BREAKER], settings.openai_text_model)
+        if settings.openai_api_key
+        else None
+    )
+
+    async def create() -> dict:
+        made, duplicate = await texts_core.create_text(
+            app[SESSION_FACTORY],
+            request[USER_ID],
+            text,
+            folder_id=folder_id,
+            make_title=make_title,
+        )
+        return {"text": made, "duplicate": duplicate}
+
+    return await _texts_call("op=text_create", create())
+
+
+async def texts_get(request: web.Request) -> web.Response:
+    text_id = request.match_info["text_id"]
+    return await _texts_call(
+        f"op=text text_id={text_id}",
+        texts_core.get_text(request.app[SESSION_FACTORY], request[USER_ID], text_id),
+    )
+
+
+async def texts_update(request: web.Request) -> web.Response:
+    """{"title"?, "folder_id"?} - at least one, strings (400 otherwise)."""
+    body = await _json_body(request)
+    title = _optional_string(body, "title")
+    folder_id = _optional_string(body, "folder_id")
+    if title is None and folder_id is None:
+        raise web.HTTPBadRequest()
+    text_id = request.match_info["text_id"]
+    return await _texts_call(
+        f"op=text_update text_id={text_id}",
+        texts_core.update_text(
+            request.app[SESSION_FACTORY],
+            request[USER_ID],
+            text_id,
+            title=title,
+            folder_id=folder_id,
+        ),
+    )
+
+
+async def texts_delete(request: web.Request) -> web.Response:
+    text_id = request.match_info["text_id"]
+    return await _texts_call(
+        f"op=text_delete text_id={text_id}",
+        texts_core.delete_text(request.app[SESSION_FACTORY], request[USER_ID], text_id),
+    )
+
+
+async def texts_paragraphs(request: web.Request) -> web.Response:
+    text_id = request.match_info["text_id"]
+    return await _texts_call(
+        f"op=text_paragraphs text_id={text_id}",
+        texts_core.text_paragraphs(request.app[SESSION_FACTORY], request[USER_ID], text_id),
+    )
+
+
+async def texts_save_paragraphs(request: web.Request) -> web.Response:
+    body = await _large_json_body(request)
+    paragraphs = body.get("paragraphs")
+    if not isinstance(paragraphs, list) or not all(isinstance(p, str) for p in paragraphs):
+        raise web.HTTPBadRequest()
+    text_id = request.match_info["text_id"]
+    return await _texts_call(
+        f"op=text_edit text_id={text_id}",
+        texts_core.save_paragraphs(
+            request.app[SESSION_FACTORY], request[USER_ID], text_id, paragraphs
+        ),
+    )
 
 
 async def _stop_warmup(app: web.Application) -> None:
@@ -1048,6 +1249,17 @@ def make_app(
     app.router.add_delete("/api/notes/{note_id}", notes_delete)
     app.router.add_post("/api/notes/{note_id}/move", notes_move)
     app.router.add_post("/api/notes/{note_id}/tts", notes_tts)
+    app.router.add_get("/api/folders", folders_list)
+    app.router.add_post("/api/folders", folders_create)
+    app.router.add_patch("/api/folders/{folder_id}", folders_rename)
+    app.router.add_delete("/api/folders/{folder_id}", folders_delete)
+    app.router.add_get("/api/folders/{folder_id}/texts", folders_texts)
+    app.router.add_post("/api/texts", texts_create)
+    app.router.add_get("/api/texts/{text_id}", texts_get)
+    app.router.add_patch("/api/texts/{text_id}", texts_update)
+    app.router.add_delete("/api/texts/{text_id}", texts_delete)
+    app.router.add_get("/api/texts/{text_id}/paragraphs", texts_paragraphs)
+    app.router.add_put("/api/texts/{text_id}/paragraphs", texts_save_paragraphs)
     static = app.router.add_static("/static/", STATIC_DIR)
     app[PUBLIC_RESOURCES] = frozenset({index_route.resource, favicon_route.resource, static})
     return app
