@@ -427,15 +427,15 @@ def _capture_listener(event: str) -> str:
 
 
 def test_outside_tap_cancels_the_open_field():
-    down = _capture_listener("pointerdown")
-    assert "openEdit.editor.node.contains(event.target)" in down
-    assert "if (!cancelOpenEdit()) return;" in down
-    assert "event.stopPropagation();" in down
-    assert "swallowClickUntil = Date.now() + CANCEL_SWALLOW_MS;" in down
-    # The click the press ends in does not reach the tapped button.
+    # On the click, not on the press: a finger that scrolls sends no click,
+    # so a scroll keeps the field (review of П10).
     click = _capture_listener("click")
+    assert "openEdit.editor.node.contains(event.target)" in click
+    assert "if (!cancelOpenEdit()) return;" in click
+    # The tapped button's own action does not run.
     assert "event.preventDefault();" in click and "event.stopImmediatePropagation();" in click
-    assert "Date.now() >= swallowClickUntil" in click
+    assert 'document.addEventListener("pointerdown"' not in APP_JS
+    assert "cancelOpenEdit" not in APP_JS.split("function phraseGesture", 1)[1].split("\n}\n", 1)[0]
     cancel = _function("cancelOpenEdit")
     # Gone from the page: nothing to cancel; sent ("…"): not cancelled.
     assert "!edit.editor.node.isConnected" in cancel
@@ -445,6 +445,15 @@ def test_outside_tap_cancels_the_open_field():
     assert "openEdit = { editor, cancel: cancelEdit };" in editor
     assert 'cancel.addEventListener("click", cancelEdit);' in editor
     assert "openEdit = null;" in _function("navigate")
+
+
+def test_card_does_not_flip_on_copy_text_or_a_selection():
+    body = _function("showCard")
+    click = body.split('ui.node.addEventListener("click"', 1)[1].split("});", 1)[0]
+    assert 'event.target.closest(".copy-manual") || hasSelectionIn(ui.node)' in click
+    assert click.index("hasSelectionIn") < click.index("flip(ui)")
+    selection = _function("hasSelectionIn")
+    assert "selection.isCollapsed" in selection and "node.contains(" in selection
 
 
 def test_back_button_cancels_the_open_field_first():

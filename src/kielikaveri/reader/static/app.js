@@ -1405,6 +1405,9 @@ function showCard(data) {
   // A tap flips; 🔊 on the back is its own button.
   ui.node.addEventListener("click", (event) => {
     if (event.target.closest("button")) return;
+    // 📋's last resort shows the text to select by hand: a tap on it, or a
+    // selection made on the card, is not a flip.
+    if (event.target.closest(".copy-manual") || hasSelectionIn(ui.node)) return;
     flip(ui);
   });
 
@@ -1433,6 +1436,13 @@ function showCard(data) {
   nodes.push(ui.error);
   show(...nodes);
   cardView = ui;
+}
+
+// Whether some text inside node is selected (not just a caret).
+function hasSelectionIn(node) {
+  const selection = window.getSelection ? window.getSelection() : null;
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false;
+  return node.contains(selection.getRangeAt(0).commonAncestorContainer);
 }
 
 function flip(ui) {
@@ -1688,24 +1698,14 @@ function cancelOpenEdit() {
 
 // 10.7: while a field is open, a tap anywhere but the field and its
 // "Сохранить"/"Отмена" is "Отмена", and only that: the tapped button (🔊,
-// "📂 Перенести", "🗑 Удалить", another ✍️...) does nothing. Caught in the
-// capture phase on the press, before any handler of the page; the click the
-// press ends in is swallowed too.
-const CANCEL_SWALLOW_MS = 2000;
-let swallowClickUntil = 0;
-
-document.addEventListener("pointerdown", (event) => {
-  swallowClickUntil = 0;
+// "📂 Перенести", "🗑 Удалить", another ✍️...) does nothing. Caught on the
+// click in the capture phase, before any handler of the page: a click is a
+// real tap, a finger that scrolls the page sends none, so a scroll keeps
+// the field and what is typed in it.
+document.addEventListener("click", (event) => {
   if (!openEdit || !(event.target instanceof Node)) return;
   if (openEdit.editor.node.contains(event.target)) return;
   if (!cancelOpenEdit()) return;
-  swallowClickUntil = Date.now() + CANCEL_SWALLOW_MS;
-  event.stopPropagation();
-}, true);
-
-document.addEventListener("click", (event) => {
-  if (Date.now() >= swallowClickUntil) return;
-  swallowClickUntil = 0;
   event.preventDefault();
   event.stopImmediatePropagation();
 }, true);
