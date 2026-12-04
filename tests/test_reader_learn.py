@@ -41,6 +41,10 @@ CARD_KEYS = {
     "example_ru",
     "kind",
     "phrase_span",
+    # A reader phrase's breakdown (П10): [], "" and None for a word.
+    "words",
+    "note_ru",
+    "is_idiom",
 }
 # A quizzable form, and its task.
 FORM = next(iter(FORM_TASKS))
@@ -216,6 +220,9 @@ async def test_start_gives_the_first_card(client, session_factory):
         "example_ru": "Это предложение 1-n0.",
         "kind": "word",
         "phrase_span": None,
+        "words": [],
+        "note_ru": "",
+        "is_idiom": None,
     }
 
 
@@ -426,6 +433,9 @@ async def start_card_json(session_factory, card_id) -> dict:
         "example_ru": note.example_ru,
         "kind": "word",
         "phrase_span": None,
+        "words": [],
+        "note_ru": "",
+        "is_idiom": None,
     }
 
 

@@ -180,6 +180,21 @@ def lemmatize(word: str) -> list[str]:
     return lemmas
 
 
+def analyze(word: str) -> list[str]:
+    """The FST's raw readings of `word`, distinct, in its order - e.g.
+    "juosta+V+Act+PrsPrc+Sg+Nom" and "juokseva+A+Sg+Nom" for "juokseva".
+    For callers that need the tags, not just the lemma (the reader's
+    phrase breakdown tells a participle from an adjective by them)."""
+    with _FST_LOCK:
+        readings = uralicApi.analyze(word, LANG)
+    return _dedupe(reading for reading, _weight in readings)
+
+
+def reading_lemma(reading: str) -> str:
+    """The dictionary form one reading of analyze() belongs to."""
+    return _reading_lemma(reading)
+
+
 def pos_set_for_lemma(lemma: str) -> set[str]:
     """Parts of speech the FST allows for *this lemma*, not for this string.
 
