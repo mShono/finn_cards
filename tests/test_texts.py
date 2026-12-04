@@ -87,22 +87,44 @@ WORDS = {
         "puhekieli": None,
     },
 }
-PHRASE = {
-    "is_idiom": False,
-    "phrase_fi": "",
-    "translation_ru": "живёт в Хельсинки",
-    "words": [
-        {"surface": "asuu", "lemma": "asua", "form_ru": "3 л.", "translation_ru": "живёт"},
-        {
-            "surface": "Helsingissä",
-            "lemma": "Helsinki",
-            "form_ru": "инессив",
-            "translation_ru": "в Хельсинки",
-        },
-    ],
-    "note_ru": "",
-    "suggestion": None,
+
+
+def _word(surface, lemma, translation, is_proper=False) -> dict:
+    return {
+        "surface": surface,
+        "lemma": lemma,
+        "form_ru": "форма",
+        "translation_ru": translation,
+        "is_proper": is_proper,
+    }
+
+
+def _phrase(translation, words) -> dict:
+    return {
+        "is_idiom": False,
+        "phrase_fi": "",
+        "translation_ru": translation,
+        "words": words,
+        "note_ru": "",
+        "suggestion": None,
+    }
+
+
+PHRASES = {
+    "asuu Helsingissä": _phrase(
+        "живёт в Хельсинки",
+        [_word("asuu", "asua", "живёт"), _word("Helsingissä", "Helsinki", "в Хельсинки", True)],
+    ),
+    # 10.9: a name opening the sentence keeps its capital.
+    "Kalle tuli": _phrase(
+        "Калле пришёл", [_word("Kalle", "Kalle", "Калле", True), _word("tuli", "tulla", "пришёл")]
+    ),
+    # 10.9: a lemma the FST does not give - its variants, no ⚠️.
+    "tuli kotiin": _phrase(
+        "пришёл домой", [_word("tuli", "tulia", "пришёл"), _word("kotiin", "koti", "домой")]
+    ),
 }
+SENTENCE_RU["Kalle tuli kotiin myöhään illalla."] = "Калле пришёл домой поздно вечером."
 
 
 def _response(payload: dict):
@@ -148,7 +170,7 @@ class FakeOpenAI:
             answer = dict(WORDS[payload["word"]])
         else:
             assert name == FI_PHRASE_SCHEMA_NAME, name
-            answer = dict(PHRASE)
+            answer = dict(PHRASES[payload["phrase"]])
         if "sentence_ru" in schema["properties"]:
             answer["sentence_ru"] = SENTENCE_RU[sentence]
         return _response(answer)
@@ -638,6 +660,41 @@ async def test_a_phrase_takes_the_cached_sentence(client, fake, session_factory)
         note = await session.scalar(select(Note).where(Note.kind == "pattern"))
         assert note.example_ru == "Она живёт в Хельсинки."
         assert note.example_fi == "Hän asuu Helsingissä."
+
+
+async def phrase_answer(client, chapter_id, paragraph, start, end) -> dict:
+    body = {"chapter_id": chapter_id, "paragraph": paragraph, "start": start, "end": end}
+    response = await client.post("/api/phrase", json=body, headers=header())
+    assert response.status == 200, await response.text()
+    return await response.json()
+
+
+async def test_a_phrase_shows_the_model_the_fst_lemmas(client, fake):
+    chapter_id = (await new_text(client))["text"]["chapters"][0]["id"]
+    await phrase_answer(client, chapter_id, 1, 0, 1)
+    [call] = fake.calls(FI_PHRASE_SCHEMA_NAME)
+    marked = json.loads(call["input"])["marked_words"]
+    assert [w["fi"] for w in marked] == ["Kalle", "tuli"]
+    assert "Kalle" in marked[0]["fst_lemmas"] and "kalle" in marked[0]["fst_lemmas"]
+    assert marked[1]["fst_lemmas"] == ["tulla", "tuli"]
+    schema = call["text"]["format"]["schema"]
+    assert "is_proper" in schema["properties"]["words"]["items"]["properties"]
+
+
+async def test_a_name_opening_the_sentence_keeps_its_capital(client):
+    chapter_id = (await new_text(client))["text"]["chapters"][0]["id"]
+    data = await phrase_answer(client, chapter_id, 1, 0, 1)
+    assert data["phrase_fi"] == "Kalle tuli"
+    assert "is_proper" not in data["words"][0]
+
+
+async def test_a_lemma_not_from_the_fst_shows_its_variants_without_a_warning(client):
+    chapter_id = (await new_text(client))["text"]["chapters"][0]["id"]
+    data = await phrase_answer(client, chapter_id, 1, 1, 2)
+    assert data["words"][0]["lemma"] == "tulla / tuli"
+    assert data["words"][1]["lemma"] == "koti"
+    assert data["unknown_words"] == []
+    assert data["sentence_ru"] == "Калле пришёл домой поздно вечером."
 
 
 async def test_a_book_lookup_is_unchanged(session_factory, tmp_path):
