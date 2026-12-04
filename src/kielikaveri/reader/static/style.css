@@ -82,6 +82,32 @@ body.with-popup main { padding-bottom: 50vh; }
   opacity: 1; font-size: 0.95rem;
   background: transparent; color: var(--hint);
 }
+/* П10 (10.8): the popup's text can be selected and copied, unlike the
+   chapter's words (their long press is the phrase drag). */
+.popup {
+  user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
+}
+/* П10: 📋 next to 🔊, the sentence's 📋 on a line of its own. */
+.popup .copy { width: auto; min-width: 56px; padding: 8px 14px; font-size: 1.2rem; }
+.sentence-copy { margin: 2px 0 6px; }
+.sentence-copy .copy {
+  width: auto; padding: 4px 10px; font-size: 0.85rem;
+  background: transparent; color: var(--link);
+}
+/* П10: a phrase's breakdown, its note and the better pick (💡). */
+.breakdown { list-style: none; margin: 0 0 6px; padding: 0; }
+.breakdown li { padding: 1px 0; }
+.breakdown-box { margin: 0 0 6px; }
+.breakdown-box summary { cursor: pointer; color: var(--hint); font-size: 0.9rem; }
+.note-ru { font-style: italic; }
+.popup .suggestion { text-align: left; padding: 8px 12px; margin: 4px 0 8px; font-size: 0.95rem; }
+/* 📋's fallback: the textarea execCommand("copy") selects, out of sight;
+   the last resort, the text to select by hand. */
+.copy-buffer {
+  position: fixed; top: 0; left: -9999px; width: 1px; height: 1px; opacity: 0;
+}
+.copy-manual { user-select: text; -webkit-user-select: text; -webkit-touch-callout: default; }
+
 /* П9: "⟷ Выражение" after 🔊 and ➕, and its hint. */
 .popup .phrase-start { width: auto; padding: 8px 12px; font-size: 0.95rem; margin-left: auto; }
 .popup .hint-line { margin-bottom: 10px; }
@@ -157,6 +183,10 @@ button.secondary { background: var(--card); color: var(--text); }
 .face .answer { font-size: 1.5rem; font-weight: 600; }
 .face .example { font-size: 1rem; }
 .face .speak { width: auto; min-width: 56px; padding: 8px 14px; font-size: 1.2rem; margin-top: 4px; }
+/* П10: 🔊 and the 📋s on a card's back; the breakdown reads left to right. */
+.face .card-tools { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 4px; }
+.face .copy { width: auto; padding: 8px 12px; font-size: 0.95rem; }
+.face .breakdown { text-align: left; font-size: 0.95rem; }
 
 .hint { text-align: center; }
 .rate { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -196,6 +226,7 @@ button.danger { color: #d63031; }
 .word-head h1 { margin: 0; }
 .word .speak { width: auto; min-width: 56px; padding: 8px 14px; font-size: 1.2rem; flex: none; }
 .word .speak:disabled { opacity: 0.5; cursor: default; }
+.word .copy { width: auto; min-width: 48px; padding: 8px 12px; font-size: 1.1rem; flex: none; }
 .word .translation { font-size: 1.15rem; }
 /* П8 (8.2): ✍️ right of the lemma and of the translation; the text is a
    tap target too. The field takes the line's place. */

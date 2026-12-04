@@ -81,6 +81,12 @@ FAKE_TELEGRAM_JS = """\
 })();
 """
 
+# П10: the free combination of the plan's example, as in the text.
+VILAHTELEVISTA_FI = (
+    "Minä tunsin hänen kiihottuneen kyselyistään, hänen päässään vilahtelevista kuvista."
+)
+VILAHTELEVISTA_START = VILAHTELEVISTA_FI.index("vilahtelevista kuvista")
+
 CARDS = [
     {
         "id": "c-talo",
@@ -136,6 +142,50 @@ CARDS = [
         "example_fi": "Hän piti huolta äidistään koko talven.",
         "example_ru": "Всю зиму он заботился о матери.",
         "phrase_span": [4, 15],
+        # П10: the breakdown and the note ride on a phrase's card.
+        "is_idiom": True,
+        "words": [
+            {
+                "surface": "piti",
+                "lemma": "pitää",
+                "form_ru": "прош. вр., 3 л. ед. ч.",
+                "translation_ru": "держать",
+            },
+            {
+                "surface": "huolta",
+                "lemma": "huoli",
+                "form_ru": "партитив",
+                "translation_ru": "забота",
+            },
+        ],
+        "note_ru": "",
+    },
+    {
+        "id": "c-phrase-free",
+        "type": "recognition",
+        "kind": "pattern",
+        "lemma": "vilahtelevista kuvista",
+        "translation_ru": "от мелькающих картинок",
+        "example_fi": VILAHTELEVISTA_FI,
+        "example_ru": "Я чувствовал, что он возбуждён от своих расспросов,"
+        " от мелькающих у него в голове картинок.",
+        "phrase_span": [VILAHTELEVISTA_START, VILAHTELEVISTA_START + len("vilahtelevista kuvista")],
+        "is_idiom": False,
+        "words": [
+            {
+                "surface": "vilahtelevista",
+                "lemma": "vilahdella",
+                "form_ru": "причастие наст. вр. от vilahdella, мн. ч., элатив",
+                "translation_ru": "мелькать",
+            },
+            {
+                "surface": "kuvista",
+                "lemma": "kuva",
+                "form_ru": "мн. ч., элатив",
+                "translation_ru": "картинка",
+            },
+        ],
+        "note_ru": "-sta здесь от kiihottua jostakin «возбуждаться от чего-то»",
     },
     {
         "id": "c-phrase-ru",
@@ -146,6 +196,22 @@ CARDS = [
         "example_fi": "Pidä kiinni kaiteesta!",
         "example_ru": "Держись за перила!",
         "phrase_span": [0, 11],
+        "is_idiom": True,
+        "words": [
+            {
+                "surface": "Pidä",
+                "lemma": "pitää",
+                "form_ru": "повелит. накл., 2 л. ед. ч.",
+                "translation_ru": "держать",
+            },
+            {
+                "surface": "kiinni",
+                "lemma": "",
+                "form_ru": "наречие",
+                "translation_ru": "крепко",
+            },
+        ],
+        "note_ru": "kiinni pitää управляет элативом: kaiteesta «за перила».",
     },
 ]
 DECKS = [{"id": "d-book", "name": "Покаянные дни - гл.1"}, {"id": "d-add", "name": "Мои слова"}]

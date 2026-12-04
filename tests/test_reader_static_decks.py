@@ -409,6 +409,9 @@ async def test_stub_note_detail_move_edit_delete():
             "forms_verified",
             "deck",
             "cards",
+            "words",
+            "note_ru",
+            "is_idiom",
         }
         assert note["deck"]["chapter"]["id"] == CHAPTER_ID
         card_keys = {"type", "form", "form_label", "status", "state", "due", "reps", "lapses"}
@@ -506,7 +509,7 @@ def test_word_screen_edits_in_place():
     assert '"📂 Перенести"' in note and '"🗑 Удалить"' in note
     assert note.count("editableRow(") == 2
     # 🔊 is the lemma line's own button, after ✍️.
-    assert 'after: speakButton("lemma", "Произнести слово")' in note
+    assert 'after: [speakButton("lemma", "Произнести слово"),' in note
     row = _function("editableRow")
     assert '"✍️"' in row and "✏️" not in APP_JS
     assert 'pen.addEventListener("click", open)' in row

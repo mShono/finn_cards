@@ -33,18 +33,33 @@ What to try:
   answers 404 (GET /stub/undelete brings the seed back).
 - Delete every deck: the next list makes "Общая" again, like the bot.
 
-Phrases (П9), in "📖 Книги" -> "Глава 1" (or "📖 Открыть главу"):
+Phrases (П9, П10), in "📖 Книги" -> "Глава 1" (or "📖 Открыть главу"):
 - hold a word 350 ms (the mouse button, or a finger in the dev tools' touch
-  mode), then drag over the next words: at most 4, never past the sentence;
-  release -> the phrase popup. "piti huolta" and "Pidä kiinni" are idioms,
-  "Äänekoski oli" carries ⚠️ (unknown_words), the rest free combinations.
+  mode), then drag over the next words: at most 5, never past the sentence;
+  release -> the phrase popup. "piti huolta" and "Pidä kiinni" are idioms
+  (dictionary form, "устойчивое выражение"), "Äänekoski oli" carries ⚠️
+  (unknown_words), the rest free combinations "как в тексте".
+- П10: every popup has "Разбор" (a row per word), 📋 next to 🔊 and
+  "📋 предложение целиком". The last paragraph's "vilahtelevista kuvista"
+  shows note_ru and "💡 Лучше учить: hänen päässään vilahtelevista kuvista";
+  a tap on 💡 marks those 4 words as a drag does and asks /api/phrase for
+  them. "piti huolta" and "Pidä kiinni" have a 💡 too. "kyselyistään, ...
+  kuvista" is 5 words (folded "Разбор").
   ➕ saves a pattern note in "Покаянные дни - гл.1"; the second ➕ (or the
   popup again) says "✓ уже в колоде".
 - the fallback: tap a word, "⟷ Выражение", tap the phrase's last word.
 - /api/phrase waits --llm-delay seconds and follows GET /stub/llm/<mode>
-  like the lemma edit; a range of 1 or 5 words or across sentences is 400.
+  like the lemma edit; a range of 1 or 6 words or across sentences is 400.
+- П10 10.7: open ✍️ on a word screen (or rename a deck), then tap 🔊,
+  "📂 Перенести", "🗑 Удалить" or the "← Back" button: the field closes, the
+  old text is back, nothing else happens. With the lemma's "…" (waiting
+  --llm-delay) a tap outside does not cancel the edit.
+- П10 10.8: 📋 by the lemma and the example on a word screen, on a card's
+  back; text in the popups can be selected. "vilahtelevista kuvista" in
+  "Общая" shows "Разбор" and the note instead of forms.
 - ?debug=touch on any screen: the last 20 touch/pointer events on top.
-- The learning tab has two phrase cards (🇫🇮 and 🇷🇺) with the phrase marked.
+- The learning tab has phrase cards (🇫🇮 and 🇷🇺) with the phrase marked;
+  their backs show "Разбор" and the note (П10).
 
 Also used by tests/test_reader_static_decks.py, which keeps it in step with
 the contract.
@@ -95,19 +110,113 @@ CHAPTER_TEXT = [
         "– Pidä kiinni kaiteesta! Äänekoski oli kaukana.",
         ["– Держись за перила!", "До Ээнекоски было далеко."],
     ),
+    # П10's example (plan, "Что не так"): "vilahtelevista kuvista" is a free
+    # combination, "hänen päässään vilahtelevista kuvista" the better pick.
+    (
+        (
+            "Minä tunsin hänen kiihottuneen kyselyistään, hänen päässään vilahtelevista kuvista."
+            " Hän ei nukkunut."
+        ),
+        [
+            (
+                "Я чувствовал, что он возбуждён от своих расспросов, от мелькающих у него"
+                " в голове картинок."
+            ),
+            "Он не спал.",
+        ],
+    ),
 ]
-# П9: what the model would make of a few ranges (the words lowercased);
-# anything else is a free combination, its words as they stand.
+VILAHTELEVISTA_NOTE = "-sta здесь от kiihottua jostakin «возбуждаться от чего-то»"
+# П9/П10: what the model would make of a few ranges (the words lowercased).
+# A set phrase (is_idiom) has its dictionary form; anything else is a free
+# combination, as it stands in the text. suggestion: (start, end, phrase_ru)
+# in the paragraph's word numbers, the 💡 better pick.
 PHRASES = {
-    ("piti", "huolta"): ("pitää huolta jostakin", "заботиться о ком-то", True),
-    ("piti", "huolta", "äidistään"): ("pitää huolta äidistä", "заботиться о матери", True),
-    ("pidä", "kiinni"): ("pitää kiinni jostakin", "держаться за что-то", True),
-    ("pidä", "kiinni", "kaiteesta"): ("pitää kiinni kaiteesta", "держаться за перила", True),
+    ("piti", "huolta"): {
+        "phrase_fi": "pitää huolta jostakin",
+        "translation_ru": "заботиться о ком-то",
+        "is_idiom": True,
+        "note_ru": "",
+        "suggestion": (1, 3, "заботиться о матери"),
+    },
+    ("piti", "huolta", "äidistään"): {
+        "phrase_fi": "pitää huolta äidistä",
+        "translation_ru": "заботиться о матери",
+        "is_idiom": True,
+        "note_ru": "huolta pitää управляет элативом: äidistään «о своей матери».",
+    },
+    ("pidä", "kiinni"): {
+        "phrase_fi": "pitää kiinni jostakin",
+        "translation_ru": "держаться за что-то",
+        "is_idiom": True,
+        "note_ru": "",
+        "suggestion": (0, 2, "держись за перила"),
+    },
+    ("pidä", "kiinni", "kaiteesta"): {
+        "phrase_fi": "pitää kiinni kaiteesta",
+        "translation_ru": "держаться за перила",
+        "is_idiom": True,
+        "note_ru": "",
+    },
+    ("vilahtelevista", "kuvista"): {
+        "translation_ru": "от мелькающих картинок",
+        "is_idiom": False,
+        "note_ru": VILAHTELEVISTA_NOTE,
+        "suggestion": (5, 8, "мелькающие у него в голове картинки"),
+    },
+    ("päässään", "vilahtelevista", "kuvista"): {
+        "translation_ru": "от мелькающих в голове картинок",
+        "is_idiom": False,
+        "note_ru": VILAHTELEVISTA_NOTE,
+        "suggestion": (5, 8, "мелькающие у него в голове картинки"),
+    },
+    ("hänen", "päässään", "vilahtelevista", "kuvista"): {
+        "translation_ru": "от мелькающих у него в голове картинок",
+        "is_idiom": False,
+        "note_ru": VILAHTELEVISTA_NOTE,
+    },
+    ("kyselyistään", "hänen", "päässään", "vilahtelevista", "kuvista"): {
+        "translation_ru": "от своих расспросов, от мелькающих у него в голове картинок",
+        "is_idiom": False,
+        "note_ru": "Оба элатива (-sta) от kiihottua jostakin «возбуждаться от чего-то».",
+    },
+}
+# П10: the stub's breakdown of a word (lowercased): (lemma, translation,
+# form). A word not here gets lemma "" (the client shows its surface alone).
+STUB_WORDS = {
+    "minä": ("minä", "я", "номинатив"),
+    "tunsin": ("tuntea", "чувствовать", "прош. вр., 1 л. ед. ч."),
+    "hänen": ("hän", "он, она", "генитив"),
+    "kiihottuneen": ("kiihottua", "возбуждаться", "причастие прош. вр., генитив"),
+    "kyselyistään": ("kysely", "расспрос", "мн. ч., элатив, притяж. суфф. 3 л."),
+    "päässään": ("pää", "голова", "инессив, притяж. суфф. 3 л."),
+    "vilahtelevista": (
+        "vilahdella",
+        "мелькать",
+        "причастие наст. вр. от vilahdella, мн. ч., элатив",
+    ),
+    "kuvista": ("kuva", "картинка", "мн. ч., элатив"),
+    "hän": ("hän", "он, она", "номинатив"),
+    "piti": ("pitää", "держать", "прош. вр., 3 л. ед. ч."),
+    "huolta": ("huoli", "забота", "партитив"),
+    "äidistään": ("äiti", "мама", "элатив, притяж. суфф. 3 л."),
+    "pidä": ("pitää", "держать", "повелит. накл., 2 л. ед. ч."),
+    "kiinni": ("kiinni", "крепко, закрыто", "наречие"),
+    "kaiteesta": ("kaide", "перила", "элатив"),
+    "lähti": ("lähteä", "уходить", "прош. вр., 3 л. ед. ч."),
+    "talosta": ("talo", "дом", "элатив"),
+    "aikaisin": ("aikaisin", "рано", "наречие"),
+    "aamulla": ("aamu", "утро", "адессив"),
+    "talon": ("talo", "дом", "генитив"),
+    "ovi": ("ovi", "дверь", "номинатив"),
+    "oli": ("olla", "быть", "прош. вр., 3 л. ед. ч."),
+    "auki": ("auki", "открыто", "наречие"),
+    "kaukana": ("kaukana", "далеко", "наречие"),
 }
 # Words the stub's "FST" does not know: they come back in unknown_words.
 UNKNOWN_WORDS = {"äänekoski"}
 PHRASE_MIN_WORDS = 2
-PHRASE_MAX_WORDS = 4
+PHRASE_MAX_WORDS = 5
 
 NOUN_FORMS = {
     "genetiivi": "{}n",
@@ -168,6 +277,18 @@ def _cards(
     return cards
 
 
+def _words(surfaces: list[str]) -> list[dict]:
+    """The breakdown of a range (П10): {surface, lemma, form_ru,
+    translation_ru} per word, from STUB_WORDS; an unknown word has lemma ""."""
+    out = []
+    for surface in surfaces:
+        lemma, translation, form = STUB_WORDS.get(surface.casefold(), ("", "", ""))
+        out.append(
+            {"surface": surface, "lemma": lemma, "form_ru": form, "translation_ru": translation}
+        )
+    return out
+
+
 def _note(
     lemma: str,
     translation: str,
@@ -181,6 +302,9 @@ def _note(
     forms: bool = False,
     reviewed: bool = False,
     labels: bool = True,
+    words: list[dict] | None = None,
+    note_ru: str = "",
+    is_idiom: bool | None = None,
 ) -> dict:
     principal = (
         {key: pattern.format(lemma) for key, pattern in NOUN_FORMS.items()} if forms else None
@@ -197,6 +321,10 @@ def _note(
         "forms_verified": forms,
         "deck_id": deck_id,
         "cards": _cards(pos, principal, reviewed=reviewed, labels=labels),
+        # П10: a phrase's breakdown and note (from the note's meta).
+        "words": words or [],
+        "note_ru": note_ru,
+        "is_idiom": is_idiom,
     }
 
 
@@ -251,6 +379,22 @@ def _seed() -> tuple[dict[str, dict], list[dict]]:
             pos=None,
             example_fi="– Pidä kiinni kaiteesta!",
             example_ru="– Держись за перила!",
+            words=_words(["Pidä", "kiinni"]),
+            is_idiom=True,
+        ),
+        # A free combination (П10), as in the text, with its breakdown and
+        # note. In "Общая", so the chapter's ➕ on it still saves.
+        _note(
+            "vilahtelevista kuvista",
+            "от мелькающих картинок",
+            "d-general",
+            kind="pattern",
+            pos=None,
+            example_fi=CHAPTER_TEXT[4][0].split(" Hän ei")[0],
+            example_ru=CHAPTER_TEXT[4][1][0],
+            words=_words(["vilahtelevista", "kuvista"]),
+            note_ru=VILAHTELEVISTA_NOTE,
+            is_idiom=False,
         ),
         _note("ääni", "звук, голос", "d-orphan"),
         _note("Äänekoski", "Ээнекоски (город)", "d-orphan", pos="propn"),
@@ -351,6 +495,9 @@ def _note_detail(state: DecksState, note: dict) -> dict:
         "forms_verified": note["forms_verified"],
         "deck": _deck_ref(state, note, chapter=True),
         "cards": note["cards"],
+        "words": note["words"],
+        "note_ru": note["note_ru"],
+        "is_idiom": note["is_idiom"],
     }
 
 
@@ -601,11 +748,11 @@ async def chapter(request: web.Request) -> web.Response:
     return web.json_response(_chapter_json())
 
 
-def _phrase_range(body: dict) -> tuple[int, list[str], int] | web.Response:
-    """(paragraph, the range's words, the sentence's index) of a valid
-    phrase address, else the server's error (reader-phrase-api): 400 with no
-    body for bad types, 404 another chapter, 422 no such paragraph, 400
-    bad_range unless 2 to 4 words (start, end inclusive) of one sentence."""
+def _phrase_range(body: dict) -> tuple[int, int, int, int] | web.Response:
+    """(paragraph, start, end, the sentence's index) of a valid phrase
+    address, else the server's error (reader-phrase-api): 400 with no body
+    for bad types, 404 another chapter, 422 no such paragraph, 400 bad_range
+    unless 2 to 5 words (start, end inclusive) of one sentence."""
     paragraph, start, end = body.get("paragraph"), body.get("start"), body.get("end")
     if not isinstance(body.get("chapter_id"), str) or not all(
         isinstance(v, int) and not isinstance(v, bool) for v in (paragraph, start, end)
@@ -625,7 +772,7 @@ def _phrase_range(body: dict) -> tuple[int, list[str], int] | web.Response:
     sentence = sentence_of_word(text, start)
     if sentence is None or sentence != sentence_of_word(text, end):
         return bad
-    return paragraph, words[start : end + 1], split_sentences(text).index(sentence)
+    return paragraph, start, end, split_sentences(text).index(sentence)
 
 
 def _phrase_note(state: DecksState, phrase_fi: str) -> dict | None:
@@ -641,24 +788,45 @@ def _phrase_note(state: DecksState, phrase_fi: str) -> dict | None:
     )
 
 
-def _phrase(paragraph: int, words: list[str], sentence: int) -> dict:
-    known = PHRASES.get(tuple(word.casefold() for word in words))
-    if known:
-        phrase_fi, translation, is_idiom = known
-    else:
-        phrase_fi, translation, is_idiom = (
-            " ".join(words),
-            "сочетание без перевода (заглушка)",
-            False,
-        )
+def _surface(paragraph: int, start: int, end: int) -> str:
+    """Words start..end of a paragraph as they stand, the gaps between them
+    (commas too) included."""
+    pieces = split_words(CHAPTER_TEXT[paragraph][0])
+    return "".join(pieces[2 * start + 1 : 2 * end + 2])
+
+
+def _phrase(paragraph: int, start: int, end: int, sentence: int) -> dict:
+    """/api/phrase v2 (П10): a set phrase in its dictionary form, a free
+    combination as in the text (the first letter lowered when the stub
+    "knows" the word), a breakdown per word, a note and the 💡 pick."""
+    words = split_words(CHAPTER_TEXT[paragraph][0])[1::2][start : end + 1]
+    surface = _surface(paragraph, start, end)
+    known = PHRASES.get(tuple(word.casefold() for word in words), {})
+    phrase_fi = known.get("phrase_fi")
+    if phrase_fi is None:
+        first = words[0]
+        lower = STUB_WORDS.get(first.casefold(), ("",))[0] != ""
+        phrase_fi = first[0].lower() + surface[1:] if lower and first[0].isupper() else surface
+    suggestion = None
+    if "suggestion" in known:
+        s_start, s_end, phrase_ru = known["suggestion"]
+        suggestion = {
+            "start": s_start,
+            "end": s_end,
+            "surface": _surface(paragraph, s_start, s_end),
+            "phrase_ru": phrase_ru,
+        }
     ru = CHAPTER_TEXT[paragraph][1]
     return {
         "phrase_fi": phrase_fi,
-        "surface": " ".join(words),
-        "translation_ru": translation,
-        "is_idiom": is_idiom,
+        "surface": surface,
+        "translation_ru": known.get("translation_ru", "сочетание без перевода (заглушка)"),
+        "is_idiom": known.get("is_idiom", False),
         "sentence_ru": ru[min(sentence, len(ru) - 1)],
-        "unknown_words": [word for word in phrase_fi.split() if word.casefold() in UNKNOWN_WORDS],
+        "unknown_words": [word for word in words if word.casefold() in UNKNOWN_WORDS],
+        "words": _words(words),
+        "note_ru": known.get("note_ru", ""),
+        "suggestion": suggestion,
     }
 
 
@@ -687,7 +855,7 @@ async def phrase_cards(request: web.Request) -> web.Response:
     async with state.lock:
         if _phrase_note(state, answer["phrase_fi"]) is not None:
             return web.json_response({"status": "duplicate", "deck": CHAPTER_NAME})
-        paragraph, _, sentence = found
+        paragraph, _, _, sentence = found
         text = CHAPTER_TEXT[paragraph][0]
         start, end = split_sentences(text)[sentence]
         state.add_note(
@@ -699,6 +867,9 @@ async def phrase_cards(request: web.Request) -> web.Response:
                 pos=None,
                 example_fi=text[start:end],
                 example_ru=answer["sentence_ru"],
+                words=answer["words"],
+                note_ru=answer["note_ru"],
+                is_idiom=answer["is_idiom"],
             )
         )
     return web.json_response({"status": "saved", "deck": CHAPTER_NAME})

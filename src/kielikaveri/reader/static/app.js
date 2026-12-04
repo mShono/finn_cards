@@ -3,7 +3,8 @@
 // bottom popup with the tapped word's lookup, 🔊 and ➕, phrases picked by a
 // long press and a drag (or two taps), the learning screens (flashcards
 // rated by buttons) and the decks (lists, search, a word's card with its
-// edits).
+// edits). П10: a phrase's word-by-word breakdown and the better pick (💡),
+// a tap outside an open field cancels it, 📋 copies.
 // No build step. Book and card text is only ever set through textContent.
 "use strict";
 
@@ -99,13 +100,21 @@ function chapterSubtitle(chapter) {
 
 // What the BackButton does when no popup is open.
 let pageBack = null;
+// The in-place field that is open (П10, 10.7): {editor, cancel}, or null.
+// A tap outside it and the BackButton are its "Отмена" (cancelOpenEdit).
+let openEdit = null;
 
 function setBack(handler) {
   if (!tg) return;
   tg.BackButton.offClick(setBack.current || (() => {}));
-  setBack.current = handler;
+  // An open field takes the BackButton first: it closes, the screen stays.
+  setBack.current = handler
+    ? () => {
+      if (!cancelOpenEdit()) handler();
+    }
+    : null;
   if (handler) {
-    tg.BackButton.onClick(handler);
+    tg.BackButton.onClick(setBack.current);
     tg.BackButton.show();
   } else {
     tg.BackButton.hide();
@@ -123,6 +132,7 @@ let navigation = 0;
 
 function navigate(back) {
   closePopup();
+  openEdit = null;
   navigation += 1;
   setPageBack(back);
   return navigation;
@@ -207,7 +217,27 @@ function paragraph(pieces, index) {
     if (i % 2 === 1) p.append(el("span", { class: "w", "data-i": String((i - 1) / 2) }, piece));
     else if (piece) p.append(piece);
   });
+  paragraphPieces.set(p, pieces);
   return p;
+}
+
+// Each chapter paragraph's pieces, for its sentences' text (📋, П10).
+const paragraphPieces = new WeakMap();
+
+// The Finnish sentence word `index` of paragraph p stands in, as in the
+// text: from its first word to its last, with an opening quote before and
+// the punctuation after (the sentence cut is sentenceIds'). "" if unknown.
+function sentenceText(p, index) {
+  const pieces = paragraphPieces.get(p);
+  if (!pieces) return "";
+  const ids = sentenceIds(pieces);
+  const id = ids[index];
+  if (id === undefined) return "";
+  const first = ids.indexOf(id);
+  const last = ids.lastIndexOf(id);
+  const before = (pieces[2 * first] || "").match(/[«„“"'([]*$/)[0];
+  const after = (pieces[2 * last + 2] || "").match(/^\S*/)[0];
+  return before + pieces.slice(2 * first + 1, 2 * last + 2).join("") + after;
 }
 
 function nextBlock(next) {
@@ -230,6 +260,8 @@ function textBlock(chapter) {
   const text = el("div", { class: "text", lang: "fi" }, ...chapter.paragraphs.map(paragraph));
   // Each paragraph's words by sentence: a phrase stays inside one (П9).
   const sentences = chapter.paragraphs.map(sentenceIds);
+  // A released drag opens the phrase through openPhrase, as the two-tap
+  // fallback and the popup's 💡 do (П10): one way to mark and ask.
   const gesture = phraseGesture(text, sentences,
     (p, start, end) => openPhrase(chapter.id, p, start, end),
     (span) => openWord(chapter.id, span));
@@ -373,6 +405,9 @@ function renderLookup(data, address) {
   if (data.sentence_ru) {
     nodes.push(el("p", { class: "sentence muted small" }, "в оригинале: ", data.sentence_ru));
   }
+  const copyStatus = el("p", { class: "muted small copy-status" });
+  const p = current.span.closest("p");
+  nodes.push(sentenceCopy(sentenceText(p, address.token), copyStatus));
   if (data.fst_flagged || !data.in_dictionary) {
     nodes.push(el("p", { class: "warn small" },
       "⚠️ Словарь не знает это слово: может, это имя или ошибка перевода. Проверь."));
@@ -381,6 +416,9 @@ function renderLookup(data, address) {
   const speakError = el("p", { class: "muted small" });
   speak.addEventListener("click", () =>
     playSound(speak, speakError, (signal) => request("api/tts", { body: address, signal })));
+  // 📋 the word as it stands in the text (П10, 10.8).
+  const surface = current.span.textContent;
+  const copy = copyButton(() => surface, copyStatus, "Копировать слово");
   const add = el("button", { class: "add", type: "button", "aria-label": "В колоду" }, "➕");
   const addError = el("p", { class: "muted small" });
   if (data.in_deck) markAdded(add, "duplicate");
@@ -394,8 +432,8 @@ function renderLookup(data, address) {
     event.stopPropagation();
     startPhrasePick(address);
   });
-  nodes.push(el("div", { class: "actions" }, speak, add, phrase), speakError, addError);
-  popup.replaceChildren(...nodes);
+  nodes.push(el("div", { class: "actions" }, speak, copy, add, phrase), speakError, copyStatus, addError);
+  popup.replaceChildren(...nodes.filter(Boolean));
   keepVisible(current.span);
 }
 
@@ -561,7 +599,8 @@ document.addEventListener("click", (event) => {
 });
 
 // --- phrases (П9) -------------------------------------------------------------
-// 2 to 4 words in a row, inside one sentence of one paragraph, picked either
+// 2 to 5 words in a row (4 in П9; 5 since П10, so a 5-word 💡 opens too),
+// inside one sentence of one paragraph, picked either
 // by a long press and a drag over the words or, the fallback, by
 // "⟷ Выражение" in the word popup and a tap on the phrase's last word. The
 // address is {chapter_id, paragraph, start, end} in the word numbering of a
@@ -571,9 +610,9 @@ const LONG_PRESS_MS = 350;
 // Until when a click is the tail of a released long press, not a tap.
 let gestureClickUntil = 0;
 const MOVE_SLOP_PX = 10;
-const PHRASE_MAX_WORDS = 4;
+const PHRASE_MAX_WORDS = 5;
 const PHRASE_PICK_TEXT = "Тапни последнее слово выражения.";
-const PHRASE_RANGE_TEXT = "Выражение - от 2 до 4 слов подряд в одном предложении.";
+const PHRASE_RANGE_TEXT = "Выражение - от 2 до 5 слов подряд в одном предложении.";
 // Like reader/sentences.py: a sentence ends at . ! ? … (closing quotes after
 // it) before whitespace, unless the dot closes an abbreviation or an initial,
 // and only if what follows opens a sentence (a capital, a digit, a dash or
@@ -811,7 +850,9 @@ function phraseErrorText(error) {
 }
 
 // The phrase popup: POST /api/phrase {chapter_id, paragraph, start, end},
-// aborted like a word's lookup when the popup closes.
+// aborted like a word's lookup when the popup closes. The one way a range is
+// marked and asked about: a released drag, the two-tap fallback and the
+// popup's 💡 all come here.
 function openPhrase(chapterId, p, start, end) {
   const address = { chapter_id: chapterId, paragraph: Number(p.dataset.p), start, end };
   const key = `${chapterId}:${address.paragraph}:${start}-${end}`;
@@ -840,18 +881,104 @@ function openPhrase(chapterId, p, start, end) {
     });
 }
 
+// is_idiom true: a set phrase in its dictionary form; false: a free
+// combination, kept as it stands in the text (П10).
+function phraseKindText(isIdiom) {
+  return isIdiom ? "устойчивое выражение" : "как в тексте";
+}
+
+// A phrase's word-by-word breakdown (П10): [{surface, lemma, form_ru,
+// translation_ru}], from /api/phrase, a card or a note. Anything else (an
+// old card, another kind) is no breakdown.
+function phraseWords(words) {
+  if (!Array.isArray(words)) return [];
+  const text = (value) => (typeof value === "string" ? value : "");
+  return words
+    .filter((word) => word && typeof word === "object" && text(word.surface))
+    .map((word) => ({ surface: word.surface, lemma: text(word.lemma), form_ru: text(word.form_ru),
+      translation_ru: text(word.translation_ru) }));
+}
+
+// "vilahtelevista — vilahdella «мелькать», причастие наст. вр. ..."; an
+// unknown lemma ("") leaves the surface alone.
+function breakdownRow(word) {
+  const row = el("li", {}, el("span", { lang: "fi" }, word.surface));
+  if (word.lemma) row.append(" — ", el("b", { lang: "fi" }, word.lemma));
+  if (word.translation_ru) row.append(`${word.lemma ? "" : " —"} «${word.translation_ru}»`);
+  if (word.form_ru) row.append(`, ${word.form_ru}`);
+  return row;
+}
+
+function breakdownList(words) {
+  return el("ul", { class: "breakdown" }, ...words.map(breakdownRow));
+}
+
+// The popup's "Разбор": open with up to BREAKDOWN_OPEN_MAX words, folded
+// (a tap on "Разбор" opens it) when longer, so the popup stays short.
+const BREAKDOWN_OPEN_MAX = 3;
+
+function breakdownDetails(words) {
+  const details = el("details", { class: "breakdown-box" }, el("summary", {}, "Разбор"), breakdownList(words));
+  if (words.length <= BREAKDOWN_OPEN_MAX) details.open = true;
+  return details;
+}
+
+// note_ru: what governs the form ("-sta здесь от kiihottua jostakin ..."),
+// or nothing.
+function noteLine(noteRu) {
+  return typeof noteRu === "string" && noteRu ? el("p", { class: "note-ru muted small" }, noteRu) : null;
+}
+
+// The server's better pick (П10): {start, end, surface, phrase_ru}, word
+// numbers of the same paragraph. Kept only if it can be marked: 2 to
+// PHRASE_MAX_WORDS words that exist in p.
+function phraseSuggestion(data, p) {
+  const suggestion = data.suggestion;
+  if (!suggestion || typeof suggestion !== "object") return null;
+  const { start, end } = suggestion;
+  if (!Number.isInteger(start) || !Number.isInteger(end)) return null;
+  if (start < 0 || end <= start || end - start + 1 > PHRASE_MAX_WORDS) return null;
+  const words = paragraphWords(p);
+  if (end >= words.length) return null;
+  const surface = typeof suggestion.surface === "string" && suggestion.surface
+    ? suggestion.surface
+    : words.slice(start, end + 1).map((word) => word.textContent).join(" ");
+  return { start, end, surface, phraseRu: typeof suggestion.phrase_ru === "string" ? suggestion.phrase_ru : "" };
+}
+
 function renderPhrase(data, address) {
+  const p = current.span.closest("p");
+  const surface = data.surface || data.phrase_fi || "";
   const nodes = [el("p", { class: "lemma" }, el("b", { lang: "fi" }, data.phrase_fi))];
-  if (data.surface && data.surface !== data.phrase_fi) {
+  // A set phrase in its dictionary form: how it stands in the text, too. A
+  // free combination is the text already (maybe its first letter lowered).
+  if (data.surface && data.surface.toLowerCase() !== String(data.phrase_fi || "").toLowerCase()) {
     nodes.push(el("p", { class: "muted small" }, "в тексте: ", el("span", { lang: "fi" }, data.surface)));
   }
   nodes.push(
-    el("p", { class: "form muted" }, data.is_idiom ? "устойчивое выражение" : "свободное сочетание"),
     el("p", { class: "translation" }, data.translation_ru),
+    el("p", { class: "form muted" }, phraseKindText(data.is_idiom)),
   );
+  const words = phraseWords(data.words);
+  if (words.length) nodes.push(breakdownDetails(words));
+  nodes.push(noteLine(data.note_ru));
+  // 💡: the same range marking and /api/phrase as a released drag.
+  const suggestion = phraseSuggestion(data, p);
+  if (suggestion) {
+    const better = el("button", { class: "suggestion secondary", type: "button" },
+      `💡 Лучше учить: ${suggestion.surface}${suggestion.phraseRu ? ` — ${suggestion.phraseRu}` : ""}`);
+    better.addEventListener("click", (event) => {
+      // The popup is redrawn at once: not a tap outside it.
+      event.stopPropagation();
+      openPhrase(address.chapter_id, p, suggestion.start, suggestion.end);
+    });
+    nodes.push(better);
+  }
   if (data.sentence_ru) {
     nodes.push(el("p", { class: "sentence muted small" }, "в оригинале: ", data.sentence_ru));
   }
+  const copyStatus = el("p", { class: "muted small copy-status" });
+  nodes.push(sentenceCopy(sentenceText(p, address.start), copyStatus));
   const unknown = Array.isArray(data.unknown_words) ? data.unknown_words.filter(Boolean) : [];
   if (unknown.length) {
     nodes.push(el("p", { class: "warn small" }, "⚠️ Словарь не знает: ",
@@ -861,13 +988,102 @@ function renderPhrase(data, address) {
   const speakError = el("p", { class: "muted small" });
   speak.addEventListener("click", () =>
     playSound(speak, speakError, (signal) => request("api/phrase/tts", { body: address, signal })));
+  // 📋 the phrase as it stands in the text.
+  const copy = copyButton(() => surface, copyStatus, "Копировать выражение");
   const add = el("button", { class: "add", type: "button", "aria-label": "В колоду" }, "➕");
   const addError = el("p", { class: "muted small" });
   if (data.in_deck) markAdded(add, "duplicate");
   else add.addEventListener("click", () => addCard(() => api("api/phrase/cards", { body: address }), add, addError));
-  nodes.push(el("div", { class: "actions" }, speak, add), speakError, addError);
-  popup.replaceChildren(...nodes);
+  nodes.push(el("div", { class: "actions" }, speak, copy, add), speakError, copyStatus, addError);
+  popup.replaceChildren(...nodes.filter(Boolean));
   keepVisible(current.span);
+}
+
+// --- 📋 copy (П10, 10.8) ------------------------------------------------------
+// navigator.clipboard.writeText inside the tap; if it is missing or refuses,
+// a hidden textarea and execCommand("copy"); if that fails too, the text is
+// shown selected under the buttons with "Скопируй вручную". status is the
+// line the outcome is written to.
+
+const COPIED_TEXT = "Скопировано";
+const COPY_BY_HAND_TEXT = "Скопируй вручную: ";
+const COPIED_MS = 1500;
+let copiedShown = 0;
+
+function copyButton(getText, status, label, caption = "📋") {
+  const button = el("button", { class: "copy", type: "button", "aria-label": label }, caption);
+  button.addEventListener("click", () => copyText(getText(), status));
+  return button;
+}
+
+// The Finnish sentence's own 📋, on a line of its own (none without text).
+function sentenceCopy(sentence, status) {
+  if (!sentence) return null;
+  return el("div", { class: "sentence-copy" },
+    copyButton(() => sentence, status, "Копировать предложение", "📋 предложение целиком"));
+}
+
+function copyText(text, status) {
+  if (!text) return;
+  const copied = () => {
+    copiedShown += 1;
+    const mine = copiedShown;
+    status.replaceChildren(COPIED_TEXT);
+    setTimeout(() => {
+      if (copiedShown === mine && status.textContent === COPIED_TEXT) status.replaceChildren();
+    }, COPIED_MS);
+  };
+  const fallback = () => {
+    if (legacyCopy(text)) copied();
+    else copyByHand(text, status);
+  };
+  const clipboard = navigator.clipboard;
+  if (clipboard && typeof clipboard.writeText === "function") {
+    let pending = null;
+    try {
+      pending = clipboard.writeText(text);
+    } catch (_) {
+      pending = null;
+    }
+    if (pending && typeof pending.then === "function") {
+      pending.then(copied, fallback);
+      return;
+    }
+  }
+  fallback();
+}
+
+// The old way: a hidden, read-only textarea (no keyboard) selected and
+// copied. False when the browser refuses.
+function legacyCopy(text) {
+  const area = el("textarea", { class: "copy-buffer", readonly: "", "aria-hidden": "true", tabindex: "-1" });
+  area.value = text;
+  document.body.append(area);
+  let ok = false;
+  try {
+    area.select();
+    area.setSelectionRange(0, area.value.length);
+    ok = document.execCommand("copy") === true;
+  } catch (_) {
+    ok = false;
+  }
+  area.remove();
+  try {
+    window.getSelection().removeAllRanges();
+  } catch (_) {
+    // No selection API: nothing to clear.
+  }
+  return ok;
+}
+
+function copyByHand(text, status) {
+  const node = el("span", { class: "copy-manual", lang: "fi" }, text);
+  status.replaceChildren(COPY_BY_HAND_TEXT, node);
+  try {
+    window.getSelection().selectAllChildren(node);
+  } catch (_) {
+    // The text is there to select by hand.
+  }
 }
 
 // --- learning (П5) ------------------------------------------------------------
@@ -1141,6 +1357,14 @@ function showCard(data) {
     el("p", { class: "muted small", lang: text.frontLang }, text.front),
     el("p", { class: "answer", lang: text.answerLang }, text.answer),
     text.label ? el("p", { class: "muted small", lang: "fi" }, text.label) : null);
+  // A phrase's back (П10): its word-by-word breakdown and what governs the
+  // form, under the answer. Old cards have neither: nothing is added.
+  if (card.kind === "pattern") {
+    const words = phraseWords(card.words);
+    if (words.length) back.append(breakdownList(words));
+    const note = noteLine(card.note_ru);
+    if (note) back.append(note);
+  }
   // A phrase's sentence has the phrase marked (П9). The sentence the front
   // already showed as context is not repeated: a phrase's (or an /add
   // construction's) back is the answer and the other side's sentence.
@@ -1151,6 +1375,9 @@ function showCard(data) {
     back.append(el("p", { class: "example muted" }, card.example_ru));
   }
   const speakError = el("p", { class: "muted small" });
+  // 🔊 the example, 📋 the word (or phrase) and 📋 the example (П10, 10.8).
+  const copyStatus = el("p", { class: "muted small copy-status" });
+  const tools = el("div", { class: "card-tools" });
   if (card.example_fi) {
     const speak = el("button", { class: "speak", type: "button", "aria-label": "Произнести пример" }, "🔊");
     speak.addEventListener("click", () =>
@@ -1161,8 +1388,17 @@ function showCard(data) {
             if (isConflict(error, "session_gone") && view === navigation) showSessionGone();
             throw error;
           })));
-    back.append(speak, speakError);
+    tools.append(speak);
   }
+  if (card.lemma) {
+    tools.append(copyButton(() => card.lemma, copyStatus,
+      card.kind === "pattern" ? "Копировать выражение" : "Копировать слово",
+      card.kind === "pattern" ? "📋 выражение" : "📋 слово"));
+  }
+  if (card.example_fi) {
+    tools.append(copyButton(() => card.example_fi, copyStatus, "Копировать пример", "📋 пример"));
+  }
+  back.append(tools, speakError, copyStatus);
   ui.inner = el("div", { class: "flashcard-inner" }, front, back);
   ui.node = el("div", { class: "flashcard", role: "button", tabindex: "0",
     "aria-label": "Карточка: нажми, чтобы перевернуть" }, ui.inner);
@@ -1411,6 +1647,12 @@ function inlineEditor(guard, { value = "", placeholder = "", maxLength = 0, labe
   const submit = () => {
     if (!guard.busy) onSubmit(input.value.trim(), editor);
   };
+  // "Отмена", Esc, a tap outside the field and the BackButton (П10, 10.7).
+  const cancelEdit = () => {
+    if (guard.busy) return;
+    if (openEdit && openEdit.editor === editor) openEdit = null;
+    onCancel();
+  };
   save.addEventListener("click", submit);
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
@@ -1418,15 +1660,55 @@ function inlineEditor(guard, { value = "", placeholder = "", maxLength = 0, labe
       submit();
     } else if (event.key === "Escape") {
       event.preventDefault();
-      if (!guard.busy) onCancel();
+      cancelEdit();
     }
   });
-  cancel.addEventListener("click", () => {
-    if (!guard.busy) onCancel();
-  });
+  cancel.addEventListener("click", cancelEdit);
   editor.node = el("div", { class: "editor" }, input, el("div", { class: "pair" }, save, cancel), error);
+  // One field open at a time: this one is now the one a tap outside closes.
+  openEdit = { editor, cancel: cancelEdit };
   return editor;
 }
+
+// "Отмена" of the open field, unless there is none, it has left the page
+// (saved, or closed by its own screen) or its edit is already sent (the
+// lemma's "…" while the model works: that request is not cancelled). True
+// when it closed.
+function cancelOpenEdit() {
+  const edit = openEdit;
+  if (!edit) return false;
+  if (!edit.editor.node.isConnected) {
+    openEdit = null;
+    return false;
+  }
+  if (edit.editor.guard.busy) return false;
+  edit.cancel();
+  return true;
+}
+
+// 10.7: while a field is open, a tap anywhere but the field and its
+// "Сохранить"/"Отмена" is "Отмена", and only that: the tapped button (🔊,
+// "📂 Перенести", "🗑 Удалить", another ✍️...) does nothing. Caught in the
+// capture phase on the press, before any handler of the page; the click the
+// press ends in is swallowed too.
+const CANCEL_SWALLOW_MS = 2000;
+let swallowClickUntil = 0;
+
+document.addEventListener("pointerdown", (event) => {
+  swallowClickUntil = 0;
+  if (!openEdit || !(event.target instanceof Node)) return;
+  if (openEdit.editor.node.contains(event.target)) return;
+  if (!cancelOpenEdit()) return;
+  swallowClickUntil = Date.now() + CANCEL_SWALLOW_MS;
+  event.stopPropagation();
+}, true);
+
+document.addEventListener("click", (event) => {
+  if (Date.now() >= swallowClickUntil) return;
+  swallowClickUntil = 0;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}, true);
 
 function editorBusy(editor, busy) {
   setGuard(editor.guard, busy);
@@ -1842,6 +2124,7 @@ function renderNote(view, note, back) {
   const guard = makeGuard();
   const reopen = () => showNote(note.id, back);
   const speakError = el("p", { class: "muted small" });
+  const copyStatus = el("p", { class: "muted small copy-status" });
   const speakButton = (what, label) => {
     const button = el("button", { type: "button", class: "speak", "aria-label": label }, "🔊");
     button.addEventListener("click", () =>
@@ -1862,7 +2145,8 @@ function renderNote(view, note, back) {
     cls: "word-head",
     text: el("h1", { lang: "fi" }, note.lemma),
     label: "Изменить слово",
-    after: speakButton("lemma", "Произнести слово"),
+    after: [speakButton("lemma", "Произнести слово"),
+      copyButton(() => note.lemma, copyStatus, "Копировать слово")],
     field: "lemma",
     value: note.lemma,
     placeholder: "Слово по-фински",
@@ -1885,14 +2169,24 @@ function renderNote(view, note, back) {
     nodes.push(el("p", { class: "muted small" }, "разговорное: ", el("span", { lang: "fi" }, note.puhekieli)));
   }
   nodes.push(translationRow);
+  // A phrase (П10): set or as in the text; old notes say neither (null).
+  if (note.kind === "pattern" && typeof note.is_idiom === "boolean") {
+    nodes.push(el("p", { class: "muted small" }, phraseKindText(note.is_idiom)));
+  }
   if (note.example_fi) {
     nodes.push(el("div", { class: "example-line" },
-      el("p", { lang: "fi" }, note.example_fi), speakButton("example", "Произнести пример")));
+      el("p", { lang: "fi" }, note.example_fi), speakButton("example", "Произнести пример"),
+      copyButton(() => note.example_fi, copyStatus, "Копировать пример")));
   }
   if (note.example_ru) nodes.push(el("p", { class: "muted" }, note.example_ru));
-  nodes.push(speakError);
+  nodes.push(speakError, copyStatus);
 
-  // A phrase (kind "pattern", П9) has no forms.
+  // A phrase (kind "pattern", П9) has no forms: its breakdown and note
+  // instead (П10), when it has them.
+  const words = note.kind === "pattern" ? phraseWords(note.words) : [];
+  if (words.length) nodes.push(el("h2", {}, "Разбор"), breakdownList(words));
+  const noteRu = note.kind === "pattern" ? noteLine(note.note_ru) : null;
+  if (noteRu) nodes.push(noteRu);
   const forms = note.kind !== "pattern" && note.forms_verified && note.forms ? Object.entries(note.forms) : [];
   if (forms.length) {
     nodes.push(el("h2", {}, "Формы"), el("ul", { class: "forms" },
@@ -1936,8 +2230,8 @@ function renderNote(view, note, back) {
 }
 
 // A line of the word screen that edits in place: the text, ✍️ right of it
-// (and after it, e.g. the lemma's 🔊). A tap on ✍️ or on the text puts
-// inlineEditor in the line's place: Enter or "Сохранить" saves, Esc or
+// (and after it a node or a list, e.g. the lemma's 🔊 and 📋). A tap on ✍️
+// or on the text puts inlineEditor in the line's place: Enter or "Сохранить" saves, Esc or
 // "Отмена" brings the text back. One field at a time: edits.open closes the
 // one that is open. Errors (and the lemma's "…" while the model works) are
 // under the field.
@@ -1945,7 +2239,7 @@ function editableRow(view, guard, edits, errorNode, row) {
   const { cls, text, label, after, field, value, placeholder, note, reopen } = row;
   const line = el("div", { class: `editable ${cls}` });
   const pen = guardButton(guard, el("button", { type: "button", class: "edit-pen", "aria-label": label }, "✍️"));
-  const showText = () => line.replaceChildren(text, pen, ...(after ? [after] : []));
+  const showText = () => line.replaceChildren(text, pen, ...[].concat(after || []));
   const close = () => {
     if (edits.open === close) edits.open = null;
     showText();

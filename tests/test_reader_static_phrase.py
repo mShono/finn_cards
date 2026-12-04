@@ -23,6 +23,19 @@ PHRASE_CALLS = {
     "/api/phrase/tts": {"POST"},
 }
 AUTH = {"Authorization": "tma stub"}
+# /api/phrase v2 (П10).
+V2_KEYS = {
+    "phrase_fi",
+    "surface",
+    "translation_ru",
+    "is_idiom",
+    "sentence_ru",
+    "unknown_words",
+    "in_deck",
+    "words",
+    "note_ru",
+    "suggestion",
+}
 
 
 # --- calls and routes ---------------------------------------------------------
@@ -69,7 +82,7 @@ def test_words_are_not_selectable_and_have_no_callout():
 def test_long_press_and_drag():
     assert _const("LONG_PRESS_MS") == "350"
     assert _const("MOVE_SLOP_PX") == "10"
-    assert _const("PHRASE_MAX_WORDS") == "4"
+    assert _const("PHRASE_MAX_WORDS") == "5"
     body = _function("phraseGesture")
     assert "setTimeout(() => select(span), LONG_PRESS_MS)" in body
     assert "> MOVE_SLOP_PX) cancelPress()" in body
@@ -166,7 +179,8 @@ def test_phrase_popup_shows_the_contract_fields():
         "data.in_deck",
     ):
         assert field in body, field
-    assert '"устойчивое выражение" : "свободное сочетание"' in body
+    assert "phraseKindText(data.is_idiom)" in body
+    assert '"устойчивое выражение" : "как в тексте"' in _function("phraseKindText")
     assert "⚠️" in body and '"🔊"' in body and '"➕"' in body
     assert 'markAdded(add, "duplicate")' in body
     errors = _function("phraseErrorText")
@@ -240,15 +254,7 @@ async def test_stub_phrase_contract():
         response = await client.post("/api/phrase", json=_address(2, 1, 2), headers=AUTH)
         assert response.status == 200
         data = await response.json()
-        assert data.keys() == {
-            "phrase_fi",
-            "surface",
-            "translation_ru",
-            "is_idiom",
-            "sentence_ru",
-            "unknown_words",
-            "in_deck",
-        }
+        assert data.keys() == V2_KEYS
         assert data["phrase_fi"] == "pitää huolta jostakin" and data["is_idiom"]
         assert data["surface"] == "piti huolta" and not data["in_deck"]
 
@@ -257,10 +263,10 @@ async def test_stub_phrase_contract():
         ).json()
         assert unknown["unknown_words"] == ["Äänekoski"] and not unknown["is_idiom"]
 
-        # One word, five words, across a sentence, backwards, past the paragraph.
+        # One word, six words, across a sentence, backwards, past the paragraph.
         for bad in (
             _address(2, 1, 1),
-            _address(0, 0, 4),
+            _address(4, 0, 5),
             _address(2, 5, 6),
             _address(2, 2, 1),
             _address(0, 3, 5),
@@ -333,3 +339,248 @@ def test_pattern_back_does_not_repeat_the_context():
 
 def test_word_screen_knows_the_kind():
     assert 'note.kind !== "pattern"' in _function("renderNote")
+
+
+# --- П10: free combinations, the breakdown, 💡 --------------------------------
+
+
+def test_suggestion_goes_the_drag_way():
+    # 💡 marks the range and asks /api/phrase through openPhrase, the function
+    # a released drag (and the two-tap fallback) calls: no fetch of its own.
+    render = _function("renderPhrase")
+    assert "💡 Лучше учить: ${suggestion.surface}" in render
+    assert "suggestion.phraseRu ? ` — ${suggestion.phraseRu}`" in render
+    better = render.split('better.addEventListener("click"', 1)[1].split("});", 1)[0]
+    assert "openPhrase(address.chapter_id, p, suggestion.start, suggestion.end);" in better
+    assert "api(" not in better and "request(" not in better
+    assert "(p, start, end) => openPhrase(chapter.id, p, start, end)" in _function("textBlock")
+    assert "openPhrase(chapterId, p, start, end)" in _function("pickPhraseEnd")
+    assert APP_JS.count('api("api/phrase",') == 1
+    opened = _function("openPhrase")
+    assert 'span.classList.add("active")' in opened and "keepVisible(mine.span)" in opened
+    # Kept only when it can be marked: 2..PHRASE_MAX_WORDS words of the paragraph.
+    pick = _function("phraseSuggestion")
+    assert "end - start + 1 > PHRASE_MAX_WORDS" in pick and "end <= start" in pick
+    assert "end >= words.length" in pick and "Number.isInteger(start)" in pick
+
+
+def test_phrase_popup_breakdown_and_note():
+    render = _function("renderPhrase")
+    assert "phraseWords(data.words)" in render and "breakdownDetails(words)" in render
+    assert "noteLine(data.note_ru)" in render
+    # phrase_fi and the translation on top, then the label, the breakdown,
+    # the note, 💡 and the original sentence.
+    order = [
+        "data.phrase_fi",
+        "data.translation_ru",
+        "phraseKindText(data.is_idiom)",
+        "breakdownDetails(words)",
+        "noteLine(data.note_ru)",
+        "💡",
+        "data.sentence_ru",
+    ]
+    positions = [render.index(marker) for marker in order]
+    assert positions == sorted(positions)
+    details = _function("breakdownDetails")
+    assert 'el("summary", {}, "Разбор")' in details
+    assert "words.length <= BREAKDOWN_OPEN_MAX" in details and "details.open = true" in details
+    row = _function("breakdownRow")
+    assert "if (word.lemma)" in row and "«${word.translation_ru}»" in row
+    assert "`, ${word.form_ru}`" in row
+    # Missing or odd fields are no breakdown: old cards must not break.
+    words = _function("phraseWords")
+    assert "if (!Array.isArray(words)) return [];" in words
+    assert ".breakdown" in STYLE_CSS
+
+
+def test_learn_back_has_the_breakdown():
+    body = _function("showCard")
+    block = body.split('if (card.kind === "pattern") {', 1)[1].split("\n  }\n", 1)[0]
+    assert "phraseWords(card.words)" in block and "breakdownList(words)" in block
+    assert "noteLine(card.note_ru)" in block
+    # Under the answer, before the sentences.
+    assert body.index("breakdownList(words)") < body.index("phraseExample(card) :")
+    assert body.index('class: "answer"') < body.index("breakdownList(words)")
+
+
+def test_word_screen_breakdown_instead_of_forms():
+    body = _function("renderNote")
+    assert 'note.kind === "pattern" ? phraseWords(note.words) : []' in body
+    assert 'el("h2", {}, "Разбор"), breakdownList(words)' in body
+    assert "noteLine(note.note_ru)" in body
+    assert 'typeof note.is_idiom === "boolean"' in body
+    assert "phraseKindText(note.is_idiom)" in body
+    assert 'note.kind !== "pattern" && note.forms_verified' in body
+
+
+# --- П10 10.7: a tap outside an open field is "Отмена" ------------------------
+
+
+def _capture_listener(event: str) -> str:
+    """The body of the capture-phase document listener for `event`."""
+    head = f'document.addEventListener("{event}", (event) => {{'
+    for chunk in APP_JS.split(head)[1:]:
+        body = chunk.split("\n}", 1)[0]
+        if chunk[len(body) :].startswith("\n}, true);"):
+            return body
+    raise AssertionError(f"no capture listener for {event}")
+
+
+def test_outside_tap_cancels_the_open_field():
+    down = _capture_listener("pointerdown")
+    assert "openEdit.editor.node.contains(event.target)" in down
+    assert "if (!cancelOpenEdit()) return;" in down
+    assert "event.stopPropagation();" in down
+    assert "swallowClickUntil = Date.now() + CANCEL_SWALLOW_MS;" in down
+    # The click the press ends in does not reach the tapped button.
+    click = _capture_listener("click")
+    assert "event.preventDefault();" in click and "event.stopImmediatePropagation();" in click
+    assert "Date.now() >= swallowClickUntil" in click
+    cancel = _function("cancelOpenEdit")
+    # Gone from the page: nothing to cancel; sent ("…"): not cancelled.
+    assert "!edit.editor.node.isConnected" in cancel
+    assert "if (edit.editor.guard.busy) return false;" in cancel
+    assert "edit.cancel();" in cancel
+    editor = _function("inlineEditor")
+    assert "openEdit = { editor, cancel: cancelEdit };" in editor
+    assert 'cancel.addEventListener("click", cancelEdit);' in editor
+    assert "openEdit = null;" in _function("navigate")
+
+
+def test_back_button_cancels_the_open_field_first():
+    body = _function("setBack")
+    assert "if (!cancelOpenEdit()) handler();" in body
+    assert "tg.BackButton.onClick(setBack.current);" in body
+
+
+# --- П10 10.8: copying --------------------------------------------------------
+
+
+def test_popups_are_selectable_the_text_is_not():
+    rule = re.search(r"\n\.popup \{\s*(user-select[^}]*)\}", STYLE_CSS)
+    assert rule, "no user-select rule on the popup"
+    assert "user-select: text" in rule.group(1) and "-webkit-user-select: text" in rule.group(1)
+    words = re.search(r"\.text, \.text \.w \{([^}]*)\}", STYLE_CSS).group(1)
+    assert "user-select: none" in words
+    # The long press and the contextmenu are the chapter text's only.
+    assert APP_JS.count('"contextmenu"') == 2  # the text's listener and the debug list
+    assert 'text.addEventListener("contextmenu"' in _function("phraseGesture")
+    assert APP_JS.count('addEventListener("touchstart"') == 1
+
+
+def test_copy_buttons_and_fallbacks():
+    copy = _function("copyText")
+    assert "clipboard.writeText(text)" in copy and "pending.then(copied, fallback)" in copy
+    assert "legacyCopy(text)" in copy and "copyByHand(text, status)" in copy
+    assert _const("COPIED_TEXT") == '"Скопировано"'
+    assert _const("COPY_BY_HAND_TEXT") == '"Скопируй вручную: "'
+    legacy = _function("legacyCopy")
+    assert 'el("textarea", { class: "copy-buffer", readonly: ""' in legacy
+    assert 'document.execCommand("copy")' in legacy and "area.remove();" in legacy
+    assert "selectAllChildren(node)" in _function("copyByHand")
+    assert ".copy-buffer" in STYLE_CSS and ".copy-manual" in STYLE_CSS
+    # The word and the phrase as in the text, next to 🔊; the sentence too.
+    lookup = _function("renderLookup")
+    assert "const surface = current.span.textContent;" in lookup
+    assert 'el("div", { class: "actions" }, speak, copy, add, phrase)' in lookup
+    assert "sentenceCopy(sentenceText(p, address.token), copyStatus)" in lookup
+    phrase = _function("renderPhrase")
+    assert 'el("div", { class: "actions" }, speak, copy, add)' in phrase
+    assert "copyButton(() => surface, copyStatus" in phrase
+    assert "sentenceCopy(sentenceText(p, address.start), copyStatus)" in phrase
+    assert "sentenceIds(pieces)" in _function("sentenceText")
+    # The word screen's lemma and example, a card's back.
+    note = _function("renderNote")
+    assert "copyButton(() => note.lemma, copyStatus" in note
+    assert "copyButton(() => note.example_fi, copyStatus" in note
+    card = _function("showCard")
+    assert "copyButton(() => card.lemma, copyStatus" in card
+    assert "copyButton(() => card.example_fi, copyStatus" in card
+
+
+# --- П10: the stub's /api/phrase v2 -------------------------------------------
+
+
+async def test_stub_phrase_v2():
+    async with _stub() as client:
+
+        async def ask(paragraph, start, end):
+            response = await client.post(
+                "/api/phrase", json=_address(paragraph, start, end), headers=AUTH
+            )
+            assert response.status == 200, (paragraph, start, end)
+            data = await response.json()
+            assert data.keys() == V2_KEYS
+            return data
+
+        free = await ask(4, 7, 8)
+        assert free["phrase_fi"] == free["surface"] == "vilahtelevista kuvista"
+        assert not free["is_idiom"] and free["translation_ru"] == "от мелькающих картинок"
+        assert free["words"] == [
+            {
+                "surface": "vilahtelevista",
+                "lemma": "vilahdella",
+                "form_ru": "причастие наст. вр. от vilahdella, мн. ч., элатив",
+                "translation_ru": "мелькать",
+            },
+            {
+                "surface": "kuvista",
+                "lemma": "kuva",
+                "form_ru": "мн. ч., элатив",
+                "translation_ru": "картинка",
+            },
+        ]
+        assert free["note_ru"] == "-sta здесь от kiihottua jostakin «возбуждаться от чего-то»"
+        assert free["suggestion"] == {
+            "start": 5,
+            "end": 8,
+            "surface": "hänen päässään vilahtelevista kuvista",
+            "phrase_ru": "мелькающие у него в голове картинки",
+        }
+        # The suggestion's range is a valid address: 💡 opens it.
+        better = await ask(4, 5, 8)
+        assert better["surface"] == "hänen päässään vilahtelevista kuvista"
+        assert better["suggestion"] is None
+        # Five words, the comma kept as in the text.
+        five = await ask(4, 4, 8)
+        assert five["surface"] == "kyselyistään, hänen päässään vilahtelevista kuvista"
+        assert len(five["words"]) == 5
+        # A free combination opening the sentence: its first letter lowered.
+        assert (await ask(4, 0, 1))["phrase_fi"] == "minä tunsin"
+
+        idiom = await ask(2, 1, 2)
+        assert idiom["is_idiom"] and idiom["phrase_fi"] == "pitää huolta jostakin"
+        assert [word["lemma"] for word in idiom["words"]] == ["pitää", "huoli"]
+        start, end = idiom["suggestion"]["start"], idiom["suggestion"]["end"]
+        assert idiom["suggestion"]["surface"] == "piti huolta äidistään"
+        assert (await ask(2, start, end))["phrase_fi"] == "pitää huolta äidistä"
+        pida = await ask(3, 0, 1)
+        assert (await ask(3, pida["suggestion"]["start"], pida["suggestion"]["end"]))["is_idiom"]
+
+        # An unknown word: lemma "" in the breakdown.
+        unknown = await ask(3, 3, 4)
+        assert unknown["words"][0] == {
+            "surface": "Äänekoski",
+            "lemma": "",
+            "form_ru": "",
+            "translation_ru": "",
+        }
+
+        # ➕ keeps the breakdown on the note.
+        await client.post("/api/phrase/cards", json=_address(4, 7, 8), headers=AUTH)
+        notes = await (
+            await client.get(f"/api/decks/{CHAPTER_DECK}/notes?limit=100", headers=AUTH)
+        ).json()
+        saved = next(note for note in notes["notes"] if note["lemma"] == "vilahtelevista kuvista")
+        detail = await (await client.get(f"/api/notes/{saved['id']}", headers=AUTH)).json()
+        assert detail["words"] == free["words"] and detail["note_ru"] == free["note_ru"]
+        assert detail["is_idiom"] is False
+
+
+def test_learn_stub_has_a_phrase_with_its_breakdown():
+    free = next(card for card in CARDS if card["id"] == "c-phrase-free")
+    assert free["kind"] == "pattern" and free["is_idiom"] is False
+    assert [word["lemma"] for word in free["words"]] == ["vilahdella", "kuva"]
+    assert free["note_ru"]
+    start, end = free["phrase_span"]
+    assert free["example_fi"][start:end] == "vilahtelevista kuvista"
