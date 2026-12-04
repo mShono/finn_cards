@@ -102,6 +102,25 @@
               "type": "boolean",
               "description": "kind=pattern from the reader: a set expression (true) or a free combination of words (false)."
             },
+            "words": {
+              "type": "array",
+              "description": "kind=pattern from the reader: each marked word with its lemma (the FST's, or the word itself), the form in Russian and its translation.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["surface", "lemma", "form_ru", "translation_ru"],
+                "properties": {
+                  "surface": { "type": "string" },
+                  "lemma": { "type": "string" },
+                  "form_ru": { "type": "string" },
+                  "translation_ru": { "type": "string" }
+                }
+              }
+            },
+            "note_ru": {
+              "type": "string",
+              "description": "kind=pattern from the reader: one sentence on what governs the phrase's form; empty when none."
+            },
             "origin": { "type": "string", "enum": ["error", "text", "reader_phrase"] }
           }
         }

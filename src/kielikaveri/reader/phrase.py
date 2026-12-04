@@ -1,36 +1,56 @@
-"""A phrase picked in the reader: 2-4 words in a row, explained and saved
-as a card (plan 2026-11-20-kirjakaveri-reader, "П9").
+"""A phrase picked in the reader: 2-5 words in a row, explained and saved
+as a card (plan 2026-11-20-kirjakaveri-reader, "П9", "П10").
 
 The client names the phrase by its place only - chapter, paragraph and the
 first and last word's indices in fst_check.words(paragraph), both included,
 as a tap names a word. The words, their sentence and the original's
-paragraph come from the database (resolve_phrase): 2 to 4 words of one
+paragraph come from the database (resolve_phrase): 2 to 5 words of one
 sentence, or the request is refused (BadRangeError, 400).
 
-One strict-schema call (reader_phrase, the lookup's model) gives the
-phrase's dictionary form (verb in the infinitive, the government as
-jostakin / jotakin / johonkin), its translation in context, whether it is a
-set expression, and which of the original's numbered sentences the Finnish
-one renders - shown as the author wrote them, as for a word. Every word of
-the dictionary form is checked by the FST: what it does not know goes to
-`unknown_words` (⚠️ in the popup). The answer is kept even then - a name or
-a rare word can be real.
+One strict-schema call (reader_phrase v2, the lookup's model) decides
+first whether the words are a set expression (is_idiom), then gives:
+- a set expression in its dictionary form (verb in the infinitive, the
+  government as jostakin / jotakin / johonkin) with a dictionary
+  translation; a free combination is kept exactly as the book has it, with
+  the translation in the same form ("от мелькающих картинок") - its
+  phrase_fi is the chapter's own text, never the model's string;
+- a breakdown of each marked word: lemma, the form in Russian, the word's
+  translation;
+- note_ru: one sentence on what governs the form, if the sentence shows it
+  (a distant kiihottua jostakin);
+- suggestion: a better contiguous piece of the same sentence to learn
+  (2-5 words), numbered by the sentence's own words as the model was shown
+  them; the server maps them to paragraph indices and drops anything out of
+  the sentence, too short or long, or equal to the selection;
+- which of the original's numbered sentences the Finnish one renders.
+
+Nothing invented reaches the user (finish): a lemma of the breakdown is
+always the FST's or the word itself - the model's lemma is kept only when
+the FST gives it for that word, a participle is brought to its verb
+(juokseva -> juosta) when the FST has the participle reading, and a word
+the FST does not resolve goes to `unknown_words` (⚠️ in the popup), as does
+any word of an idiom's dictionary form the FST does not know. The answer
+is kept even then - a name or a rare word can be real.
 
 Results are cached in lookup_cache (phrase_key: model, schema version, the
-phrase, its marked sentence, the original paragraph). Two identical
-requests make one call: the second waits on the first's lock (keyed by the
-cache key, which the address determines) and finds the cache filled.
+phrase, its marked sentence, the original paragraph) as the model answered
+them, cleaned; finish() runs on every request, so the FST checks are never
+stale. Two identical requests make one call: the second waits on the
+first's lock (keyed by the cache key, which the address determines) and
+finds the cache filled.
 
-➕ saves a kind="pattern" note in the chapter's deck: lemma = the
-dictionary form, no part of speech and no forms (so no inflection cards),
-example_fi the whole Finnish sentence, example_ru the original's sentence,
-meta.surface / phrase_span / is_idiom, origin "reader_phrase". The dedup is
-the phrase string itself (canonical_key of a pattern); a double ➕ queues on
-one lock per user and address, and the unique index catches the rest.
+➕ saves a kind="pattern" note in the chapter's deck: lemma = phrase_fi,
+no part of speech and no forms (so no inflection cards), example_fi the
+whole Finnish sentence, example_ru the original's sentence,
+meta.surface / phrase_span / is_idiom / words / note_ru, origin
+"reader_phrase". The dedup is the phrase string itself (canonical_key of a
+pattern); a double ➕ queues on one lock per user and address, and the
+unique index catches the rest.
 
-Logs carry ids, word numbers, cache hits, tokens and time - never the
-phrase, the sentence or the answer. The whole path runs with RedactBookText
-on (the FST check and cards_save log the words they handle).
+Logs carry ids, word numbers, counts, cache hits, tokens and time - never
+the phrase, the sentence, the breakdown or the answer. The whole path runs
+with RedactBookText on (the FST check and cards_save log the words they
+handle).
 """
 
 from __future__ import annotations
@@ -46,6 +66,7 @@ from datetime import UTC, datetime
 from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from finn_cards.morphology import analyze, lemmatize, reading_lemma
 from kielikaveri.cards_save import DedupState, Usage, save_candidate
 from kielikaveri.db.models import Book, BookChapter, LookupCache, NoteKind
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
@@ -63,16 +84,17 @@ from kielikaveri.reader.lookup import (
 from kielikaveri.reader.sentences import sentence_of_word, split_sentences, word_span
 from kielikaveri.reader.warmup import Warmup
 from kielikaveri.translate.fst_check import unknown_words
+from kielikaveri.translate.fst_check import words as fst_words
 
 logger = logging.getLogger(__name__)
 
 MIN_WORDS = 2
-MAX_WORDS = 4
+MAX_WORDS = 5
 ORIGIN = "reader_phrase"
 
 
 class BadRangeError(Exception):
-    """Fewer than 2 or more than 4 words, words outside the paragraph, or
+    """Fewer than 2 or more than 5 words, words outside the paragraph, or
     words of two sentences (400 bad_range)."""
 
 
@@ -90,6 +112,12 @@ class PhraseTarget:
     span: tuple[int, int]
     source_paragraph: str
     source_sentences: list[str]
+    # The marked words (fst_check.words of the paragraph, start..end), the
+    # sentence's words and the paragraph index of the sentence's first
+    # word: the model numbers words within the sentence.
+    words: tuple[str, ...] = ()
+    sentence_words: tuple[str, ...] = ()
+    sentence_first: int = 0
 
     @property
     def marked_sentence(self) -> str:
@@ -113,7 +141,7 @@ def resolve_phrase(chapter: BookChapter, paragraph: int, start: int, end: int) -
     if not 0 <= paragraph < len(fi_paragraphs):
         raise NoSuchWordError("no such paragraph")
     if not MIN_WORDS <= end - start + 1 <= MAX_WORDS:
-        raise BadRangeError("2 to 4 words")
+        raise BadRangeError(f"{MIN_WORDS} to {MAX_WORDS} words")
     text = fi_paragraphs[paragraph]
     first = word_span(text, start)
     last = word_span(text, end)
@@ -140,20 +168,58 @@ def resolve_phrase(chapter: BookChapter, paragraph: int, start: int, end: int) -
         span=(first[0] - s_start, last[1] - s_start),
         source_paragraph=source,
         source_sentences=source_sentences,
+        words=tuple(fst_words(text)[start : end + 1]),
+        sentence_words=tuple(fst_words(text[s_start:s_end])),
+        # A sentence starts at a word or before one (a dash, a quote),
+        # after whitespace: the words before it are words of the text before.
+        sentence_first=len(fst_words(text[:s_start])),
     )
 
 
 # --- the model ---------------------------------------------------------------------
 
 PHRASE_SCHEMA_NAME = "reader_phrase"
+_WORD_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["surface", "lemma", "form_ru", "translation_ru"],
+    "properties": {
+        "surface": {"type": "string"},
+        "lemma": {"type": "string"},
+        "form_ru": {"type": "string"},
+        "translation_ru": {"type": "string"},
+    },
+}
+_SUGGESTION_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["start", "end", "phrase_ru"],
+    "properties": {
+        "start": {"type": "integer"},
+        "end": {"type": "integer"},
+        "phrase_ru": {"type": "string"},
+    },
+}
 PHRASE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["phrase_fi", "is_idiom", "translation_ru", "source_sentences"],
+    # is_idiom first: the model decides it before the rest depends on it.
+    "required": [
+        "is_idiom",
+        "phrase_fi",
+        "translation_ru",
+        "words",
+        "note_ru",
+        "suggestion",
+        "source_sentences",
+    ],
     "properties": {
-        "phrase_fi": {"type": "string"},
         "is_idiom": {"type": "boolean"},
+        "phrase_fi": {"type": "string"},
         "translation_ru": {"type": "string"},
+        "words": {"type": "array", "items": _WORD_SCHEMA},
+        "note_ru": {"type": "string"},
+        "suggestion": {"anyOf": [_SUGGESTION_SCHEMA, {"type": "null"}]},
         "source_sentences": {"type": "array", "items": {"type": "integer"}},
     },
 }
@@ -161,32 +227,63 @@ PHRASE_SCHEMA = {
 PHRASE_INSTRUCTIONS = f"""\
 Ты помогаешь русскоязычной ученице (уровень B1-B2) читать финский перевод \
 русской книги. Тебе присылают финское предложение, в котором несколько слов \
-подряд отмечены скобками {MARK_OPEN} {MARK_CLOSE}, сами эти слова и \
-пронумерованные предложения русского оригинала того же абзаца. Ответь по схеме:
-- phrase_fi: отмеченное сочетание в словарной форме, как его записали бы в \
-словаре. Глагол - в первом инфинитиве (piti -> pitää), остальные слова - в \
-начальной форме, если их форму не требует сам глагол или выражение. Если \
-глагол управляет падежом, а отмеченное слово только заполняет это место \
-(его можно заменить любым другим), замени его местоимением jokin в том же \
-падеже: jostakin, jotakin, johonkin, jollakin, jollekin, jonkin; для людей - \
-jostakusta, jotakuta, jollekulle, jonkun. Примеры: «piti huolta lapsista» -> \
-«pitää huolta jostakin», «seinään nojaten» -> «nojata johonkin». Слова, без \
-которых выражения нет, оставь (pitää kiinni jostakin, lähteä liikkeelle). \
-Только настоящие финские \
-слова: без сокращений (jtk, jkn), без плюсов и окончаний через дефис. \
-Строчными буквами, имена собственные - как в тексте.
-- is_idiom: true, если это устойчивое выражение: фразеологизм, глагол с \
-управлением или связка, которую учат целиком. false, если слова просто \
-стоят рядом (свободное сочетание).
-- translation_ru: перевод сочетания в этом предложении, в словарной форме \
-(глагол в инфинитиве). Для устойчивого выражения - его русский эквивалент. \
-Если в русском оригинале есть слова, которые его переводят, возьми их.
+подряд отмечены скобками {MARK_OPEN} {MARK_CLOSE}, само отмеченное сочетание, \
+все слова предложения с номерами n (с нуля), номера первого и последнего \
+отмеченного слова и пронумерованные предложения русского оригинала того же \
+абзаца. Ответь по схеме:
+- is_idiom: реши первым делом. true - устойчивое выражение: глагол с \
+управлением (pitää huolta jostakin), фразеологизм, связка, которую учат \
+целиком (joka tapauksessa, lähteä liikkeelle). false - свободное сочетание, \
+где каждое слово значит своё: прилагательное или причастие с \
+существительным (vilahtelevista kuvista), существительное с притяжательным \
+местоимением или с другим существительным в генитиве (hänen päässään, talon \
+ovi), глагол со своим подлежащим или с дополнением, которое он не требует \
+(on tullut vieras), и подобное. true - только если сочетание записали бы в \
+словарь как одно целое; если сомневаешься - false.
+- phrase_fi: если is_idiom true - сочетание в словарной форме, как его \
+записали бы в словаре. Глагол - в первом инфинитиве (piti -> pitää), \
+остальные слова - в начальной форме, если их форму не требует сам глагол \
+или выражение. Если глагол управляет падежом, а отмеченное слово только \
+заполняет это место (его можно заменить любым другим), замени его \
+местоимением jokin в том же падеже: jostakin, jotakin, johonkin, jollakin, \
+jollekin, jonkin; для людей - jostakusta, jotakuta, jollekulle, jonkun. \
+Примеры: «piti huolta lapsista» -> «pitää huolta jostakin», «seinään \
+nojaten» -> «nojata johonkin». Слова, без которых выражения нет, оставь \
+(pitää kiinni jostakin, lähteä liikkeelle). Только настоящие финские слова: \
+без сокращений (jtk, jkn), без плюсов и окончаний через дефис. Строчными \
+буквами, имена собственные - как в тексте. Если is_idiom false - отмеченные \
+слова ровно как в тексте, ничего не меняя.
+- translation_ru: если is_idiom true - русский эквивалент в словарной форме \
+(глагол в инфинитиве). Если false - перевод отмеченного фрагмента в той \
+форме, в какой он стоит в этом предложении: с тем числом, падежом и \
+предлогом, которые нужны в русском предложении (vilahtelevista kuvista \
+после kiihottua -> «от мелькающих картинок»), а не в начальной форме. По \
+возможности возьми слова русского оригинала.
+- words: по одному элементу на каждое отмеченное слово, по порядку. surface \
+- слово ровно как в тексте. lemma - его словарная форма; у причастия - \
+глагол в первом инфинитиве (vilahtelevista -> vilahdella, kiihottuneen -> \
+kiihottua). form_ru - разбор формы по-русски, коротко: «причастие наст. вр. \
+от vilahdella, мн. ч., элатив», «инессив ед. ч., притяж. суффикс 3 л.», \
+«генитив ед. ч.». translation_ru - перевод слова в этом предложении.
+- note_ru: одно короткое предложение о том, что управляет формой \
+сочетания, если это видно из предложения. Пример: «-sta здесь от kiihottua \
+jostakin „возбуждаться от чего-то“». Если сказать нечего - пустая строка.
+- suggestion: если в этом же предложении есть кусок из 2-5 слов подряд, \
+который полезнее учить, чем отмеченный (например, к «vilahtelevista \
+kuvista» добавить «hänen päässään» - «мелькающие в голове картинки»), дай \
+start и end - номера n его первого и последнего слова из списка слов \
+предложения - и phrase_ru, его перевод. Только слова подряд и только из \
+этого предложения. Подсказка - это отмеченные слова, расширенные или \
+сдвинутые: в ней должно быть хотя бы одно отмеченное слово, другое \
+сочетание из того же предложения не предлагай. Управляющий глагол, который \
+стоит далеко, в подсказку не бери - о нём скажи в note_ru. Если отмеченное \
+и так хорошо, null.
 - source_sentences: номера предложений оригинала, которые переводит финское \
 предложение. Обычно одно, иногда два соседних.
 """
 
 # Bumped when what the cache keeps changes without the prompt changing.
-_RESULT_VERSION = "phrase-1"
+_RESULT_VERSION = "phrase-2"
 
 
 def _fingerprint() -> str:
@@ -225,6 +322,34 @@ def _clean(value: object) -> str:
     return " ".join(value.split()) if isinstance(value, str) else ""
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _model_words(value: object) -> list[dict]:
+    """The model's breakdown, cleaned: what is not a usable entry is left
+    out (finish() fills the gap from the FST)."""
+    items = value if isinstance(value, list) else []
+    return [
+        {key: _clean(item.get(key)) for key in _WORD_SCHEMA["required"]}
+        for item in items
+        if isinstance(item, dict)
+    ]
+
+
+def _model_suggestion(value: object) -> dict | None:
+    """The model's suggestion as it gave it (word numbers of the sentence);
+    finish() decides whether it stands."""
+    if not isinstance(value, dict):
+        return None
+    if not _is_int(value.get("start")) or not _is_int(value.get("end")):
+        return None
+    phrase_ru = _clean(value.get("phrase_ru"))
+    if not phrase_ru:
+        return None
+    return {"start": value["start"], "end": value["end"], "phrase_ru": phrase_ru}
+
+
 async def _ask_model(
     client: AsyncOpenAI,
     breaker: CallBreaker,
@@ -236,6 +361,11 @@ async def _ask_model(
     payload = {
         "sentence_fi": target.marked_sentence,
         "phrase": target.surface,
+        "sentence_words": [{"n": n, "fi": word} for n, word in enumerate(target.sentence_words)],
+        "marked": {
+            "start": target.start - target.sentence_first,
+            "end": target.end - target.sentence_first,
+        },
         "original_sentences": [
             {"n": number, "ru": sentence} for number, sentence in enumerate(target.source_sentences)
         ],
@@ -264,14 +394,22 @@ async def _ask_model(
         raise LookupFailedError("response is not JSON") from None
     if not isinstance(answer, dict) or set(answer) != set(PHRASE_SCHEMA["required"]):
         raise LookupFailedError("response does not match the schema")
+    is_idiom = answer["is_idiom"]
     phrase_fi = _clean(answer["phrase_fi"])
     translation_ru = _clean(answer["translation_ru"])
-    if not phrase_fi or not translation_ru or not isinstance(answer["is_idiom"], bool):
+    if not isinstance(is_idiom, bool) or not translation_ru:
+        raise LookupFailedError("response has an empty field")
+    # A free combination's phrase_fi is the chapter's text (finish()); an
+    # idiom's is the model's, so it must be there.
+    if is_idiom and not phrase_fi:
         raise LookupFailedError("response has an empty field")
     return {
+        "is_idiom": is_idiom,
         "phrase_fi": phrase_fi,
         "translation_ru": translation_ru,
-        "is_idiom": answer["is_idiom"],
+        "words": _model_words(answer["words"]),
+        "note_ru": _clean(answer["note_ru"]),
+        "suggestion": _model_suggestion(answer["suggestion"]),
         "source_sentences": answer["source_sentences"],
     }
 
@@ -281,10 +419,202 @@ def _sentence_ru(target: PhraseTarget, numbers: object) -> tuple[str, bool]:
     or the whole paragraph (True) when the numbers are unusable."""
     count = len(target.source_sentences)
     items = numbers if isinstance(numbers, list) else []
-    chosen = sorted({n for n in items if isinstance(n, int) and not isinstance(n, bool)})
+    chosen = sorted({n for n in items if _is_int(n)})
     if not chosen or any(not 0 <= n < count for n in chosen):
         return target.source_paragraph.strip(), True
     return " ".join(target.source_sentences[n] for n in chosen), False
+
+
+# --- the server's check of the answer ------------------------------------------------
+
+
+def _tags(reading: str) -> list[str]:
+    """The tags of a reading's head (the last Cmp# component)."""
+    return reading.split("Cmp#")[-1].split("+")[1:]
+
+
+def _is_participle(reading: str) -> bool:
+    """vilahdella+V+Act+PrsPrc+Pl+Ela, kiihottua+V+Act+PrfPrc+Sg+Gen,
+    tehdä+V+Pss+PrfPrc+Sg+Par - a verb's participle (PrsPrc, PrfPrc,
+    AgPrc, NegPrc)."""
+    tags = _tags(reading)
+    return "V" in tags and any(tag.endswith("Prc") for tag in tags)
+
+
+@dataclass(frozen=True)
+class _Readings:
+    lemmas: list[str]
+    # Verbs a participle reading of the word belongs to.
+    participle_verbs: list[str]
+    # Lemmas only the adjective twin of such a participle stands for
+    # (juokseva+A beside juosta+V+...+PrsPrc): never taken over the verb.
+    shadowed: set[str]
+
+    @property
+    def preferred(self) -> list[str]:
+        """The lemmas to choose from when the model named none of them:
+        the verb over its participle's adjective twin, and a common word
+        over the names a capital adds ("Juokseva" is a place too)."""
+        lemmas = [lemma for lemma in self.lemmas if lemma not in self.shadowed]
+        common = [lemma for lemma in lemmas if not lemma[:1].isupper()]
+        return common or lemmas
+
+
+def _readings(surface: str) -> _Readings:
+    readings = analyze(surface)
+    if surface.lower() != surface:
+        readings += [r for r in analyze(surface.lower()) if r not in readings]
+    lemmas: list[str] = []
+    verbs: list[str] = []
+    by_lemma: dict[str, list[str]] = {}
+    for reading in readings:
+        lemma = reading_lemma(reading)
+        if lemma not in lemmas:
+            lemmas.append(lemma)
+        by_lemma.setdefault(lemma, []).append(reading)
+        if _is_participle(reading) and lemma not in verbs:
+            verbs.append(lemma)
+    shadowed = set()
+    if verbs:
+        shadowed = {
+            lemma
+            for lemma, own in by_lemma.items()
+            if lemma not in verbs
+            and any("A" in _tags(r) for r in own)
+            and not any("V" in _tags(r) for r in own)
+        }
+    return _Readings(lemmas, verbs, shadowed)
+
+
+def _word_lemma(surface: str, model_lemma: str | None) -> tuple[str, bool]:
+    """(lemma, flagged) for one marked word: the FST's lemma or the word
+    itself, never a string only the model made up. `model_lemma` None - the
+    model gave no entry for the word. flagged - the word goes to
+    unknown_words."""
+    found = _readings(surface)
+    if not found.lemmas:
+        # A name or a rare word: shown as it is. "Moskova-joella" - the FST
+        # knows the parts - is not flagged (fst_check.unknown_words' rule).
+        return surface, bool(unknown_words(surface))
+    preferred = found.preferred
+    if model_lemma is not None and model_lemma in found.lemmas:
+        if model_lemma in found.shadowed and len(found.participle_verbs) == 1:
+            return found.participle_verbs[0], False
+        return model_lemma, False
+    if len(preferred) == 1:
+        return preferred[0], False
+    # Several lemmas and the model named none of them: no guess.
+    return "", model_lemma is not None
+
+
+def _match_words(target: PhraseTarget, model_words: list[dict]) -> list[dict | None]:
+    """The model's entry for each marked word. Surfaces first (case
+    ignored): the same place, then anywhere. Only then, when the model gave
+    as many entries as there are words, the words still unmatched take the
+    still unused entry at their own place - never an entry that names
+    another marked word."""
+
+    def norm(text: str) -> str:
+        return " ".join(fst_words(text)).lower()
+
+    surfaces = [norm(entry["surface"]) for entry in model_words]
+    choice: list[int | None] = [None] * len(target.words)
+    used: set[int] = set()
+    for i, word in enumerate(target.words):
+        if i < len(model_words) and surfaces[i] == word.lower():
+            choice[i] = i
+            used.add(i)
+    for i, word in enumerate(target.words):
+        if choice[i] is not None:
+            continue
+        for j, surface in enumerate(surfaces):
+            if j not in used and surface == word.lower():
+                choice[i] = j
+                used.add(j)
+                break
+    if len(model_words) == len(target.words):
+        for i in range(len(target.words)):
+            if choice[i] is None and i not in used:
+                choice[i] = i
+                used.add(i)
+    return [model_words[j] if j is not None else None for j in choice]
+
+
+def _free_phrase(target: PhraseTarget) -> str:
+    """A free combination as the chapter spells it. Its first word, when it
+    opens the sentence with a capital, is lowercased - if the FST knows the
+    lowercase word (a name it knows only capitalized stays)."""
+    text = target.surface
+    first = target.words[0] if target.words else ""
+    if target.start == target.sentence_first and first[:1].isupper() and text.startswith(first):
+        lowered = first.lower()
+        if lemmatize(lowered):
+            return lowered + text[len(first) :]
+    return text
+
+
+def _suggestion(target: PhraseTarget, raw: object) -> dict | None:
+    """The model's suggestion in paragraph word numbers, with its text from
+    the chapter - or None when it does not stand."""
+    if not isinstance(raw, dict):
+        return None
+    start, end = raw.get("start"), raw.get("end")
+    phrase_ru = _clean(raw.get("phrase_ru"))
+    if not (_is_int(start) and _is_int(end)) or not phrase_ru:
+        return None
+    if not 0 <= start <= end < len(target.sentence_words):
+        return None
+    if not MIN_WORDS <= end - start + 1 <= MAX_WORDS:
+        return None
+    first, last = target.sentence_first + start, target.sentence_first + end
+    if (first, last) == (target.start, target.end):
+        return None
+    a = word_span(target.sentence, start)
+    b = word_span(target.sentence, end)
+    if a is None or b is None:
+        return None
+    return {
+        "start": first,
+        "end": last,
+        "surface": target.sentence[a[0] : b[1]],
+        "phrase_ru": phrase_ru,
+    }
+
+
+def finish(target: PhraseTarget, result: dict) -> dict:
+    """The cached answer made safe to show: phrase_fi, words, suggestion
+    and unknown_words by the chapter's text and the FST. Calls the FST:
+    run it off the event loop."""
+    is_idiom = result["is_idiom"]
+    phrase_fi = result["phrase_fi"] if is_idiom else _free_phrase(target)
+    flagged: list[str] = []
+    words = []
+    for surface, entry in zip(target.words, _match_words(target, result["words"]), strict=True):
+        lemma, unknown = _word_lemma(surface, entry["lemma"] if entry is not None else None)
+        if unknown:
+            flagged.append(surface)
+        words.append(
+            {
+                "surface": surface,
+                "lemma": lemma,
+                "form_ru": entry["form_ru"] if entry is not None else "",
+                "translation_ru": entry["translation_ru"] if entry is not None else "",
+            }
+        )
+    unknown = []
+    for word in unknown_words(phrase_fi) + flagged:
+        if word not in unknown:
+            unknown.append(word)
+    return {
+        "phrase_fi": phrase_fi,
+        "translation_ru": result["translation_ru"],
+        "is_idiom": is_idiom,
+        "sentence_ru": result["sentence_ru"],
+        "words": words,
+        "note_ru": _clean(result["note_ru"]),
+        "suggestion": _suggestion(target, result["suggestion"]),
+        "unknown_words": unknown,
+    }
 
 
 async def _explain(
@@ -312,10 +642,15 @@ async def _explain(
             target.ids,
             len(target.source_sentences),
         )
+    # What the cache keeps: the model's answer, cleaned. finish() makes it
+    # safe to show on every request.
     return {
+        "is_idiom": answer["is_idiom"],
         "phrase_fi": answer["phrase_fi"],
         "translation_ru": answer["translation_ru"],
-        "is_idiom": answer["is_idiom"],
+        "words": answer["words"],
+        "note_ru": answer["note_ru"],
+        "suggestion": answer["suggestion"],
         "sentence_ru": sentence_ru,
     }
 
@@ -349,9 +684,9 @@ async def phrase(
                 await _store(session_factory, key, target.chapter_id, model, result)
             else:
                 result = cached
-        # Each word of the dictionary form, the FST's call - fresh every
-        # time: cheap, and never stale after an FST update.
-        unknown = await asyncio.to_thread(unknown_words, result["phrase_fi"])
+        # The FST's calls - fresh every time: cheap, and never stale after
+        # an FST update.
+        shown = await asyncio.to_thread(finish, target, result)
     finally:
         _book_text_in_flight.reset(flag)
     if usage is not None:
@@ -359,23 +694,31 @@ async def phrase(
         usage.output += tokens.output
     logger.info(
         "event=reader.phrase %s words=%d cached=%s input_tokens=%d output_tokens=%d "
-        "is_idiom=%s unknown_words=%d duration_ms=%d",
+        "is_idiom=%s unknown_words=%d breakdown=%d no_lemma=%d note=%s suggestion=%s "
+        "duration_ms=%d",
         target.ids,
         target.end - target.start + 1,
         cached is not None,
         tokens.input,
         tokens.output,
-        result["is_idiom"],
-        len(unknown),
+        shown["is_idiom"],
+        len(shown["unknown_words"]),
+        sum(1 for w in shown["words"] if w["form_ru"] or w["translation_ru"]),
+        sum(1 for w in shown["words"] if not w["lemma"]),
+        "yes" if shown["note_ru"] else "no",
+        "yes" if shown["suggestion"] is not None else "no",
         (time.monotonic() - started) * 1000,
     )
     return {
-        "phrase_fi": result["phrase_fi"],
+        "phrase_fi": shown["phrase_fi"],
         "surface": target.surface,
-        "translation_ru": result["translation_ru"],
-        "is_idiom": result["is_idiom"],
-        "sentence_ru": result["sentence_ru"],
-        "unknown_words": unknown,
+        "translation_ru": shown["translation_ru"],
+        "is_idiom": shown["is_idiom"],
+        "sentence_ru": shown["sentence_ru"],
+        "unknown_words": shown["unknown_words"],
+        "words": shown["words"],
+        "note_ru": shown["note_ru"],
+        "suggestion": shown["suggestion"],
         "cached": cached is not None,
     }
 
@@ -428,6 +771,8 @@ async def add_phrase_card(
                     "surface": target.surface,
                     "phrase_span": list(target.span),
                     "is_idiom": answer["is_idiom"],
+                    "words": answer["words"],
+                    "note_ru": answer["note_ru"],
                 },
             }
 
