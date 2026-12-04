@@ -508,30 +508,36 @@ def _word_lemma(surface: str, model_lemma: str | None) -> tuple[str, bool]:
 
 
 def _match_words(target: PhraseTarget, model_words: list[dict]) -> list[dict | None]:
-    """The model's entry for each marked word, by position or by surface."""
+    """The model's entry for each marked word. Surfaces first (case
+    ignored): the same place, then anywhere. Only then, when the model gave
+    as many entries as there are words, the words still unmatched take the
+    still unused entry at their own place - never an entry that names
+    another marked word."""
 
     def norm(text: str) -> str:
         return " ".join(fst_words(text)).lower()
 
-    matched: list[dict | None] = []
+    surfaces = [norm(entry["surface"]) for entry in model_words]
+    choice: list[int | None] = [None] * len(target.words)
     used: set[int] = set()
     for i, word in enumerate(target.words):
-        choice = None
-        if i < len(model_words) and norm(model_words[i]["surface"]) == word.lower():
-            choice = i
-        else:
-            for j, entry in enumerate(model_words):
-                if j not in used and norm(entry["surface"]) == word.lower():
-                    choice = j
-                    break
-        if choice is None and len(model_words) == len(target.words) and i not in used:
-            choice = i
-        if choice is None:
-            matched.append(None)
-        else:
-            used.add(choice)
-            matched.append(model_words[choice])
-    return matched
+        if i < len(model_words) and surfaces[i] == word.lower():
+            choice[i] = i
+            used.add(i)
+    for i, word in enumerate(target.words):
+        if choice[i] is not None:
+            continue
+        for j, surface in enumerate(surfaces):
+            if j not in used and surface == word.lower():
+                choice[i] = j
+                used.add(j)
+                break
+    if len(model_words) == len(target.words):
+        for i in range(len(target.words)):
+            if choice[i] is None and i not in used:
+                choice[i] = i
+                used.add(i)
+    return [model_words[j] if j is not None else None for j in choice]
 
 
 def _free_phrase(target: PhraseTarget) -> str:
