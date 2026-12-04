@@ -4,7 +4,9 @@
 // long press and a drag (or two taps), the learning screens (flashcards
 // rated by buttons) and the decks (lists, search, a word's card with its
 // edits). П10: a phrase's word-by-word breakdown and the better pick (💡),
-// a tap outside an open field cancels it, 📋 copies.
+// a tap outside an open field cancels it, 📋 copies. П11: the texts tab
+// (folders, texts and books, a new text, a text's edit screen) instead of
+// the list of books; a Finnish text's popup shows the sentence's translation.
 // No build step. Book and card text is only ever set through textContent.
 "use strict";
 
@@ -138,7 +140,7 @@ function navigate(back) {
   return navigation;
 }
 
-// "📖 Книги | 📚 Учить | 🗂 Колоды" on top of the three root screens.
+// "📄 Тексты | 📚 Учить | 🗂 Колоды" on top of the three root screens.
 function switcher(active) {
   const tab = (name, label, go) =>
     el(
@@ -148,9 +150,9 @@ function switcher(active) {
         class: name === active ? "tab active" : "tab",
         "aria-pressed": String(name === active),
         onclick: () => {
-          // 📚 Учить after "📚 Учить эту колоду" is active but leads to the
-          // usual start (the deck choice) too.
-          if (name !== active || (name === "learn" && learn.fromDeck)) go();
+          // 📚 Учить after "📚 Учить эту колоду" (or the folder's) is
+          // active but leads to the usual start (the deck choice) too.
+          if (name !== active || (name === "learn" && (learn.fromDeck || learn.fromFolder))) go();
         },
       },
       label,
@@ -158,51 +160,578 @@ function switcher(active) {
   return el(
     "nav",
     { class: "switch" },
-    tab("books", "📖 Книги", showBooks),
+    tab("texts", "📄 Тексты", showTexts),
     tab("learn", "📚 Учить", showLearn),
     tab("decks", "🗂 Колоды", showDeckList),
   );
 }
 
-// --- list of books ------------------------------------------------------------
+// --- texts and folders (П11, Т1) ------------------------------------------------
+// Screens: the folders ("📥 Входящие" first) -> a folder (its texts and
+// books; a book unfolds into its chapters) -> a text (its first chapter, the
+// reader as for a book). "➕ Новый текст" and "✍️ Править текст" are screens
+// of their own with one textarea. "Текст" in the API is any book record:
+// kind "text" (pasted or sent, Finnish) or "book" (translated). Nothing is
+// cached: every screen asks the server again.
 
-async function showBooks() {
+const FOLDER_NAME_MAX = 64;
+const TEXT_TITLE_MAX = 128;
+const TEXT_MAX_CHARS = 100000;
+const FOLDER_NAME_TEXT = `Название папки - от 1 до ${FOLDER_NAME_MAX} символов.`;
+const TEXT_TITLE_TEXT = `Название - от 1 до ${TEXT_TITLE_MAX} символов.`;
+const FOLDER_GONE_TEXT = "Папка уже удалена.";
+const TEXT_GONE_TEXT = "Текст уже удалён.";
+const TEXT_EMPTY_TEXT = "В тексте нет ни одного слова.";
+const TEXT_TOO_LONG_TEXT = "Текст слишком длинный: до 100 000 знаков. Раздели его на части.";
+const TEXT_DUPLICATE_TEXT = "Этот текст уже сохранён.";
+const LEAVE_UNSAVED_TEXT = "Уйти без сохранения? Правка пропадёт.";
+const NO_FOLDER_DECK_TEXT = "В колоде папки пока нет карточек: нажми ➕ на слове в тексте.";
+
+function textCount(n) {
+  return `${n} ${plural(n, "текст", "текста", "текстов")}`;
+}
+
+// The folder a text lives in, or the folder list when it is not known.
+function folderBack(folderId) {
+  return folderId ? () => showFolder(folderId) : showTexts;
+}
+
+// Errors of the texts' and folders' requests, by the contract's reasons.
+function textsErrorText(error, gone = TEXT_GONE_TEXT) {
+  if (isNotFound(error)) return gone;
+  if (error instanceof ApiError && error.status === 413) return TEXT_TOO_LONG_TEXT;
+  if (error instanceof ApiError && error.status === 422) {
+    if (error.reason === "empty") return TEXT_EMPTY_TEXT;
+    if (error.reason === "too_long") return TEXT_TOO_LONG_TEXT;
+  }
+  if (isConflict(error, "not_text")) return "Книгу здесь не поправить: править можно только тексты.";
+  if (isConflict(error, "translating")) {
+    return "Книга сейчас переводится: удалить её можно, когда перевод закончится.";
+  }
+  return errorText(error);
+}
+
+function folderErrorText(error, name) {
+  if (error instanceof ApiError && error.status === 422) return FOLDER_NAME_TEXT;
+  if (isConflict(error, "duplicate_name")) return `Папка «${name}» уже есть.`;
+  if (isConflict(error, "inbox")) return "«Входящие» не переименовать и не удалить.";
+  return textsErrorText(error, FOLDER_GONE_TEXT);
+}
+
+// --- the folder list ----------------------------------------------------------
+
+async function showTexts() {
   const view = navigate(null);
+  show(switcher("texts"), loading());
   let data;
   try {
-    data = await api("api/books");
+    data = await api("api/folders");
   } catch (error) {
-    if (view === navigation) showError(error);
+    if (view === navigation) show(switcher("texts"), el("p", { class: "muted" }, errorText(error)));
     return;
   }
   if (view !== navigation) return;
-  if (data.books.length === 0) {
-    show(
-      switcher("books"),
-      el("h1", {}, "Книг пока нет"),
-      el("p", { class: "muted" }, "Пришли книгу боту файлом .txt - переведу её на финский."),
-    );
+  const folders = data.folders || [];
+  const list = el("ul", { class: "chapters folders" });
+  for (const folder of folders) {
+    list.append(el("li", { class: "ready", onclick: () => showFolder(folder.id) },
+      el("span", {}, folder.name),
+      el("span", { class: "status" }, textCount(folder.texts))));
+  }
+  const inbox = folders.find((folder) => folder.is_inbox);
+  const create = el("button", { type: "button", class: "new-text" }, "➕ Новый текст");
+  create.addEventListener("click", () => showNewText(inbox ? inbox.id : null, showTexts));
+  show(switcher("texts"), create, list, newFolderBlock(view),
+    el("p", { class: "muted small hint-below" }, "Финский текст можно вставить сюда или прислать боту."));
+}
+
+// "➕ Новая папка": the name is typed right under the list.
+function newFolderBlock(view) {
+  const block = el("div", { class: "new-deck" });
+  const open = el("button", { type: "button", class: "secondary" }, "➕ Новая папка");
+  open.addEventListener("click", () => {
+    const editor = inlineEditor(makeGuard(), {
+      placeholder: "Название папки",
+      maxLength: FOLDER_NAME_MAX,
+      label: "Создать",
+      onCancel: () => block.replaceChildren(open),
+      onSubmit: (name, ed) => {
+        if (!name) {
+          ed.error.textContent = FOLDER_NAME_TEXT;
+          return;
+        }
+        submitEdit(ed, view, () => api("api/folders", { body: { name } }), () => showTexts(),
+          (error) => folderErrorText(error, name));
+      },
+    });
+    block.replaceChildren(editor.node);
+    editor.input.focus();
+  });
+  block.append(open);
+  return block;
+}
+
+// --- one folder ---------------------------------------------------------------
+
+async function showFolder(folderId) {
+  const view = navigate(showTexts);
+  show(loading());
+  let data;
+  try {
+    data = await api(`api/folders/${encodeURIComponent(folderId)}/texts`);
+  } catch (error) {
+    if (view === navigation) showNotice(isNotFound(error) ? FOLDER_GONE_TEXT : errorText(error), showTexts);
     return;
   }
-  const nodes = [switcher("books")];
-  for (const book of data.books) {
-    nodes.push(el("h2", {}, book.title));
-    const list = el("ul", { class: "chapters" });
-    for (const chapter of book.chapters) {
-      const ready = chapter.status === "done";
-      list.append(
-        el(
-          "li",
-          ready ? { class: "ready", onclick: () => showChapter(chapter.id) } : {},
-          el("span", {}, `Глава ${chapter.number}`, el("br"),
-            el("span", { class: "muted small" }, chapterSubtitle(chapter))),
-          el("span", { class: "status" }, ready ? "" : STATUS_TEXT[chapter.status] || ""),
-        ),
-      );
-    }
-    nodes.push(list);
+  if (view === navigation) renderFolder(view, data.folder, data.texts || []);
+}
+
+function renderFolder(view, folder, texts) {
+  const guard = makeGuard();
+  const reopen = () => showFolder(folder.id);
+  const errorNode = el("p", { class: "error small" });
+  const editArea = el("div", {});
+
+  // "📚 Учить колоду папки": the folder's deck exists after the first ➕.
+  const learnButton = guardButton(guard, el("button", { type: "button" }, "📚 Учить колоду папки"));
+  learnButton.addEventListener("click", () => learnFolder(folder));
+  const head = [learnButton];
+  const menu = el("div", { class: "menu", hidden: "" });
+  if (!folder.is_inbox) {
+    const rename = guardButton(guard, el("button", { type: "button", class: "secondary" }, "✍️ Переименовать"));
+    const remove = guardButton(guard, el("button", { type: "button", class: "secondary danger" },
+      "🗑 Удалить папку"));
+    rename.addEventListener("click", () => {
+      menu.hidden = true;
+      const editor = inlineEditor(guard, {
+        value: folder.name,
+        placeholder: "Название папки",
+        maxLength: FOLDER_NAME_MAX,
+        onCancel: () => editArea.replaceChildren(),
+        onSubmit: (name, ed) => {
+          if (!name) {
+            ed.error.textContent = FOLDER_NAME_TEXT;
+            return;
+          }
+          submitEdit(ed, view,
+            () => api(`api/folders/${encodeURIComponent(folder.id)}`, { method: "PATCH", body: { name } }),
+            reopen, (error) => folderErrorText(error, name));
+        },
+      });
+      editArea.replaceChildren(editor.node);
+      editor.input.focus();
+    });
+    remove.addEventListener("click", () => {
+      menu.hidden = true;
+      deleteFolder(view, folder, guard, errorNode);
+    });
+    menu.append(rename, remove);
   }
+  if (menu.childElementCount) {
+    const menuButton = guardButton(guard, el("button", { type: "button", class: "secondary menu-button",
+      "aria-label": "Ещё", "aria-expanded": "false" }, "⋯"));
+    menuButton.addEventListener("click", () => {
+      menu.hidden = !menu.hidden;
+      menuButton.setAttribute("aria-expanded", String(!menu.hidden));
+    });
+    head.push(menuButton);
+  }
+  const nodes = [
+    el("h1", {}, folder.name),
+    el("p", { class: "muted small counters" }, textCount(folder.texts)),
+    el("div", { class: "deck-head" }, ...head),
+  ];
+  if (!folder.deck_id) {
+    learnButton.disabled = true;
+    // Not in the guard: it stays disabled while a request runs and after.
+    guard.buttons.splice(guard.buttons.indexOf(learnButton), 1);
+    nodes.push(el("p", { class: "muted small" }, NO_FOLDER_DECK_TEXT));
+  }
+  const create = guardButton(guard, el("button", { type: "button", class: "secondary new-text" },
+    "➕ Новый текст"));
+  create.addEventListener("click", () => showNewText(folder.id, reopen));
+  nodes.push(menu, editArea, errorNode, create);
+  const list = el("ul", { class: "texts" });
+  const menus = { open: null };
+  for (const text of texts) list.append(textItem(view, folder, text, guard, menus, errorNode));
+  nodes.push(texts.length ? list : el("p", { class: "muted" }, "Здесь пока пусто."));
   show(...nodes);
+}
+
+function learnFolder(folder) {
+  if (!folder.deck_id) return;
+  learn.decks = [];
+  learn.deckId = folder.deck_id;
+  learn.fromDeck = null;
+  learn.fromFolder = folder.id;
+  showSides();
+}
+
+function deleteFolder(view, folder, guard, errorNode) {
+  if (guard.busy) return;
+  const what = folder.texts
+    ? `Тексты из неё (${folder.texts}) уйдут во «Входящие»`
+    : "Текстов в ней нет";
+  askConfirm(`Удалить папку «${folder.name}»? ${what}, колода папки останется со всеми карточками.`, () => {
+    if (guard.busy || view !== navigation) return;
+    setGuard(guard, true);
+    errorNode.textContent = "";
+    request(`api/folders/${encodeURIComponent(folder.id)}`, { method: "DELETE" })
+      .then(() => {
+        if (view === navigation) showTexts();
+      })
+      .catch((error) => {
+        if (view !== navigation) return;
+        // Deleted already (another tap, another tab): the list shows that.
+        if (isNotFound(error)) {
+          showTexts();
+          return;
+        }
+        setGuard(guard, false);
+        errorNode.textContent = folderErrorText(error, folder.name);
+      });
+  });
+}
+
+// "Глава 3 · Часть первая · Название": a book's chapter line in the folder.
+function chapterLine(chapter, back) {
+  const ready = chapter.status === "done";
+  return el(
+    "li",
+    ready ? { class: "ready", onclick: () => showChapter(chapter.id, back) } : {},
+    el("span", {}, `Глава ${chapter.number}`, el("br"),
+      el("span", { class: "muted small" }, chapterSubtitle(chapter))),
+    el("span", { class: "status" }, ready ? "" : STATUS_TEXT[chapter.status] || ""),
+  );
+}
+
+function textCaption(text) {
+  if (text.kind === "book") {
+    const n = (text.chapters || []).length;
+    return `📖 книга · ${n} ${plural(n, "глава", "главы", "глав")}`;
+  }
+  const created = text.created_at ? new Date(text.created_at) : null;
+  return created && !Number.isNaN(created.getTime()) ? `📄 ${shortDate(created, new Date())}` : "📄";
+}
+
+// One text of the folder: a tap opens it (a book unfolds into its
+// chapters), ⋯ its menu. One menu open at a time (menus.open closes it).
+function textItem(view, folder, text, guard, menus, errorNode) {
+  const back = () => showFolder(folder.id);
+  const chapters = el("ul", { class: "chapters book-chapters", hidden: "" });
+  if (text.kind === "book") {
+    for (const chapter of text.chapters || []) chapters.append(chapterLine(chapter, back));
+  }
+  const area = el("div", { class: "text-area" });
+  const menu = el("div", { class: "menu", hidden: "" });
+  const closeMenu = () => {
+    menu.hidden = true;
+    if (menus.open === closeMenu) menus.open = null;
+  };
+  const openText = () => {
+    if (guard.busy) return;
+    if (text.kind === "book") {
+      chapters.hidden = !chapters.hidden;
+      return;
+    }
+    const first = (text.chapters || [])[0];
+    if (first) showChapter(first.id, back);
+  };
+  const action = (label, onTap, cls = "secondary") => {
+    const button = guardButton(guard, el("button", { type: "button", class: cls }, label));
+    button.addEventListener("click", () => {
+      if (guard.busy) return;
+      closeMenu();
+      onTap();
+    });
+    return button;
+  };
+  menu.append(
+    action(text.kind === "book" ? "📖 Главы" : "📖 Открыть", openText),
+    action("✍️ Переименовать", () => renameText(view, text, guard, area, back)),
+    action("📂 Перенести в папку", () => pickTargetFolder(view, text, guard, area, errorNode, back)),
+  );
+  if (text.kind === "text") {
+    menu.append(action("✍️ Править текст", () => showTextEdit(text.id, back)));
+  }
+  menu.append(action("🗑 Удалить", () => deleteText(view, text, guard, errorNode, back), "secondary danger"));
+
+  const menuButton = guardButton(guard, el("button", { type: "button", class: "secondary menu-button",
+    "aria-label": "Действия с текстом" }, "⋯"));
+  menuButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (!menu.hidden) {
+      closeMenu();
+      return;
+    }
+    if (menus.open) menus.open();
+    menu.hidden = false;
+    menus.open = closeMenu;
+  });
+  const row = el("div", { class: "text-row ready" },
+    el("span", { class: "text-title" }, text.title, el("br"),
+      el("span", { class: "muted small" }, textCaption(text))),
+    menuButton);
+  row.addEventListener("click", openText);
+  return el("li", {}, row, menu, area, chapters);
+}
+
+function renameText(view, text, guard, area, back) {
+  const editor = inlineEditor(guard, {
+    value: text.title,
+    placeholder: "Название текста",
+    maxLength: TEXT_TITLE_MAX,
+    onCancel: () => area.replaceChildren(),
+    onSubmit: (title, ed) => {
+      if (!title) {
+        ed.error.textContent = TEXT_TITLE_TEXT;
+        return;
+      }
+      if (title === text.title) {
+        area.replaceChildren();
+        if (openEdit && openEdit.editor === ed) openEdit = null;
+        return;
+      }
+      submitEdit(ed, view,
+        () => api(`api/texts/${encodeURIComponent(text.id)}`, { method: "PATCH", body: { title } }),
+        back, (error) => (error instanceof ApiError && error.status === 422 ? TEXT_TITLE_TEXT
+          : textsErrorText(error)));
+    },
+  });
+  area.replaceChildren(editor.node);
+  editor.input.focus();
+}
+
+// "📂 Перенести в папку": the folders as buttons, this text's own marked.
+function pickTargetFolder(view, text, guard, area, errorNode, back) {
+  setGuard(guard, true);
+  errorNode.textContent = "";
+  area.replaceChildren(loading());
+  api("api/folders")
+    .then((data) => {
+      if (view !== navigation) return;
+      setGuard(guard, false);
+      const buttons = (data.folders || []).map((folder) => {
+        const here = folder.id === text.folder_id;
+        const button = el("button", { type: "button", class: "secondary" },
+          here ? `${folder.name} (сейчас здесь)` : folder.name);
+        if (here) button.disabled = true;
+        else guardButton(guard, button);
+        button.addEventListener("click", () => moveText(view, text, folder, guard, errorNode, back));
+        return button;
+      });
+      const cancel = guardButton(guard, el("button", { type: "button", class: "secondary" }, "Отмена"));
+      cancel.addEventListener("click", () => {
+        if (!guard.busy) area.replaceChildren();
+      });
+      area.replaceChildren(el("h2", {}, "В какую папку?"), el("div", { class: "choices" }, ...buttons, cancel));
+    })
+    .catch((error) => {
+      if (view !== navigation) return;
+      setGuard(guard, false);
+      area.replaceChildren();
+      errorNode.textContent = errorText(error);
+    });
+}
+
+function moveText(view, text, folder, guard, errorNode, back) {
+  if (guard.busy) return;
+  setGuard(guard, true);
+  errorNode.textContent = "";
+  api(`api/texts/${encodeURIComponent(text.id)}`, { method: "PATCH", body: { folder_id: folder.id } })
+    .then(() => {
+      if (view === navigation) back();
+    })
+    .catch((error) => {
+      if (view !== navigation) return;
+      setGuard(guard, false);
+      errorNode.textContent = isNotFound(error) ? "Текст или папка уже удалены." : textsErrorText(error);
+    });
+}
+
+function deleteText(view, text, guard, errorNode, back) {
+  if (guard.busy) return;
+  const what = text.kind === "book" ? "книгу" : "текст";
+  askConfirm(`Удалить ${what} «${text.title}»? Карточки из него останутся в колодах.`, () => {
+    if (guard.busy || view !== navigation) return;
+    setGuard(guard, true);
+    errorNode.textContent = "";
+    request(`api/texts/${encodeURIComponent(text.id)}`, { method: "DELETE" })
+      .then(() => {
+        if (view === navigation) back();
+      })
+      .catch((error) => {
+        if (view !== navigation) return;
+        // Deleted already: the folder shows that.
+        if (isNotFound(error)) {
+          back();
+          return;
+        }
+        setGuard(guard, false);
+        errorNode.textContent = textsErrorText(error);
+      });
+  });
+}
+
+// ?screen=text&id=...: the text's first chapter, back to its folder.
+async function openTextById(textId) {
+  const view = navigate(showTexts);
+  show(loading());
+  let data;
+  try {
+    data = await api(`api/texts/${encodeURIComponent(textId)}`);
+  } catch (error) {
+    if (view === navigation) showNotice(isNotFound(error) ? TEXT_GONE_TEXT : errorText(error), showTexts);
+    return;
+  }
+  if (view !== navigation) return;
+  const text = data.text;
+  const first = (text.chapters || [])[0];
+  // A book whose first chapter is not translated yet: its folder.
+  if (!first || first.status !== "done") showFolder(text.folder_id);
+  else showChapter(first.id, folderBack(text.folder_id));
+}
+
+// --- a text typed or pasted in, or edited -------------------------------------
+
+// The textarea screens' BackButton and "Отмена": with changes, ask first.
+function leaveEditor(dirty, back) {
+  if (dirty()) askConfirm(LEAVE_UNSAVED_TEXT, back);
+  else back();
+}
+
+// The textarea's paragraphs: one per line, the empty ones dropped (the
+// server drops them too).
+function textareaParagraphs(value) {
+  return value.split("\n").map((line) => line.trim()).filter(Boolean);
+}
+
+// A check before the request; the server checks again.
+function textInputError(value) {
+  const text = value.trim();
+  if (!text) return TEXT_EMPTY_TEXT;
+  if (text.length > TEXT_MAX_CHARS) return TEXT_TOO_LONG_TEXT;
+  return "";
+}
+
+// "➕ Новый текст": into folderId (null: the inbox). Saved, it opens; a
+// text saved before opens too, with a note.
+function showNewText(folderId, back) {
+  const area = el("textarea", { class: "text-input", lang: "fi", rows: "12",
+    placeholder: "Вставь финский текст. Абзацы - с новой строки.", "aria-label": "Текст" });
+  const dirty = () => area.value.trim() !== "";
+  const view = navigate(() => leaveEditor(dirty, back));
+  const guard = makeGuard();
+  const save = guardButton(guard, el("button", { type: "button" }, "Сохранить"));
+  const cancel = guardButton(guard, el("button", { type: "button", class: "secondary" }, "Отмена"));
+  const status = el("p", { class: "muted small" });
+  const error = el("p", { class: "error small" });
+  cancel.addEventListener("click", () => {
+    if (!guard.busy) leaveEditor(dirty, back);
+  });
+  save.addEventListener("click", () => {
+    if (guard.busy) return;
+    const problem = textInputError(area.value);
+    error.textContent = problem;
+    if (problem) return;
+    setGuard(guard, true);
+    area.readOnly = true;
+    save.textContent = "…";
+    status.textContent = "Сохраняю и придумываю название…";
+    api("api/texts", { body: { text: area.value, folder_id: folderId } })
+      .then((data) => {
+        if (view !== navigation) return;
+        const text = data.text;
+        const first = (text.chapters || [])[0];
+        if (!first) {
+          showFolder(text.folder_id);
+          return;
+        }
+        showChapter(first.id, folderBack(text.folder_id), data.duplicate ? TEXT_DUPLICATE_TEXT : "");
+      })
+      .catch((err) => {
+        if (view !== navigation) return;
+        setGuard(guard, false);
+        area.readOnly = false;
+        save.textContent = "Сохранить";
+        status.textContent = "";
+        error.textContent = textsErrorText(err, FOLDER_GONE_TEXT);
+      });
+  });
+  show(
+    el("h1", {}, "Новый текст"),
+    el("p", { class: "muted small" }, "Финский текст: по словам можно будет тапать, как в книге."),
+    area,
+    el("div", { class: "pair" }, save, cancel),
+    status,
+    error,
+  );
+  area.focus();
+}
+
+// "✍️ Править текст": the text's paragraphs in one textarea, a blank line
+// between them. Saved, the text opens again; back: where "Отмена" goes.
+async function showTextEdit(textId, back) {
+  let dirty = () => false;
+  const view = navigate(() => leaveEditor(dirty, back));
+  show(loading());
+  let data;
+  try {
+    data = await api(`api/texts/${encodeURIComponent(textId)}/paragraphs`);
+  } catch (error) {
+    if (view === navigation) showNotice(textsErrorText(error), back);
+    return;
+  }
+  if (view !== navigation) return;
+  const original = data.paragraphs.join("\n\n");
+  const area = el("textarea", { class: "text-input", lang: "fi", rows: "16", "aria-label": "Текст" });
+  area.value = original;
+  dirty = () => area.value !== original;
+  const guard = makeGuard();
+  const save = guardButton(guard, el("button", { type: "button" }, "Сохранить"));
+  const cancel = guardButton(guard, el("button", { type: "button", class: "secondary" }, "Отмена"));
+  const error = el("p", { class: "error small" });
+  cancel.addEventListener("click", () => {
+    if (!guard.busy) leaveEditor(dirty, back);
+  });
+  save.addEventListener("click", () => {
+    if (guard.busy) return;
+    if (!dirty()) {
+      back();
+      return;
+    }
+    const problem = textInputError(area.value);
+    error.textContent = problem;
+    if (problem) return;
+    setGuard(guard, true);
+    area.readOnly = true;
+    save.textContent = "…";
+    api(`api/texts/${encodeURIComponent(textId)}/paragraphs`,
+      { method: "PUT", body: { paragraphs: textareaParagraphs(area.value) } })
+      .then((answer) => {
+        if (view !== navigation) return;
+        const text = answer.text;
+        const first = (text.chapters || [])[0];
+        if (first) showChapter(first.id, folderBack(text.folder_id));
+        else showFolder(text.folder_id);
+      })
+      .catch((err) => {
+        if (view !== navigation) return;
+        setGuard(guard, false);
+        area.readOnly = false;
+        save.textContent = "Сохранить";
+        error.textContent = textsErrorText(err);
+      });
+  });
+  show(
+    el("p", { class: "muted small" }, data.title),
+    el("h1", {}, "Править текст"),
+    el("p", { class: "muted small" },
+      "Абзацы - через пустую строку. Карточки, которые уже добавлены, не изменятся."),
+    area,
+    el("div", { class: "pair" }, save, cancel),
+    error,
+  );
 }
 
 // --- one chapter --------------------------------------------------------------
@@ -240,13 +769,14 @@ function sentenceText(p, index) {
   return before + pieces.slice(2 * first + 1, 2 * last + 2).join("") + after;
 }
 
-function nextBlock(next) {
+// label: "Глава" in a book, "Часть" in a long text (П11).
+function nextBlock(next, label = "Глава") {
   if (next == null) return el("p", { class: "muted next" }, "Это последняя глава.");
   if (next.status === "done") {
     return el(
       "div",
       { class: "next" },
-      el("button", { onclick: () => showChapter(next.id) }, `Глава ${next.number} →`),
+      el("button", { onclick: () => showChapter(next.id) }, `${label} ${next.number} →`),
     );
   }
   return el(
@@ -279,8 +809,15 @@ function textBlock(chapter) {
   return text;
 }
 
-// back: where the BackButton goes - the books, or the chapter's deck (П6).
-async function showChapter(chapterId, back = showBooks) {
+// The source language of the chapter on screen: "fi" for a Finnish text
+// (П11), whose popup's sentence_ru is the sentence's translation, not the
+// original.
+let chapterLang = null;
+
+// back: where the BackButton goes - the chapter's deck (П6), a word, or
+// (null) the folder the text lives in (П11). notice: a line over the text
+// ("Этот текст уже сохранён.").
+async function showChapter(chapterId, back = null, notice = "") {
   const view = navigate(back);
   let chapter;
   try {
@@ -290,14 +827,38 @@ async function showChapter(chapterId, back = showBooks) {
     return;
   }
   if (view !== navigation) return;
-  show(
-    el("p", { class: "muted small" }, chapter.book.title),
-    el("h1", {}, `Глава ${chapter.number}`),
-    el("p", { class: "muted small" }, chapterSubtitle(chapter)),
-    el("div", { class: "banner" }, "Машинный перевод: изредка в нём бывают смысловые ошибки."),
-    textBlock(chapter),
-    nextBlock(chapter.next),
-  );
+  const book = chapter.book;
+  if (!back) setPageBack(folderBack(book.folder_id));
+  chapterLang = book.source_lang || null;
+  const nodes = [];
+  if (notice) nodes.push(el("div", { class: "banner notice" }, notice));
+  if (book.kind === "text") {
+    // A text is one chapter unless it is long: its parts are numbered.
+    nodes.push(el("h1", {}, book.title));
+    if (chapter.number > 1 || chapter.next) {
+      nodes.push(el("p", { class: "muted small" }, `Часть ${chapter.number}`));
+    }
+  } else {
+    nodes.push(
+      el("p", { class: "muted small" }, book.title),
+      el("h1", {}, `Глава ${chapter.number}`),
+      el("p", { class: "muted small" }, chapterSubtitle(chapter)),
+    );
+  }
+  if (book.source_lang !== "fi") {
+    nodes.push(el("div", { class: "banner" }, "Машинный перевод: изредка в нём бывают смысловые ошибки."));
+  }
+  nodes.push(textBlock(chapter));
+  if (book.kind === "text") {
+    if (chapter.next) nodes.push(nextBlock(chapter.next, "Часть"));
+    // Back from the edit screen (or after its save) is this text again.
+    const edit = el("button", { type: "button", class: "secondary edit-text-button" }, "✍️ Править текст");
+    edit.addEventListener("click", () => showTextEdit(book.id, () => showChapter(chapter.id, back)));
+    nodes.push(edit);
+  } else {
+    nodes.push(nextBlock(chapter.next));
+  }
+  show(...nodes);
 }
 
 // --- word popup (П3) ----------------------------------------------------------
@@ -402,9 +963,7 @@ function renderLookup(data, address) {
   }
   if (data.form_ru) nodes.push(el("p", { class: "form muted" }, data.form_ru));
   nodes.push(el("p", { class: "translation" }, data.translation_ru));
-  if (data.sentence_ru) {
-    nodes.push(el("p", { class: "sentence muted small" }, "в оригинале: ", data.sentence_ru));
-  }
+  nodes.push(sentenceLine(data.sentence_ru));
   const copyStatus = el("p", { class: "muted small copy-status" });
   const p = current.span.closest("p");
   nodes.push(sentenceCopy(sentenceText(p, address.token), copyStatus));
@@ -435,6 +994,14 @@ function renderLookup(data, address) {
   nodes.push(el("div", { class: "actions" }, speak, copy, add, phrase), speakError, copyStatus, addError);
   popup.replaceChildren(...nodes.filter(Boolean));
   keepVisible(current.span);
+}
+
+// sentence_ru under the translation: in a book the original sentence, in a
+// Finnish text (П11) the sentence's Russian translation. null without one.
+function sentenceLine(sentenceRu) {
+  if (!sentenceRu) return null;
+  const label = chapterLang === "fi" ? "перевод предложения: " : "в оригинале: ";
+  return el("p", { class: "sentence muted small" }, label, sentenceRu);
 }
 
 // ➕: saves the word (or the phrase) as a card in the chapter's deck: save()
@@ -974,9 +1541,7 @@ function renderPhrase(data, address) {
     });
     nodes.push(better);
   }
-  if (data.sentence_ru) {
-    nodes.push(el("p", { class: "sentence muted small" }, "в оригинале: ", data.sentence_ru));
-  }
+  nodes.push(sentenceLine(data.sentence_ru));
   const copyStatus = el("p", { class: "muted small copy-status" });
   nodes.push(sentenceCopy(sentenceText(p, address.start), copyStatus));
   const unknown = Array.isArray(data.unknown_words) ? data.unknown_words.filter(Boolean) : [];
@@ -1104,7 +1669,8 @@ const SESSION_GONE_TEXT = "Сессия прервалась.";
 // deckId: null means all decks. session: the server's id of the session.
 // fromDeck: the deck screen "📚 Учить эту колоду" was tapped on (П6), where
 // the side choice goes back to; null when learning started from the tab.
-const learn = { decks: [], deckId: null, side: null, session: null, fromDeck: null };
+// fromFolder: the same for "📚 Учить колоду папки" (П11), the folder's id.
+const learn = { decks: [], deckId: null, side: null, session: null, fromDeck: null, fromFolder: null };
 
 function loading() {
   return el("p", { class: "muted" }, "загружаю…");
@@ -1132,6 +1698,7 @@ function showLearnError(error) {
 async function showLearn() {
   const view = navigate(null);
   learn.fromDeck = null;
+  learn.fromFolder = null;
   show(switcher("learn"), loading());
   let data;
   try {
@@ -1169,8 +1736,10 @@ function pickDeck(deckId) {
 function showSides() {
   // From a deck screen back goes to that deck. Otherwise the deck picker is
   // one step back only when there was a choice.
-  const fromDeck = learn.fromDeck;
-  navigate(fromDeck ? () => showDeck(fromDeck) : learn.decks.length > 1 ? showDecks : null);
+  const { fromDeck, fromFolder } = learn;
+  navigate(fromDeck ? () => showDeck(fromDeck)
+    : fromFolder ? () => showFolder(fromFolder)
+      : learn.decks.length > 1 ? showDecks : null);
   const buttons = SIDES.map(([side, label]) =>
     el("button", { type: "button", onclick: () => startSession(side) }, label));
   show(
@@ -1276,7 +1845,7 @@ function showEnd(data) {
     errorNode,
     el("div", { class: "choices" },
       el("button", { type: "button", onclick: showSides }, "Ещё сессия"),
-      el("button", { type: "button", class: "secondary", onclick: showBooks }, "📖 Книги")),
+      el("button", { type: "button", class: "secondary", onclick: showTexts }, "📄 Тексты")),
   );
   show(...nodes);
 }
@@ -1921,6 +2490,7 @@ function learnDeck(deck) {
   learn.decks = [];
   learn.deckId = deck.id;
   learn.fromDeck = deck.id;
+  learn.fromFolder = null;
   showSides();
 }
 
@@ -2441,6 +3011,9 @@ if (tg) {
 // reader_url?screen=learn opens the learning screens, ?screen=decks the
 // decks, ?screen=search the search (the bot's /delete). A query parameter,
 // not the hash: Telegram keeps tgWebAppData there.
+// П11: ?screen=texts the folders (&folder=<id> one folder), ?screen=text&id=
+// a text, ?screen=text-edit&id= its edit screen (for Т3). The old
+// ?screen=books (and no screen) is the texts tab.
 // ?screen=search&q=hakea (the bot's /delete hakea) types q into the field
 // and searches at once.
 const params = new URLSearchParams(window.location.search);
@@ -2450,4 +3023,7 @@ if (!tg || !tg.initData) show(el("p", { class: "muted" }, OPEN_FROM_BOT));
 else if (screen === "learn") showLearn();
 else if (screen === "decks") showDeckList();
 else if (screen === "search") showSearch(params.get("q") || "");
-else showBooks();
+else if (screen === "text" && params.get("id")) openTextById(params.get("id"));
+else if (screen === "text-edit" && params.get("id")) showTextEdit(params.get("id"), showTexts);
+else if (screen === "texts" && params.get("folder")) showFolder(params.get("folder"));
+else showTexts();
