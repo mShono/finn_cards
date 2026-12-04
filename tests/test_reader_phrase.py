@@ -734,6 +734,39 @@ def test_the_breakdown_follows_the_chapter_not_the_model():
     assert shown["unknown_words"] == []
 
 
+def test_a_surface_match_wins_over_the_position():
+    # Marked [päässään, vilahtelevista]; the model gave [vilahtelevista, X]:
+    # päässään must not take vilahtelevista's entry by position.
+    target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 5, 6)
+    shown = finish(
+        target,
+        cached(
+            translation_ru="x",
+            words=[
+                word("vilahtelevista", "vilahdella", "причастие", "мелькающих"),
+                word("talossa", "talo", "инессив", "в доме"),
+            ],
+        ),
+    )
+    assert shown["words"] == [
+        word("päässään", "pää"),
+        word("vilahtelevista", "vilahdella", "причастие", "мелькающих"),
+    ]
+    assert shown["unknown_words"] == []
+
+
+def test_equal_lengths_fall_back_to_the_position():
+    target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 5, 6)
+    shown = finish(
+        target,
+        cached(
+            translation_ru="x",
+            words=[word("paassaan", "pää", "инессив"), word("vilahtelevista", "vilahdella")],
+        ),
+    )
+    assert shown["words"][0] == word("päässään", "pää", "инессив")
+
+
 def test_a_breakdown_the_model_skipped_comes_from_the_fst():
     target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 5, 7)
     shown = finish(target, cached(translation_ru="x", words=[]))
