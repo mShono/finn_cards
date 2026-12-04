@@ -341,17 +341,61 @@ class ChapterStatus(str, enum.Enum):
     failed = "failed"
 
 
+FOLDER_USER_NAME_INDEX = "uq_folders_user_name"
+FOLDER_DECK_FK = "fk_folders_deck_id_decks"
+
+
+class Folder(Base):
+    """A folder of the "📄 Тексты" tab (plan 2026-11-20-kirjakaveri-reader,
+    "П11"): one level, holding texts and books alike. "📥 Входящие" is made
+    on first use (texts_core); its name is unique per user like every other.
+
+    deck_id is the folder's deck - every ➕ in a text of the folder goes
+    there (a book keeps its chapter decks). Made on the first ➕. SET NULL:
+    the deck may be deleted in 🗂, the next ➕ makes a new one."""
+
+    __tablename__ = "folders"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    name: Mapped[str] = mapped_column(String)
+    deck_id: Mapped[str | None] = mapped_column(
+        ForeignKey("decks.id", ondelete="SET NULL", name=FOLDER_DECK_FK, use_alter=True),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=lambda: datetime.now(UTC))
+
+    __table_args__ = (Index(FOLDER_USER_NAME_INDEX, "user_id", "name", unique=True),)
+
+
+# books.kind: a translated book, or a text read as it is (Finnish, П11).
+BOOK_KIND = "book"
+TEXT_KIND = "text"
+# books.source_lang of a text written in Finnish: nothing to translate.
+FINNISH = "fi"
+
+
 class Book(Base):
     """A user's own book, stored on the server on purpose - a conscious
     exception to plan 3.9 (decided 20.11.2026). The repository is public and
-    books are copyrighted: they live in the DB only, never in the log."""
+    books are copyrighted: they live in the DB only, never in the log.
+
+    Since П11 also a text (kind="text", source_lang="fi"): the Finnish
+    paragraphs are stored as they came, every chapter done at once, and it
+    never reaches the translator (db/books.py guards every way there)."""
 
     __tablename__ = "books"
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     title: Mapped[str] = mapped_column(String)
-    source_lang: Mapped[str] = mapped_column(String)  # "ru" or "en"
+    source_lang: Mapped[str] = mapped_column(String)  # "ru", "en" or "fi"
+    kind: Mapped[str] = mapped_column(String, default=BOOK_KIND)
+    # Nullable for rows written past texts_core (tests, the CLI); the
+    # folder list puts such rows into a folder on the next look.
+    folder_id: Mapped[str | None] = mapped_column(
+        ForeignKey("folders.id", name="fk_books_folder_id_folders"), nullable=True, index=True
+    )
     # sha256 of the decoded text - the same file sent twice is recognized
     # instead of paying for a second glossary.
     source_hash: Mapped[str] = mapped_column(String)
