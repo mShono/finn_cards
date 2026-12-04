@@ -735,14 +735,120 @@ def _chapter_json() -> dict:
         "number": 1,
         "part": None,
         "title": "Aamu",
-        "book": {"title": BOOK_TITLE},
+        "book": {
+            "id": "b-1",
+            "title": BOOK_TITLE,
+            "kind": "book",
+            "source_lang": "ru",
+            "folder_id": BOOKS_FOLDER_ID,
+        },
         "paragraphs": [split_words(text) for text, _ in CHAPTER_TEXT],
+        "next": None,
+    }
+
+
+# --- П11 Т1: folders and a Finnish text, in the contract's shapes (the front
+# side, texts-ui, extends this) -----------------------------------------------
+
+INBOX_ID = "f-inbox"
+BOOKS_FOLDER_ID = "f-books"
+YKI_ID = "f-yki"
+TEXT_ID = "t-1"
+TEXT_CHAPTER_ID = "tch-1"
+TEXT_PARAGRAPHS = [
+    "Kela maksaa asumistukea, jos tulot ovat pienet. Hakemus tehdään verkossa.",
+    "Hän asuu Helsingissä. Hän on opettaja ja käy töissä joka päivä.",
+    "Talo on vanha, mutta se on kaunis.",
+]
+
+
+def _texts() -> dict[str, dict]:
+    chapter = {"number": 1, "part": None, "title": "", "status": "done"}
+    return {
+        TEXT_ID: {
+            "id": TEXT_ID,
+            "kind": "text",
+            "title": "Пособие на жильё от Kela",
+            "source_lang": "fi",
+            "folder_id": INBOX_ID,
+            "created_at": "2026-12-04T10:00:00+00:00",
+            "chapters": [{"id": TEXT_CHAPTER_ID, **chapter}],
+        },
+        "b-1": {
+            "id": "b-1",
+            "kind": "book",
+            "title": BOOK_TITLE,
+            "source_lang": "ru",
+            "folder_id": BOOKS_FOLDER_ID,
+            "created_at": "2026-11-20T10:00:00+00:00",
+            "chapters": [{"id": CHAPTER_ID, **chapter, "title": "Aamu"}],
+        },
+    }
+
+
+def _folders() -> list[dict]:
+    texts = _texts().values()
+    return [
+        {
+            "id": folder_id,
+            "name": name,
+            "is_inbox": folder_id == INBOX_ID,
+            "texts": sum(1 for t in texts if t["folder_id"] == folder_id),
+            "deck_id": None,
+        }
+        for folder_id, name in [
+            (INBOX_ID, "📥 Входящие"),
+            (BOOKS_FOLDER_ID, "📚 Книги"),
+            (YKI_ID, "YKI"),
+        ]
+    ]
+
+
+async def folders(request: web.Request) -> web.Response:
+    await _log(request)
+    return web.json_response({"folders": _folders()})
+
+
+async def folder_texts(request: web.Request) -> web.Response:
+    await _log(request)
+    folder = next((f for f in _folders() if f["id"] == request.match_info["folder_id"]), None)
+    if folder is None:
+        return _reason(404, "not_found")
+    texts = [t for t in _texts().values() if t["folder_id"] == folder["id"]]
+    return web.json_response({"folder": folder, "texts": texts})
+
+
+async def get_text(request: web.Request) -> web.Response:
+    await _log(request)
+    text = _texts().get(request.match_info["text_id"])
+    if text is None:
+        return _reason(404, "not_found")
+    return web.json_response({"text": text})
+
+
+def _text_chapter_json() -> dict:
+    return {
+        "id": TEXT_CHAPTER_ID,
+        "number": 1,
+        "part": None,
+        "title": "",
+        "book": {
+            "id": TEXT_ID,
+            "title": _texts()[TEXT_ID]["title"],
+            "kind": "text",
+            "source_lang": "fi",
+            "folder_id": INBOX_ID,
+        },
+        "paragraphs": [split_words(text) for text in TEXT_PARAGRAPHS],
+        "prev": None,
         "next": None,
     }
 
 
 async def chapter(request: web.Request) -> web.Response:
     await _log(request)
+    if request.match_info["chapter_id"] == TEXT_CHAPTER_ID:
+        return web.json_response(_text_chapter_json())
     if request.match_info["chapter_id"] != CHAPTER_ID:
         return _reason(404, "not_found")
     return web.json_response(_chapter_json())
@@ -915,6 +1021,9 @@ def make_decks_stub_app(
     app.router.add_get("/stub/llm/{mode}", set_llm)
     app.router.add_get("/stub/undelete", undelete)
     app.router.add_get("/api/chapters/{chapter_id}", chapter)
+    app.router.add_get("/api/folders", folders)
+    app.router.add_get("/api/folders/{folder_id}/texts", folder_texts)
+    app.router.add_get("/api/texts/{text_id}", get_text)
     app.router.add_get("/api/decks", list_decks)
     app.router.add_post("/api/decks", create_deck)
     app.router.add_patch("/api/decks/{deck_id}", rename_deck)

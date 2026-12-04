@@ -32,7 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from kielikaveri.db.books import claim_next, reset_interrupted
+from kielikaveri.db.books import claim_next, is_translatable, reset_interrupted
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus
 from kielikaveri.llm.breaker import DAY, BudgetExceededError, CallBreaker, CircuitOpenError
 from kielikaveri.translate import chapters as parsed
@@ -253,6 +253,15 @@ class Translator:
             book = None if chapter is None else await session.get(Book, chapter.book_id)
             if book is None:
                 logger.info("event=translate.chapter_gone chapter_id=%s stage=start", chapter_id)
+                return
+            if not is_translatable(book):
+                # A Finnish text (П11) is never translated: claim_next does
+                # not hand one out, this is the last line if anything did.
+                logger.warning(
+                    "event=translate.not_translatable chapter_id=%s book_id=%s",
+                    chapter_id,
+                    book.id,
+                )
                 return
             event = ChapterEvent(
                 book.user_id, book.title, chapter.id, chapter.number, ChapterStatus.failed
