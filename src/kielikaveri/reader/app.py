@@ -26,6 +26,8 @@ search, a word's screen, its edits, moving it, deleting it and its 🔊.
 
 П9 adds phrases (reader/phrase.py): POST /api/phrase, /api/phrase/cards
 and /api/phrase/tts, all with {"chapter_id", "paragraph", "start", "end"}.
+П10 lets a phrase run to 5 words and adds its breakdown (words, note_ru)
+and a suggestion of a better range to learn.
 """
 
 from __future__ import annotations
@@ -856,7 +858,7 @@ async def notes_tts(request: web.Request) -> web.Response:
 
 async def _phrase_in_chapter(request: web.Request) -> tuple[PhraseTarget, BookChapter, Book]:
     """The body's phrase, checked: 400 for a bad body and 400 {"reason":
-    "bad_range"} for a range that is not 2-4 words of one sentence of the
+    "bad_range"} for a range that is not 2-5 words of one sentence of the
     paragraph; 404/409 for the chapter (user_chapter); 422 for a paragraph
     that isn't there or has no original."""
     body = await _json_body(request)
@@ -891,7 +893,9 @@ async def _phrase_answer(app: web.Application, target: PhraseTarget) -> dict:
 
 async def lookup_phrase(request: web.Request) -> web.Response:
     """{phrase_fi, surface, translation_ru, is_idiom, sentence_ru,
-    unknown_words, in_deck}; the errors of /api/lookup."""
+    unknown_words, in_deck, words: [{surface, lemma, form_ru,
+    translation_ru}], note_ru, suggestion: null | {start, end, surface,
+    phrase_ru}}; the errors of /api/lookup."""
     target, _chapter, _book = await _phrase_in_chapter(request)
     app = request.app
     if (refused := _no_openai(app)) is not None:
@@ -943,7 +947,8 @@ async def save_phrase(request: web.Request) -> web.Response:
 
 
 async def speak_phrase(request: web.Request) -> web.Response:
-    """🔊 of the phrase's dictionary form (phrase_fi): WAV. The text is the
+    """🔊 of the phrase's phrase_fi (an idiom's dictionary form, a free
+    combination as the book has it): WAV. The text is the
     server's - the cached /api/phrase answer, or a fresh one on a miss - so
     the body is the phrase's address, as for /api/phrase. The errors of
     /api/tts."""

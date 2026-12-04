@@ -289,6 +289,12 @@ class CardView:
     # A reader phrase only: [start, end) of the phrase in example_fi, for
     # highlighting (meta.phrase_span); None for everything else.
     phrase_span: tuple[int, int] | None = None
+    # A reader phrase only ("П10", meta.words / note_ru / is_idiom): the
+    # breakdown by word, the note on what governs the form, and whether it
+    # is a set expression. [], "" and None for everything else.
+    words: tuple[dict, ...] = ()
+    note_ru: str = ""
+    is_idiom: bool | None = None
     # Inflection only. A form with no FORM_TASKS entry has no cue: it shows
     # the lemma on both sides (form_answer is the lemma, no label).
     cue: str | None = None
@@ -305,6 +311,9 @@ class CardView:
             "example_ru": self.example_ru,
             "kind": self.kind.value,
             "phrase_span": list(self.phrase_span) if self.phrase_span is not None else None,
+            "words": [dict(word) for word in self.words],
+            "note_ru": self.note_ru,
+            "is_idiom": self.is_idiom,
         }
         if self.type == CardType.inflection:
             body |= {
@@ -331,7 +340,41 @@ def _phrase_span(note: Note) -> tuple[int, int] | None:
     return None
 
 
+_WORD_KEYS = ("surface", "lemma", "form_ru", "translation_ru")
+
+
+@dataclass(frozen=True)
+class PhraseBreakdown:
+    words: tuple[dict, ...] = ()
+    note_ru: str = ""
+    is_idiom: bool | None = None
+
+
+def phrase_breakdown(note: Note) -> PhraseBreakdown:
+    """meta.words, meta.note_ru and meta.is_idiom of a reader phrase
+    ("П10"), checked: a breakdown entry is kept only with all four string
+    fields; anything else - a word, an /add construction, a phrase saved
+    before П10 - gives [], "" and None (is_idiom of a pattern without it)."""
+    if note.kind != NoteKind.pattern:
+        return PhraseBreakdown()
+    meta = note.meta or {}
+    items = meta.get("words")
+    words = tuple(
+        {key: item[key] for key in _WORD_KEYS}
+        for item in (items if isinstance(items, list) else [])
+        if isinstance(item, dict) and all(isinstance(item.get(key), str) for key in _WORD_KEYS)
+    )
+    note_ru = meta.get("note_ru")
+    is_idiom = meta.get("is_idiom")
+    return PhraseBreakdown(
+        words=words,
+        note_ru=note_ru if isinstance(note_ru, str) else "",
+        is_idiom=is_idiom if isinstance(is_idiom, bool) else None,
+    )
+
+
 def card_view(card: Card, note: Note) -> CardView:
+    breakdown = phrase_breakdown(note)
     view = CardView(
         id=card.id,
         type=card.type,
@@ -341,6 +384,9 @@ def card_view(card: Card, note: Note) -> CardView:
         example_ru=note.example_ru,
         kind=NoteKind(note.kind),
         phrase_span=_phrase_span(note),
+        words=breakdown.words,
+        note_ru=breakdown.note_ru,
+        is_idiom=breakdown.is_idiom,
     )
     if card.type != CardType.inflection:
         return view

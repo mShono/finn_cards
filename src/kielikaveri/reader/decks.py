@@ -37,6 +37,7 @@ from kielikaveri.db.models import Card, Deck, Note, NoteKind
 from kielikaveri.decks_core import ChapterRef, DuplicateNoteError
 from kielikaveri.grammar import FORM_TASKS
 from kielikaveri.ingest import LLMNeededError, resolve_note_forms
+from kielikaveri.learn_core import phrase_breakdown
 from kielikaveri.llm.breaker import CallBreaker
 from kielikaveri.reader.lookup import KeyedLocks, _book_text_in_flight
 
@@ -131,6 +132,7 @@ async def _note_json(db: AsyncSession, user_id: int, note_id: str) -> dict:
         raise NotFoundError
     note = detail.note
     forms = note.meta.get("principal_forms") or None
+    breakdown = phrase_breakdown(note)
     deck = None
     if detail.deck is not None:
         deck = {
@@ -150,6 +152,10 @@ async def _note_json(db: AsyncSession, user_id: int, note_id: str) -> dict:
         "puhekieli": note.meta.get("puhekieli"),
         "forms": forms,
         "forms_verified": note.meta.get("forms_verified") is True,
+        # A reader phrase's breakdown ("П10"); [], "" and None otherwise.
+        "words": list(breakdown.words),
+        "note_ru": breakdown.note_ru,
+        "is_idiom": breakdown.is_idiom,
         "deck": deck,
         "cards": [_card_json(card) for card in detail.cards],
     }

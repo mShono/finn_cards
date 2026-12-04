@@ -66,8 +66,8 @@ INSTRUCTIONS_PATH = REPO_ROOT / "cards" / "instructions.md"
 # "Strict-схема для LLM" section. `origin` is added here on top of that list:
 # phase 3 ingest is always origin="text" (phase 6's origin="error" is a
 # different entry point), so there's nothing for the LLM to decide. The
-# reader's phrase fields (surface, phrase_span, is_idiom - reader/phrase.py)
-# are its own too: /add never asks for them.
+# reader's phrase fields (surface, phrase_span, is_idiom, words, note_ru -
+# reader/phrase.py) are its own too: /add never asks for them.
 EXCLUDED_FIELDS = frozenset(
     {
         "id",
@@ -78,6 +78,8 @@ EXCLUDED_FIELDS = frozenset(
         "surface",
         "phrase_span",
         "is_idiom",
+        "words",
+        "note_ru",
     }
 )
 

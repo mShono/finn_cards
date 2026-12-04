@@ -57,6 +57,9 @@ NOTE_KEYS = {
     "puhekieli",
     "forms",
     "forms_verified",
+    "words",
+    "note_ru",
+    "is_idiom",
     "deck",
     "cards",
 }
@@ -499,6 +502,10 @@ async def test_note_contract(client, session_factory):
         "puhekieli": "taloo",
         "forms": {"genetiivi": "talon", "partitiivi": "taloa"},
         "forms_verified": True,
+        # A reader phrase's breakdown (П10): none for a word.
+        "words": [],
+        "note_ru": "",
+        "is_idiom": None,
         "deck": {
             "id": "ch",
             "name": "Kirja - гл.1",

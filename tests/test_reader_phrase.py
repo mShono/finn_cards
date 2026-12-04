@@ -1,8 +1,9 @@
 """POST /api/phrase, /api/phrase/cards and /api/phrase/tts (plan
-2026-11-20-kirjakaveri-reader, "П9"): a phrase of 2-4 words explained,
-saved as a kind="pattern" card and spoken, through a real aiohttp test
-server. The FST is real; OpenAI is a fake. The book is test_reader_lookup's
-made-up one."""
+2026-11-20-kirjakaveri-reader, "П9", "П10"): a phrase of 2-5 words
+explained, broken down by word, saved as a kind="pattern" card and spoken,
+through a real aiohttp test server. The FST is real; OpenAI is a fake. The
+book is test_reader_lookup's made-up one; the participles' paragraphs are
+made up here (finish() on its own)."""
 
 # The database fixtures come from test_reader_lookup; tests naming them as
 # parameters "redefine" the imports for ruff.
@@ -32,37 +33,89 @@ from test_reader_lookup import (  # noqa: F401 - fixtures among them
 )
 from test_reader_tts import FakeTTS
 
-from kielikaveri.db.models import Card, CardType, Deck, LookupCache, Note, NoteKind
+from kielikaveri.db.models import (
+    BookChapter,
+    Card,
+    CardType,
+    Deck,
+    LookupCache,
+    Note,
+    NoteKind,
+)
 from kielikaveri.import_cards import load_validator
 from kielikaveri.learn_core import card_view
+from kielikaveri.reader import phrase as phrase_module
 from kielikaveri.reader.app import LOOKUP_CLIENT, TTS_CLIENT, make_app
 from kielikaveri.reader.lookup import MARK_CLOSE, MARK_OPEN
-from kielikaveri.reader.phrase import PHRASE_SCHEMA, PHRASE_SCHEMA_NAME
+from kielikaveri.reader.phrase import (
+    PHRASE_SCHEMA,
+    PHRASE_SCHEMA_NAME,
+    finish,
+    phrase_key,
+    resolve_phrase,
+)
 from kielikaveri.srs.graduation import ensure_card_types, sync_user_card_types
 
 # test_reader_lookup.FI[0]: "– Mä oon talossa, hän sanoi. Pavlivka on kaukana."
 # words: Mä0 oon1 talossa2 hän3 sanoi4 | Pavlivka5 on6 kaukana7
 # FI[1]: "Kukaan ei nähnyt häntä." - Kukaan0 ei1 nähnyt2 häntä3
-ANSWERS = {
-    "oon talossa": {
-        "phrase_fi": "olla talossa",
+
+
+def word(surface, lemma, form_ru="", translation_ru=""):
+    return {
+        "surface": surface,
+        "lemma": lemma,
+        "form_ru": form_ru,
+        "translation_ru": translation_ru,
+    }
+
+
+def answer(**fields) -> dict:
+    """A v2 model answer: an empty breakdown, no note, no suggestion,
+    unless given."""
+    return {
         "is_idiom": False,
-        "translation_ru": "быть в доме",
+        "phrase_fi": "",
+        "translation_ru": "",
+        "words": [],
+        "note_ru": "",
+        "suggestion": None,
         "source_sentences": [0],
-    },
-    "on kaukana": {
-        "phrase_fi": "olla  kaukana ",
-        "is_idiom": True,
-        "translation_ru": "быть далеко",
-        "source_sentences": [1],
-    },
-    # A made-up form (the FST knows no "riensiä"): flagged, not refused.
-    "ei nähnyt häntä": {
-        "phrase_fi": "ei nähdä riensiä",
-        "is_idiom": False,
-        "translation_ru": "не видеть его",
-        "source_sentences": [7],
-    },
+    } | fields
+
+
+OON_TALOSSA_WORDS = [
+    word("oon", "olla", "1 л. ед. ч., разг.", "есть"),
+    word("talossa", "talo", "инессив ед. ч.", "в доме"),
+]
+ANSWERS = {
+    # A free combination: the model's "olla talossa" is never shown.
+    "oon talossa": answer(
+        phrase_fi="olla talossa",
+        translation_ru="в доме",
+        words=OON_TALOSSA_WORDS,
+        # Sentence words: Mä0 oon1 talossa2 hän3 sanoi4.
+        suggestion={"start": 0, "end": 2, "phrase_ru": "я в доме"},
+    ),
+    "on kaukana": answer(
+        is_idiom=True,
+        phrase_fi="olla  kaukana ",
+        translation_ru="быть далеко",
+        words=[word("on", "olla", "3 л. ед. ч."), word("kaukana", "kaukana", "наречие")],
+        note_ru=" Это\n о расстоянии. ",
+        # Sentence words: Pavlivka0 on1 kaukana2 - the paragraph's 5..7.
+        suggestion={"start": 0, "end": 2, "phrase_ru": " Павловка  далеко "},
+        source_sentences=[1],
+    ),
+    # A made-up form in an idiom (the FST knows no "riensiä"): flagged, not
+    # refused.
+    "ei nähnyt häntä": answer(
+        is_idiom=True,
+        phrase_fi="ei nähdä riensiä",
+        translation_ru="не видеть его",
+        words=[word("ei", "ei"), word("nähnyt", "nähdä"), word("häntä", "hän")],
+        source_sentences=[7],
+    ),
 }
 OON_TALOSSA = {"paragraph": 0, "start": 1, "end": 2}
 ON_KAUKANA = {"paragraph": 0, "start": 6, "end": 7}
@@ -80,6 +133,14 @@ TEXT_PIECES = [
     "доме",
     "видеть",
     "сказал",
+    "Павловка",
+    "расстоянии",
+    "инессив",
+    "Pavlivka",
+    "я в доме",
+    "Mä oon",
+    "1 л. ед. ч.",
+    "наречие",
 ]
 
 
@@ -95,7 +156,8 @@ class FakeOpenAI:
     """Answers the phrase call by the phrase it is sent; any other call is a
     test failure here (a pattern needs no lemma, forms or excerpt)."""
 
-    def __init__(self, delay: float = 0.0, error: Exception | None = None, text=None):
+    def __init__(self, delay: float = 0.0, error: Exception | None = None, text=None, answers=None):
+        self.answers = ANSWERS if answers is None else answers
         self.delay = delay
         self.error = error
         self.text = text
@@ -113,7 +175,7 @@ class FakeOpenAI:
         assert kwargs["text"]["format"]["name"] == PHRASE_SCHEMA_NAME
         if self.text is not None:
             return _response(None, self.text)
-        return _response(ANSWERS[json.loads(kwargs["input"])["phrase"]])
+        return _response(self.answers[json.loads(kwargs["input"])["phrase"]])
 
 
 def build_app(session_factory, fake, tmp_path, tts=None, **overrides):
@@ -173,13 +235,17 @@ async def test_phrase_answers_the_contract(client, book, fake):
     assert r.status == 200
     assert r.headers["Cache-Control"] == "no-store"
     assert await r.json() == {
-        "phrase_fi": "olla talossa",
+        # A free combination: the chapter's text, not the model's string.
+        "phrase_fi": "oon talossa",
         "surface": "oon talossa",
-        "translation_ru": "быть в доме",
+        "translation_ru": "в доме",
         "is_idiom": False,
         "sentence_ru": "— Я в доме, — сказал он.",
         "unknown_words": [],
         "in_deck": False,
+        "words": OON_TALOSSA_WORDS,
+        "note_ru": "",
+        "suggestion": {"start": 0, "end": 2, "surface": "Mä oon talossa", "phrase_ru": "я в доме"},
     }
 
 
@@ -199,11 +265,46 @@ async def test_the_model_gets_the_marked_range_and_the_numbered_original(client,
     assert json.loads(request["input"]) == {
         "sentence_fi": f"– Mä {MARK_OPEN}oon talossa{MARK_CLOSE}, hän sanoi.",
         "phrase": "oon talossa",
+        "sentence_words": [
+            {"n": 0, "fi": "Mä"},
+            {"n": 1, "fi": "oon"},
+            {"n": 2, "fi": "talossa"},
+            {"n": 3, "fi": "hän"},
+            {"n": 4, "fi": "sanoi"},
+        ],
+        "marked": {"start": 1, "end": 2},
         "original_sentences": [
             {"n": 0, "ru": "— Я в доме, — сказал он."},
             {"n": 1, "ru": "Павловка далеко."},
         ],
     }
+
+
+def test_the_schema_is_strict_and_asks_is_idiom_first():
+    assert PHRASE_SCHEMA["required"][0] == "is_idiom"
+    assert set(PHRASE_SCHEMA["required"]) == set(PHRASE_SCHEMA["properties"])
+    assert PHRASE_SCHEMA["additionalProperties"] is False
+    word_schema = PHRASE_SCHEMA["properties"]["words"]["items"]
+    assert word_schema["required"] == ["surface", "lemma", "form_ru", "translation_ru"]
+    suggestion = PHRASE_SCHEMA["properties"]["suggestion"]["anyOf"]
+    assert {"type": "null"} in suggestion
+    (obj,) = [s for s in suggestion if s.get("type") == "object"]
+    assert obj["additionalProperties"] is False
+    assert set(obj["required"]) == set(obj["properties"]) == {"start", "end", "phrase_ru"}
+
+
+async def test_the_model_numbers_the_words_of_the_second_sentence_from_zero(client, book, fake):
+    _, chapter_id, _ = book
+
+    await post(client, "/api/phrase", address(chapter_id, ON_KAUKANA))
+
+    sent = json.loads(fake.requests[0]["input"])
+    assert sent["sentence_words"] == [
+        {"n": 0, "fi": "Pavlivka"},
+        {"n": 1, "fi": "on"},
+        {"n": 2, "fi": "kaukana"},
+    ]
+    assert sent["marked"] == {"start": 1, "end": 2}
 
 
 async def test_the_phrase_comes_from_the_database_not_the_client(client, book, fake):
@@ -216,13 +317,53 @@ async def test_the_phrase_comes_from_the_database_not_the_client(client, book, f
     assert json.loads(fake.requests[0]["input"])["phrase"] == "oon talossa"
 
 
-async def test_the_answer_is_cleaned_of_extra_spaces(client, book):
+async def test_an_idiom_keeps_the_models_dictionary_form_cleaned(client, book):
     _, chapter_id, _ = book
     r = await post(client, "/api/phrase", address(chapter_id, ON_KAUKANA))
     body = await r.json()
     assert body["phrase_fi"] == "olla kaukana"
+    assert body["surface"] == "on kaukana"
     assert body["is_idiom"] is True
     assert body["sentence_ru"] == "Павловка далеко."
+    assert body["note_ru"] == "Это о расстоянии."
+    assert body["words"] == [
+        word("on", "olla", "3 л. ед. ч."),
+        word("kaukana", "kaukana", "наречие"),
+    ]
+
+
+async def test_suggestion_numbers_of_the_second_sentence_map_to_the_paragraph(client, book):
+    _, chapter_id, _ = book
+    r = await post(client, "/api/phrase", address(chapter_id, ON_KAUKANA))
+    suggestion = (await r.json())["suggestion"]
+    assert suggestion == {
+        "start": 5,
+        "end": 7,
+        "surface": "Pavlivka on kaukana",
+        "phrase_ru": "Павловка далеко",
+    }
+
+
+async def test_free_combination_is_the_chapter_text_whatever_the_model_says(
+    session_factory, book, tmp_path
+):
+    _, chapter_id, _ = book
+    answers = {
+        "oon talossa": answer(
+            phrase_fi="olen talo",
+            translation_ru="в доме",
+            words=OON_TALOSSA_WORDS,
+        )
+    }
+    fake = FakeOpenAI(answers=answers)
+    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+        body = await (await post(client, "/api/phrase", address(chapter_id))).json()
+        assert (await post(client, "/api/phrase/cards", address(chapter_id))).status == 200
+    assert body["phrase_fi"] == "oon talossa"
+    assert body["unknown_words"] == []
+    (note,) = await all_notes(session_factory)
+    assert note.lemma == "oon talossa"
+    assert note.translation_ru == "в доме"
 
 
 async def test_words_the_fst_does_not_know_are_flagged_not_refused(client, book):
@@ -234,14 +375,15 @@ async def test_words_the_fst_does_not_know_are_flagged_not_refused(client, book)
     body = await r.json()
     assert body["phrase_fi"] == "ei nähdä riensiä"
     assert body["unknown_words"] == ["riensiä"]
+    assert [w["lemma"] for w in body["words"]] == ["ei", "nähdä", "hän"]
     # Sentence 7 is not there: the whole original paragraph instead.
     assert body["sentence_ru"] == "Никто его не видел."
 
 
 async def test_a_four_word_phrase_up_to_the_sentence_end_is_fine(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    answer = {**ANSWERS["oon talossa"], "phrase_fi": "kukaan ei nähdä jotakuta"}
-    fake = FakeOpenAI(text=json.dumps(answer))
+    idiom = answer(is_idiom=True, phrase_fi="kukaan ei nähdä jotakuta", translation_ru="x")
+    fake = FakeOpenAI(text=json.dumps(idiom))
     async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
         r = await post(
             client, "/api/phrase", address(chapter_id, {"paragraph": 1, "start": 0, "end": 3})
@@ -264,7 +406,10 @@ async def test_second_request_comes_from_the_cache(client, book, fake, session_f
         rows = (await session.scalars(select(LookupCache))).all()
     assert len(rows) == 1
     assert rows[0].chapter_id == chapter_id
+    # The model's answer as it came, cleaned; finish() runs on each request.
     assert rows[0].result["phrase_fi"] == "olla talossa"
+    assert rows[0].result["words"] == OON_TALOSSA_WORDS
+    assert rows[0].result["suggestion"] == {"start": 0, "end": 2, "phrase_ru": "я в доме"}
 
 
 async def test_another_range_is_another_call(client, book, fake):
@@ -294,7 +439,7 @@ async def test_two_identical_requests_make_one_call(session_factory, book, tmp_p
     ("start", "end"),
     [
         (2, 2),  # one word
-        (0, 4),  # five words
+        (0, 5),  # six words (and two sentences)
         (2, 1),  # backwards
         (3, 5),  # across "sanoi. Pavlivka"
         (6, 8),  # past the paragraph's last word
@@ -418,8 +563,11 @@ async def test_openai_error_is_502(session_factory, book, tmp_path, error):
         "",
         "not json",
         '{"phrase_fi": "olla"}',
-        '{"phrase_fi": " ", "is_idiom": false, "translation_ru": "x", "source_sentences": []}',
-        '{"phrase_fi": "olla", "is_idiom": "no", "translation_ru": "x", "source_sentences": []}',
+        # The v1 answer: no breakdown, note or suggestion.
+        '{"phrase_fi": "olla", "is_idiom": false, "translation_ru": "x", "source_sentences": []}',
+        json.dumps(answer(is_idiom=True, phrase_fi=" ", translation_ru="x")),
+        json.dumps(answer(translation_ru="  ")),
+        json.dumps(answer(is_idiom="no", phrase_fi="olla", translation_ru="x")),
     ],
 )
 async def test_unusable_answer_is_502_and_not_cached(session_factory, book, tmp_path, text):
@@ -431,6 +579,310 @@ async def test_unusable_answer_is_502_and_not_cached(session_factory, book, tmp_
         assert await r.json() == {"reason": "openai"}
     async with session_factory() as session:
         assert await session.scalar(select(func.count()).select_from(LookupCache)) == 0
+
+
+# --- finish(): the server's check of the answer (П10) -----------------------------
+
+# Made-up paragraphs; the second sentence of PARTICIPLES starts at word 4:
+# Hän0 tunsi1 itsensä2 väsyneeksi3 | Juokseva4 poika5 huusi6 istuvalle7
+# naiselle8 ja9 nukkuvat10 lapset11 heräsivät12
+PARTICIPLES = (
+    "Hän tunsi itsensä väsyneeksi. Juokseva poika huusi istuvalle naiselle, "
+    "ja nukkuvat lapset heräsivät."
+)
+PARTICIPLES_RU = "Он чувствовал усталость. Бегущий мальчик крикнул, и дети проснулись."
+# Tunsin0 hänen1 kiihottuneen2 kyselyistään3 hänen4 päässään5
+# vilahtelevista6 kuvista7
+VILAHTELEVISTA = "Tunsin hänen kiihottuneen kyselyistään, hänen päässään vilahtelevista kuvista."
+VILAHTELEVISTA_RU = "Я чувствовал, что он возбуждён от мелькающих у него в голове картинок."
+
+
+def target_of(text, source, start, end):
+    chapter = SimpleNamespace(id="c", fi_paragraphs=[text], source_paragraphs=[source])
+    return resolve_phrase(chapter, 0, start, end)
+
+
+def cached(**fields) -> dict:
+    """What the cache keeps for a phrase: the cleaned model answer."""
+    result = answer(**fields)
+    del result["source_sentences"]
+    return result | {"sentence_ru": "—"}
+
+
+def test_resolve_phrase_numbers_the_sentence_words():
+    target = target_of(PARTICIPLES, PARTICIPLES_RU, 7, 8)
+    assert target.words == ("istuvalle", "naiselle")
+    assert target.sentence_first == 4
+    assert target.sentence_words[:3] == ("Juokseva", "poika", "huusi")
+
+
+def test_a_participle_lemma_is_the_verb():
+    # vilahtelevista: the FST has only the participle reading of
+    # vilahdella; the model's "vilahteleva" is not a lemma of it.
+    target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 6, 7)
+    shown = finish(
+        target,
+        cached(
+            translation_ru="от мелькающих картинок",
+            words=[
+                word("vilahtelevista", "vilahteleva", "причастие", "мелькающих"),
+                word("kuvista", "kuva", "элатив мн. ч.", "картинок"),
+            ],
+        ),
+    )
+    assert shown["phrase_fi"] == "vilahtelevista kuvista"
+    assert [w["lemma"] for w in shown["words"]] == ["vilahdella", "kuva"]
+    assert shown["words"][0]["form_ru"] == "причастие"
+    assert shown["unknown_words"] == []
+
+
+@pytest.mark.parametrize(
+    ("start", "model_lemmas", "lemmas"),
+    [
+        # juokseva: juosta+V+Act+PrsPrc and juokseva+A - the model's
+        # adjective is brought to the verb.
+        (4, ["juokseva", "poika"], ["juosta", "poika"]),
+        # A lemma the FST does not give: the verb wins over its adjective
+        # twin and the place name "Juokseva".
+        (4, ["juoksija", "poika"], ["juosta", "poika"]),
+        # The model's verb stays.
+        (4, ["juosta", "poika"], ["juosta", "poika"]),
+        (7, ["istuva", "nainen"], ["istua", "nainen"]),
+        (10, ["nukkuva", "lapsi"], ["nukkua", "lapsi"]),
+    ],
+)
+def test_participle_to_verb(start, model_lemmas, lemmas):
+    target = target_of(PARTICIPLES, PARTICIPLES_RU, start, start + 1)
+    model_words = [word(s, m) for s, m in zip(target.words, model_lemmas, strict=True)]
+    shown = finish(target, cached(translation_ru="x", words=model_words))
+    assert [w["lemma"] for w in shown["words"]] == lemmas
+    assert [w["surface"] for w in shown["words"]] == list(target.words)
+    assert shown["unknown_words"] == []
+
+
+def test_a_sentence_initial_capital_is_lowercased_when_the_fst_knows_the_word():
+    target = target_of(PARTICIPLES, PARTICIPLES_RU, 4, 5)
+    shown = finish(target, cached(translation_ru="бегущий мальчик"))
+    assert target.surface == "Juokseva poika"
+    assert shown["phrase_fi"] == "juokseva poika"
+
+
+@pytest.mark.parametrize(
+    ("text", "start", "phrase_fi"),
+    [
+        # Known only capitalized (a name): kept.
+        ("Helsinki on kaukana.", 0, "Helsinki on"),
+        # Unknown altogether: kept, and flagged.
+        ("Pavlivka on kaukana.", 0, "Pavlivka on"),
+        # Not the sentence's first word: as in the text.
+        ("Hän näki Maija Virtasen.", 2, "Maija Virtasen"),
+    ],
+)
+def test_a_capital_stays_otherwise(text, start, phrase_fi):
+    target = target_of(text, "Текст.", start, start + 1)
+    shown = finish(target, cached(translation_ru="x"))
+    assert shown["phrase_fi"] == phrase_fi
+
+
+def test_a_word_the_fst_does_not_know_keeps_its_surface_as_lemma():
+    target = target_of("Pavlivka on kaukana.", "Павловка далеко.", 0, 1)
+    shown = finish(
+        target,
+        cached(translation_ru="x", words=[word("Pavlivka", "Pavlivkaja"), word("on", "olla")]),
+    )
+    assert [w["lemma"] for w in shown["words"]] == ["Pavlivka", "olla"]
+    # Once: the phrase's own check and the breakdown's are merged.
+    assert shown["unknown_words"] == ["Pavlivka"]
+
+
+def test_an_ambiguous_word_with_an_invented_lemma_gets_none():
+    # kuvista: kuvi+N+Sg+Ela and kuva+N+Pl+Ela - "kuvat" is neither.
+    target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 6, 7)
+    shown = finish(
+        target,
+        cached(
+            translation_ru="x",
+            words=[word("vilahtelevista", "vilahdella"), word("kuvista", "kuvat")],
+        ),
+    )
+    assert [w["lemma"] for w in shown["words"]] == ["vilahdella", ""]
+    assert shown["unknown_words"] == ["kuvista"]
+
+
+def test_the_breakdown_follows_the_chapter_not_the_model():
+    target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 4, 7)
+    shown = finish(
+        target,
+        cached(
+            translation_ru="x",
+            # Out of order, one missing, one extra, a surface with a comma.
+            words=[
+                word("kuvista,", "kuva", "элатив", "картинок"),
+                word("hänen", "hän", "генитив", "его"),
+                word("talossa", "talo", "инессив", "в доме"),
+                word("vilahtelevista", "vilahdella", "причастие", "мелькающих"),
+            ],
+        ),
+    )
+    assert shown["words"] == [
+        word("hänen", "hän", "генитив", "его"),
+        # Missing: the FST's lemma, when it has one only.
+        word("päässään", "pää"),
+        word("vilahtelevista", "vilahdella", "причастие", "мелькающих"),
+        word("kuvista", "kuva", "элатив", "картинок"),
+    ]
+    assert shown["unknown_words"] == []
+
+
+def test_a_breakdown_the_model_skipped_comes_from_the_fst():
+    target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 5, 7)
+    shown = finish(target, cached(translation_ru="x", words=[]))
+    # kuvista has two lemmas: none is guessed, and nothing is flagged.
+    assert [w["lemma"] for w in shown["words"]] == ["pää", "vilahdella", ""]
+    assert all(w["form_ru"] == w["translation_ru"] == "" for w in shown["words"])
+    assert shown["unknown_words"] == []
+
+
+def test_a_suggestion_maps_sentence_numbers_to_the_paragraph():
+    # The second sentence: its words 0..1 are the paragraph's 4..5.
+    target = target_of(PARTICIPLES, PARTICIPLES_RU, 5, 6)
+    suggestion = {"start": 0, "end": 1, "phrase_ru": "бегущий мальчик"}
+    shown = finish(target, cached(translation_ru="x", suggestion=suggestion))
+    assert shown["suggestion"] == {
+        "start": 4,
+        "end": 5,
+        "surface": "Juokseva poika",
+        "phrase_ru": "бегущий мальчик",
+    }
+
+
+def test_a_wider_suggestion_in_the_first_sentence():
+    target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 6, 7)
+    suggestion = {"start": 4, "end": 7, "phrase_ru": "мелькающие в голове картинки"}
+    shown = finish(target, cached(translation_ru="x", suggestion=suggestion))
+    assert shown["suggestion"] == {
+        "start": 4,
+        "end": 7,
+        "surface": "hänen päässään vilahtelevista kuvista",
+        "phrase_ru": "мелькающие в голове картинки",
+    }
+
+
+@pytest.mark.parametrize(
+    "suggestion",
+    [
+        None,
+        {"start": 0, "end": 9, "phrase_ru": "x"},  # past the sentence (its 9 words)
+        {"start": -1, "end": 1, "phrase_ru": "x"},  # into the first sentence
+        {"start": 2, "end": 8, "phrase_ru": "x"},  # 7 words
+        {"start": 2, "end": 7, "phrase_ru": "x"},  # 6 words
+        {"start": 2, "end": 2, "phrase_ru": "x"},  # one word
+        {"start": 3, "end": 2, "phrase_ru": "x"},  # backwards
+        {"start": 3, "end": 4, "phrase_ru": "x"},  # the selection itself (7..8)
+        {"start": 3, "end": 4.0, "phrase_ru": "x"},
+        {"start": True, "end": 1, "phrase_ru": "x"},
+        {"start": "0", "end": 1, "phrase_ru": "x"},
+        {"start": 0, "end": 1, "phrase_ru": "  "},
+        {"start": 0, "end": 1},
+        "0-1",
+    ],
+)
+def test_an_unusable_suggestion_is_dropped(suggestion):
+    target = target_of(PARTICIPLES, PARTICIPLES_RU, 7, 8)
+    shown = finish(target, cached(translation_ru="x", suggestion=suggestion))
+    assert shown["suggestion"] is None
+
+
+def test_five_words_are_the_most_a_suggestion_takes():
+    target = target_of(PARTICIPLES, PARTICIPLES_RU, 7, 8)
+    suggestion = {"start": 2, "end": 6, "phrase_ru": "x"}
+    shown = finish(target, cached(translation_ru="x", suggestion=suggestion))
+    assert (shown["suggestion"]["start"], shown["suggestion"]["end"]) == (6, 10)
+
+
+async def test_five_words_are_fine_and_six_are_400(session_factory, book, tmp_path):
+    _, chapter_id, _ = book
+    async with session_factory() as session:
+        chapter = await session.get(BookChapter, chapter_id)
+        chapter.fi_paragraphs = [*chapter.fi_paragraphs, PARTICIPLES]
+        chapter.source_paragraphs = [*chapter.source_paragraphs, PARTICIPLES_RU]
+        await session.commit()
+    five = {"paragraph": 3, "start": 4, "end": 8}
+    answers = {"Juokseva poika huusi istuvalle naiselle": answer(translation_ru="x")}
+    fake = FakeOpenAI(answers=answers)
+    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+        r = await post(client, "/api/phrase", address(chapter_id, five))
+        assert r.status == 200
+        body = await r.json()
+        assert len(body["words"]) == 5
+        assert body["phrase_fi"] == "juokseva poika huusi istuvalle naiselle"
+        six = {"paragraph": 3, "start": 4, "end": 9}
+        for path in ("/api/phrase", "/api/phrase/cards", "/api/phrase/tts"):
+            r = await post(client, path, address(chapter_id, six))
+            assert r.status == 400, path
+            assert await r.json() == {"reason": "bad_range"}
+    assert len(fake.requests) == 1
+
+
+def test_a_new_schema_version_is_a_new_cache_key(monkeypatch):
+    target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 6, 7)
+    now = phrase_key("m", target)
+    monkeypatch.setattr(phrase_module, "_RESULT_VERSION", "phrase-1")
+    monkeypatch.setattr(phrase_module, "_FINGERPRINT", phrase_module._fingerprint())
+    assert phrase_key("m", target) != now
+    monkeypatch.undo()
+    assert phrase_module._RESULT_VERSION == "phrase-2"
+    assert phrase_key("m", target) == now
+
+
+async def test_a_v1_cache_row_is_not_used(client, book, fake, session_factory, monkeypatch):
+    _, chapter_id, _ = book
+    async with session_factory() as session:
+        chapter = await session.get(BookChapter, chapter_id)
+        target = resolve_phrase(chapter, 0, 1, 2)
+    with monkeypatch.context() as m:
+        m.setattr(phrase_module, "_RESULT_VERSION", "phrase-1")
+        m.setattr(phrase_module, "_FINGERPRINT", phrase_module._fingerprint())
+        old_key = phrase_key("gpt-5.6-terra", target)
+    async with session_factory() as session:
+        session.add(
+            LookupCache(
+                key=old_key,
+                chapter_id=chapter_id,
+                model="gpt-5.6-terra",
+                result={
+                    "phrase_fi": "olla talossa",
+                    "translation_ru": "быть в доме",
+                    "is_idiom": False,
+                    "sentence_ru": "—",
+                },
+            )
+        )
+        await session.commit()
+
+    r = await post(client, "/api/phrase", address(chapter_id))
+
+    assert r.status == 200
+    assert (await r.json())["words"] == OON_TALOSSA_WORDS
+    assert len(fake.requests) == 1
+
+
+async def test_the_note_screen_gives_the_breakdown(client, book, session_factory):
+    _, chapter_id, _ = book
+    await post(client, "/api/phrase/cards", address(chapter_id, ON_KAUKANA))
+    (note,) = await all_notes(session_factory)
+
+    r = await client.get(f"/api/notes/{note.id}", headers=header())
+
+    assert r.status == 200
+    body = await r.json()
+    assert body["kind"] == "pattern"
+    assert body["is_idiom"] is True
+    assert body["note_ru"] == "Это о расстоянии."
+    assert body["words"] == [
+        word("on", "olla", "3 л. ед. ч."),
+        word("kaukana", "kaukana", "наречие"),
+    ]
 
 
 # --- /api/phrase/cards -------------------------------------------------------------
@@ -445,15 +897,17 @@ async def test_plus_saves_a_pattern_note_to_the_chapter_deck(client, book, fake,
     assert await r.json() == {"status": "saved", "deck": "Kirja - гл.1"}
     (note,) = await all_notes(session_factory)
     assert note.kind == NoteKind.pattern
-    assert note.lemma == "olla talossa"
+    assert note.lemma == "oon talossa"
     assert note.pos is None
-    assert note.translation_ru == "быть в доме"
+    assert note.translation_ru == "в доме"
     assert note.example_fi == "– Mä oon talossa, hän sanoi."
     assert note.example_ru == "— Я в доме, — сказал он."
     assert note.meta == {
         "surface": "oon talossa",
         "phrase_span": [5, 16],
         "is_idiom": False,
+        "words": OON_TALOSSA_WORDS,
+        "note_ru": "",
         "origin": "reader_phrase",
         "principal_forms": {},
         "forms_source": "llm",
@@ -573,8 +1027,57 @@ async def test_card_view_gives_kind_and_phrase_span(client, book, session_factor
 
     assert body["kind"] == "pattern"
     assert body["phrase_span"] == [5, 16]
-    assert body["lemma"] == "olla talossa"
+    assert body["lemma"] == "oon talossa"
+    assert body["words"] == OON_TALOSSA_WORDS
+    assert body["note_ru"] == ""
+    assert body["is_idiom"] is False
     assert "cue" not in body
+
+
+async def test_an_idioms_note_keeps_its_breakdown_and_note(client, book, session_factory):
+    _, chapter_id, _ = book
+    await post(client, "/api/phrase/cards", address(chapter_id, ON_KAUKANA))
+    (note,) = await all_notes(session_factory)
+    assert note.lemma == "olla kaukana"
+    assert note.meta["is_idiom"] is True
+    assert note.meta["note_ru"] == "Это о расстоянии."
+    assert [w["lemma"] for w in note.meta["words"]] == ["olla", "kaukana"]
+    body = card_view(Card(id="c", note_id=note.id, type=CardType.recognition), note).as_json()
+    assert body["note_ru"] == "Это о расстоянии."
+    assert body["is_idiom"] is True
+    assert len(body["words"]) == 2
+
+
+@pytest.mark.parametrize(
+    ("words", "expected"),
+    [
+        (None, []),
+        ("x", []),
+        ([{"surface": "a"}], []),
+        ([{"surface": "a", "lemma": "b", "form_ru": "c", "translation_ru": 5}], []),
+        (
+            [{"surface": "a", "lemma": "", "form_ru": "c", "translation_ru": "d", "x": 1}, 7],
+            [{"surface": "a", "lemma": "", "form_ru": "c", "translation_ru": "d"}],
+        ),
+    ],
+)
+def test_card_view_checks_the_breakdown(words, expected):
+    meta = {"origin": "reader_phrase", "note_ru": 5, "is_idiom": "yes"}
+    if words is not None:
+        meta["words"] = words
+    note = Note(
+        id="n",
+        lemma="oon talossa",
+        translation_ru="в доме",
+        example_fi="– Mä oon talossa, hän sanoi.",
+        example_ru="—",
+        kind=NoteKind.pattern,
+        meta=meta,
+    )
+    body = card_view(Card(id="c", note_id="n", type=CardType.recognition), note).as_json()
+    assert body["words"] == expected
+    assert body["note_ru"] == ""
+    assert body["is_idiom"] is None
 
 
 @pytest.mark.parametrize(
@@ -611,12 +1114,15 @@ def test_card_view_of_a_word_has_no_phrase_span():
     body = card_view(Card(id="c", note_id="n", type=CardType.production), note).as_json()
     assert body["kind"] == "word"
     assert body["phrase_span"] is None
+    assert body["words"] == []
+    assert body["note_ru"] == ""
+    assert body["is_idiom"] is None
 
 
 # --- /api/phrase/tts ---------------------------------------------------------------
 
 
-async def test_tts_speaks_the_dictionary_form(client, book, fake, tts):
+async def test_tts_speaks_phrase_fi(client, book, fake, tts):
     _, chapter_id, _ = book
 
     r = await post(client, "/api/phrase/tts", address(chapter_id))
@@ -626,7 +1132,8 @@ async def test_tts_speaks_the_dictionary_form(client, book, fake, tts):
     with wave.open(BytesIO(await r.read())) as file:
         assert file.getnframes() > 0
     (call,) = tts.calls
-    assert call["input"] == "olla talossa"
+    # A free combination: as the book has it.
+    assert call["input"] == "oon talossa"
     # The phrase was asked once, and is cached for the popup too.
     assert len(fake.requests) == 1
     await post(client, "/api/phrase", address(chapter_id))
@@ -678,6 +1185,18 @@ async def test_logs_never_carry_book_text(session_factory, book, tmp_path, debug
         assert piece not in text, piece
 
 
+async def test_phrase_log_counts_the_breakdown_note_and_suggestion(client, book, debug_logs):
+    _, chapter_id, _ = book
+    await post(client, "/api/phrase", address(chapter_id, ON_KAUKANA))
+    (line,) = [
+        log_fields(r.getMessage())
+        for r in debug_logs.records
+        if r.getMessage().startswith("event=reader.phrase ")
+    ]
+    assert (line["words"], line["breakdown"], line["no_lemma"]) == ("2", "2", "0")
+    assert (line["note"], line["suggestion"]) == ("yes", "yes")
+
+
 async def test_phrase_log_lines_have_ids_cache_and_tokens(client, book, debug_logs):
     _, chapter_id, _ = book
     await post(client, "/api/phrase", address(chapter_id, EI_NAHNYT))
@@ -704,6 +1223,9 @@ async def test_phrase_log_lines_have_ids_cache_and_tokens(client, book, debug_lo
         "30",
     )
     assert first["unknown_words"] == "1"
+    # The breakdown, the note and the suggestion: counted, never quoted.
+    assert (first["breakdown"], first["no_lemma"]) == ("0", "0")
+    assert (first["note"], first["suggestion"]) == ("no", "no")
     assert (second["cached"], second["input_tokens"]) == ("True", "0")
     assert card_phrase["cached"] == "True"
     assert card["event"] == "reader.phrase_card"
