@@ -2,13 +2,28 @@
 "П11", stage Т1, "Контракт Т1"): the /api/folders* and /api/texts* calls and
 their methods, "📄 Тексты" instead of "📖 Книги", ?screen=texts|text, the
 new-text and edit screens, the folder's deck, the error texts, and the
-popup's "перевод предложения" in a Finnish text."""
+popup's "перевод предложения" in a Finnish text. And the test-side stub
+server (tests/decks_stub.py) answers the texts' paths in the contract's
+shapes."""
 
 import re
 
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
+from decks_stub import (
+    BOOK_ID,
+    CHAPTER_ID,
+    INBOX_ID,
+    TEXT_CHAPTER_ID,
+    TEXT_ID,
+    YKI_ID,
+    make_decks_stub_app,
+)
+from learn_stub import STUB_SCRIPT
 from test_reader_static import APP_JS, _calls, _routes, texts_merged
 from test_reader_static_learn import STYLE_CSS, _const, _function
+
+from kielikaveri.reader.app import CONTENT_SECURITY_POLICY
 
 TEXTS_CALLS = {
     "/api/folders": {"GET", "POST"},
@@ -254,3 +269,111 @@ def test_popup_says_sentence_translation_in_a_finnish_text():
 def test_styles_exist():
     for selector in (".texts", ".text-row", "textarea.text-input", ".book-chapters", ".notice"):
         assert selector in STYLE_CSS, selector
+
+
+# --- the stub server (tests/decks_stub.py) ------------------------------------
+
+AUTH = {"Authorization": "tma stub"}
+FOLDER_KEYS = {"id", "name", "is_inbox", "texts", "deck_id"}
+TEXT_KEYS = {"id", "kind", "title", "source_lang", "folder_id", "created_at", "chapters"}
+
+
+def _stub():
+    return TestClient(TestServer(make_decks_stub_app(llm_delay=0, delete_delay=0, delay=0)))
+
+
+async def _json(response):
+    return response.status, (await response.json() if response.status != 204 else None)
+
+
+async def test_stub_serves_the_texts_tab_under_the_csp():
+    async with _stub() as client:
+        page = await client.get("/?screen=texts")
+        assert STUB_SCRIPT in await page.text()
+        assert page.headers["Content-Security-Policy"] == CONTENT_SECURITY_POLICY
+        assert (await client.get("/api/folders")).status == 401
+        status, data = await _json(await client.get("/api/folders", headers=AUTH))
+        assert status == 200
+        assert [f["name"] for f in data["folders"]] == ["📥 Входящие", "📚 Книги", "YKI"]
+        assert all(f.keys() == FOLDER_KEYS for f in data["folders"])
+        _, data = await _json(await client.get(f"/api/folders/{INBOX_ID}/texts", headers=AUTH))
+        assert data.keys() == {"folder", "texts"}
+        assert [t["id"] for t in data["texts"]] == [TEXT_ID]
+        assert data["texts"][0].keys() == TEXT_KEYS
+        _, data = await _json(await client.get(f"/api/texts/{TEXT_ID}", headers=AUTH))
+        assert data["text"]["chapters"][0]["id"] == TEXT_CHAPTER_ID
+        _, chapter = await _json(await client.get(f"/api/chapters/{TEXT_CHAPTER_ID}", headers=AUTH))
+        assert chapter["book"]["source_lang"] == "fi" and chapter["book"]["kind"] == "text"
+        assert (await client.get("/api/texts/nope", headers=AUTH)).status == 404
+
+
+async def test_stub_finnish_text_taps_and_the_folder_deck():
+    async with _stub() as client:
+
+        async def post(path, body):
+            return (await _json(await client.post(path, json=body, headers=AUTH)))[1]
+
+        word = {"chapter_id": TEXT_CHAPTER_ID, "paragraph": 0, "token": 2}
+        assert (await post("/api/lemma", word))["lemmas"] == ["asumistuki"]
+        data = await post("/api/lookup", word)
+        assert data["sentence_ru"].startswith("Kela платит") and data["in_deck"] is False
+        assert await post("/api/cards", word) == {"status": "saved", "deck": "📥 Входящие"}
+        assert (await post("/api/lookup", word))["in_deck"] is True
+        _, data = await _json(await client.get("/api/folders", headers=AUTH))
+        assert data["folders"][0]["deck_id"]
+        phrase = {"chapter_id": TEXT_CHAPTER_ID, "paragraph": 1, "start": 0, "end": 2}
+        assert (await post("/api/phrase", phrase))["sentence_ru"] == "Она живёт в Хельсинки."
+        assert await post("/api/phrase/cards", phrase) == {
+            "status": "saved",
+            "deck": "📥 Входящие",
+        }
+        # The book's chapter: the original sentence.
+        book_word = {"chapter_id": CHAPTER_ID, "paragraph": 0, "token": 1}
+        assert (await post("/api/lookup", book_word))["sentence_ru"] == (
+            "Он ушёл из дома рано утром."
+        )
+
+
+async def test_stub_texts_create_edit_move_delete():
+    async with _stub() as client:
+
+        async def call(method, path, body=None):
+            return await _json(await client.request(method, path, json=body, headers=AUTH))
+
+        assert await call("POST", "/api/texts", {"text": " ... \n"}) == (422, {"reason": "empty"})
+        assert await call("POST", "/api/texts", {"text": "sana " * 25_000}) == (
+            422,
+            {"reason": "too_long"},
+        )
+        status, data = await call("POST", "/api/texts", {"text": "Minä luen.\n\nSe on kivaa."})
+        assert status == 200 and data["duplicate"] is False
+        text = data["text"]
+        assert text["folder_id"] == INBOX_ID and text["chapters"][0]["status"] == "done"
+        _, data = await call("POST", "/api/texts", {"text": "Minä luen.\n\nSe on kivaa."})
+        assert data["duplicate"] is True and data["text"]["id"] == text["id"]
+        path = f"/api/texts/{text['id']}"
+        _, data = await call("GET", f"{path}/paragraphs")
+        assert data["paragraphs"] == ["Minä luen.", "Se on kivaa."]
+        assert await call("GET", f"/api/texts/{BOOK_ID}/paragraphs") == (
+            409,
+            {"reason": "not_text"},
+        )
+        _, data = await call("PUT", f"{path}/paragraphs", {"paragraphs": ["Uusi.\nToinen", ""]})
+        assert data["text"]["chapters"][0]["id"] == text["chapters"][0]["id"]
+        _, data = await call("GET", f"{path}/paragraphs")
+        assert data["paragraphs"] == ["Uusi.", "Toinen"]
+        assert await call("PATCH", path, {"title": " "}) == (422, {"reason": "bad_name"})
+        assert await call("PATCH", f"/api/folders/{YKI_ID}", {"name": "📥 Входящие"}) == (
+            409,
+            {"reason": "duplicate_name"},
+        )
+        _, data = await call("POST", "/api/folders", {"name": "Kela"})
+        folder = data["folder"]
+        _, data = await call("PATCH", path, {"folder_id": folder["id"], "title": "Luen"})
+        assert data["text"]["folder_id"] == folder["id"] and data["text"]["title"] == "Luen"
+        assert await call("DELETE", f"/api/folders/{INBOX_ID}") == (409, {"reason": "inbox"})
+        assert await call("DELETE", f"/api/folders/{folder['id']}") == (200, {"moved": 1})
+        _, data = await call("GET", path)
+        assert data["text"]["folder_id"] == INBOX_ID
+        assert (await call("DELETE", path))[0] == 204
+        assert (await call("DELETE", path))[0] == 404
