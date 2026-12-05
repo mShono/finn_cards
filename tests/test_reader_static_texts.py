@@ -16,6 +16,7 @@ from decks_stub import (
     INBOX_ID,
     TEXT_CHAPTER_ID,
     TEXT_ID,
+    TRANSLATING_BOOK_ID,
     YKI_ID,
     make_decks_stub_app,
 )
@@ -206,6 +207,15 @@ def test_new_text_opens_it_and_names_a_duplicate():
     assert "inbox ? inbox.id : null" in _function("showTexts")
 
 
+def test_length_is_counted_as_the_server_counts_it():
+    # texts_core.check_paragraphs: the non-empty paragraphs' lengths, no
+    # line breaks, in code points.
+    body = _function("textInputError")
+    assert "textareaParagraphs(" in body
+    assert "Array.from(paragraph).length" in body
+    assert "length > TEXT_MAX_CHARS" in body and "value.trim().length" not in body
+
+
 def test_edit_screen():
     body = _function("showTextEdit")
     assert 'data.paragraphs.join("\\n\\n")' in body
@@ -349,7 +359,8 @@ async def test_stub_texts_create_edit_move_delete():
         assert status == 200 and data["duplicate"] is False
         text = data["text"]
         assert text["folder_id"] == INBOX_ID and text["chapters"][0]["status"] == "done"
-        _, data = await call("POST", "/api/texts", {"text": "Minä luen.\n\nSe on kivaa."})
+        # The same paragraphs, other blank lines and spaces: a duplicate.
+        _, data = await call("POST", "/api/texts", {"text": "  Minä luen.  \r\nSe on kivaa.\n\n"})
         assert data["duplicate"] is True and data["text"]["id"] == text["id"]
         path = f"/api/texts/{text['id']}"
         _, data = await call("GET", f"{path}/paragraphs")
@@ -367,8 +378,9 @@ async def test_stub_texts_create_edit_move_delete():
             409,
             {"reason": "duplicate_name"},
         )
-        _, data = await call("POST", "/api/folders", {"name": "Kela"})
+        _, data = await call("POST", "/api/folders", {"name": "  Kela   asiat "})
         folder = data["folder"]
+        assert folder["name"] == "Kela asiat"
         _, data = await call("PATCH", path, {"folder_id": folder["id"], "title": "Luen"})
         assert data["text"]["folder_id"] == folder["id"] and data["text"]["title"] == "Luen"
         assert await call("DELETE", f"/api/folders/{INBOX_ID}") == (409, {"reason": "inbox"})
@@ -377,3 +389,7 @@ async def test_stub_texts_create_edit_move_delete():
         assert data["text"]["folder_id"] == INBOX_ID
         assert (await call("DELETE", path))[0] == 204
         assert (await call("DELETE", path))[0] == 404
+        assert await call("DELETE", f"/api/texts/{TRANSLATING_BOOK_ID}") == (
+            409,
+            {"reason": "translating"},
+        )

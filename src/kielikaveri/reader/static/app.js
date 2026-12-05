@@ -607,10 +607,14 @@ function textareaParagraphs(value) {
 }
 
 // A check before the request; the server checks again.
+// The length counted as the server does (texts_core.check_paragraphs): the
+// non-empty paragraphs' lengths summed, the line breaks not counted, in code
+// points as Python counts.
 function textInputError(value) {
-  const text = value.trim();
-  if (!text) return TEXT_EMPTY_TEXT;
-  if (text.length > TEXT_MAX_CHARS) return TEXT_TOO_LONG_TEXT;
+  const paragraphs = textareaParagraphs(value.replace(/\r\n?/g, "\n"));
+  if (paragraphs.length === 0) return TEXT_EMPTY_TEXT;
+  const length = paragraphs.reduce((sum, paragraph) => sum + Array.from(paragraph).length, 0);
+  if (length > TEXT_MAX_CHARS) return TEXT_TOO_LONG_TEXT;
   return "";
 }
 

@@ -17,7 +17,8 @@ in the browser's dev tools shows the phone layout).
 
 Texts (П11, Т1):
 - "📥 Входящие" (first, no rename or delete in its ⋯), "📚 Книги" (the book
-  "Покаянные дни": a tap unfolds "Глава 1"), "YKI" (empty). The folders'
+  "Покаянные дни": a tap unfolds "Глава 1"; "Книга в переводе": its chapter
+  is translating, its delete answers 409 translating), "YKI" (empty). The folders'
   decks are none yet: "📚 Учить колоду папки" is disabled with a hint.
 - "Пособие на жильё от Kela" in "📥 Входящие": a Finnish text. A tap on a
   word or a dragged phrase shows "перевод предложения: ..." (the stub's
@@ -756,6 +757,7 @@ BOOKS_FOLDER_ID = "f-books"
 YKI_ID = "f-yki"
 INBOX_NAME = "📥 Входящие"
 BOOK_ID = "b-1"
+TRANSLATING_BOOK_ID = "b-2"
 TEXT_ID = "t-1"
 TEXT_CHAPTER_ID = "tch-1"
 FOLDER_NAME_MAX = 64
@@ -867,6 +869,32 @@ class TextsState:
             "created_at": "2026-11-20T10:00:00+00:00",
             "parts": [],
             "chapter_ids": [CHAPTER_ID],
+            "chapters": [
+                {"id": CHAPTER_ID, "number": 1, "part": None, "title": "Aamu", "status": "done"}
+            ],
+            "hash": None,
+        }
+        # A book whose first chapter is being translated: nothing to open
+        # yet, and its delete answers 409 translating.
+        self.texts[TRANSLATING_BOOK_ID] = {
+            "id": TRANSLATING_BOOK_ID,
+            "kind": "book",
+            "title": "Книга в переводе",
+            "source_lang": "en",
+            "folder_id": BOOKS_FOLDER_ID,
+            "created_at": "2026-12-01T10:00:00+00:00",
+            "parts": [],
+            "chapter_ids": [],
+            "chapters": [
+                {
+                    "id": "ch-b2-1",
+                    "number": 1,
+                    "part": None,
+                    "title": "One",
+                    "status": "translating",
+                },
+                {"id": "ch-b2-2", "number": 2, "part": None, "title": "Two", "status": "pending"},
+            ],
             "hash": None,
         }
         self.add_text(
@@ -900,7 +928,7 @@ class TextsState:
             "source_lang": "fi",
             "folder_id": folder_id,
             "created_at": created_at or _now().isoformat(),
-            "hash": text.strip(),
+            "hash": "\n".join(_paragraphs_of(text)),
         }
         self.set_paragraphs(made, _paragraphs_of(text))
         self.texts[text_id] = made
@@ -943,9 +971,7 @@ def _folder_json(request: web.Request, folder: dict) -> dict:
 
 def _text_json(text: dict) -> dict:
     if text["kind"] == "book":
-        chapters = [
-            {"id": CHAPTER_ID, "number": 1, "part": None, "title": "Aamu", "status": "done"}
-        ]
+        chapters = text["chapters"]
     else:
         chapters = [
             {"id": chapter_id, "number": n, "part": None, "title": "", "status": "done"}
@@ -984,7 +1010,8 @@ def _folder_name(body: dict) -> str | web.Response:
     name = body.get("name")
     if not isinstance(name, str):
         return web.Response(status=400)
-    name = name.strip()
+    # Inner runs of spaces folded too, as texts_core.clean_folder_name does.
+    name = " ".join(name.split())
     if not 1 <= len(name) <= FOLDER_NAME_MAX:
         return _reason(422, "bad_name")
     return name
@@ -1081,7 +1108,7 @@ async def folder_texts(request: web.Request) -> web.Response:
 def _text_input(paragraphs: list[str]) -> web.Response | None:
     if not _has_words(paragraphs):
         return _reason(422, "empty")
-    if len("\n".join(paragraphs)) > TEXT_MAX_CHARS:
+    if sum(len(p) for p in paragraphs) > TEXT_MAX_CHARS:
         return _reason(422, "too_long")
     return None
 
@@ -1098,7 +1125,7 @@ async def create_text(request: web.Request) -> web.Response:
     paragraphs = _paragraphs_of(text)
     if (refused := _text_input(paragraphs)) is not None:
         return refused
-    same = next((t for t in state.texts.values() if t["hash"] == text.strip()), None)
+    same = next((t for t in state.texts.values() if t["hash"] == "\n".join(paragraphs)), None)
     if same is not None:
         return web.json_response({"text": _text_json(same), "duplicate": True})
     # "The model" names the text: the wait the front shows.
@@ -1121,13 +1148,15 @@ async def update_text(request: web.Request) -> web.Response:
         return web.Response(status=400)
     if not all(v is None or isinstance(v, str) for v in (title, folder_id)):
         return web.Response(status=400)
-    if title is not None and not 1 <= len(title.strip()) <= TEXT_TITLE_MAX:
+    if title is not None:
+        title = " ".join(title.split())
+    if title is not None and not 1 <= len(title) <= TEXT_TITLE_MAX:
         return _reason(422, "bad_name")
     text = _text_or_404(request)
     if folder_id is not None:
         text["folder_id"] = _folder_or_404(state, folder_id)["id"]
     if title is not None:
-        text["title"] = title.strip()
+        text["title"] = title
     return web.json_response({"text": _text_json(text)})
 
 
@@ -1135,6 +1164,9 @@ async def delete_text(request: web.Request) -> web.Response:
     state = request.app[TEXTS_STATE]
     await _log(request)
     text = _text_or_404(request)
+    # A book with a chapter queued or translating is not deleted.
+    if any(ch["status"] in ("queued", "translating") for ch in text.get("chapters", [])):
+        return _reason(409, "translating")
     del state.texts[text["id"]]
     return web.Response(status=204)
 
