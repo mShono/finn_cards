@@ -262,6 +262,11 @@ class Translator:
                     chapter_id,
                     book.id,
                 )
+                # Back to done: a text's chapters are, and left `translating`
+                # it would be requeued by nobody and opened by nobody.
+                if chapter.status is ChapterStatus.translating:
+                    chapter.status = ChapterStatus.done
+                    await session.commit()
                 return
             event = ChapterEvent(
                 book.user_id, book.title, chapter.id, chapter.number, ChapterStatus.failed

@@ -15,7 +15,8 @@ books.source_lang is a plain string already: "fi" needs no change.
 The downgrade keeps every book, text and deck: it drops the folders (a
 folder's deck stays an ordinary deck, the deck's row is not touched) and
 the two columns. Texts left behind are books with source_lang "fi" and
-every chapter done - the old code never queues a done chapter.
+every chapter done - the old code never queues a done chapter. A second
+upgrade makes them texts again (source_lang "fi"), without a folder.
 """
 
 import uuid
@@ -59,9 +60,15 @@ def upgrade() -> None:
         batch_op.add_column(sa.Column("folder_id", sa.String(), nullable=True))
 
     conn = op.get_bind()
+    # A Finnish row can only be a text left by an earlier downgrade: it is a
+    # text again, and gets no folder here - the app's folder list puts a
+    # text without one into "📥 Входящие" (texts_core.place_orphans).
+    conn.execute(sa.text("UPDATE books SET kind = 'text' WHERE source_lang = 'fi'"))
     conn.execute(sa.text("UPDATE books SET kind = 'book' WHERE kind IS NULL"))
     now = int(datetime.now(UTC).timestamp())
-    user_ids = conn.execute(sa.text("SELECT DISTINCT user_id FROM books ORDER BY user_id")).all()
+    user_ids = conn.execute(
+        sa.text("SELECT DISTINCT user_id FROM books WHERE kind = 'book' ORDER BY user_id")
+    ).all()
     for (user_id,) in user_ids:
         folder_id = str(uuid.uuid4())
         conn.execute(
@@ -72,7 +79,9 @@ def upgrade() -> None:
             {"id": folder_id, "user_id": user_id, "name": BOOKS_FOLDER, "created_at": now},
         )
         conn.execute(
-            sa.text("UPDATE books SET folder_id = :folder_id WHERE user_id = :user_id"),
+            sa.text(
+                "UPDATE books SET folder_id = :folder_id WHERE user_id = :user_id AND kind = 'book'"
+            ),
             {"folder_id": folder_id, "user_id": user_id},
         )
 

@@ -18,6 +18,13 @@ INBOX_NAME = "📥 Входящие"
 BOOKS_NAME = "📚 Книги"
 
 
+_ROUNDS = 10
+
+
+class TextGoneError(LookupError):
+    """The text was deleted while a ➕ was on its way (404)."""
+
+
 def is_folder_name_duplicate_error(error: IntegrityError) -> bool:
     """A violation of uq_folders_user_name - matched on the driver's own
     message, which names the columns, never on str(error) (parameters)."""
@@ -61,16 +68,18 @@ async def get_or_create_folder_deck(session: AsyncSession, user_id: int, book_id
     Race-free without a lock: the new deck is linked by a conditional
     UPDATE (deck_id still NULL); the loser drops its deck and takes the
     winner's."""
-    book = await session.get(Book, book_id, populate_existing=True)
-    if book is None:
-        raise LookupError("book is gone")
-    if book.folder_id is None:
-        book.folder_id = (await get_or_create_folder(session, user_id, INBOX_NAME)).id
-        await session.flush()
-    while True:
+    # Bounded: each round is a concurrent change (a move, a delete, a rival deck).
+    for _round in range(_ROUNDS):
+        book = await session.get(Book, book_id, populate_existing=True)
+        if book is None:
+            raise TextGoneError
+        if book.folder_id is None:
+            book.folder_id = (await get_or_create_folder(session, user_id, INBOX_NAME)).id
+            await session.flush()
         folder = await session.get(Folder, book.folder_id, populate_existing=True)
         if folder is None:
-            raise LookupError("folder is gone")
+            # Deleted just now: its texts went to "📥 Входящие" - read again.
+            continue
         stale = folder.deck_id
         if stale is not None:
             deck = await session.get(Deck, stale)
@@ -91,3 +100,4 @@ async def get_or_create_folder_deck(session: AsyncSession, user_id: int, book_id
             return deck
         await session.delete(deck)
         await session.flush()
+    raise TextGoneError
