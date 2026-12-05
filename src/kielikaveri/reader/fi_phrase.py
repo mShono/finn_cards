@@ -9,7 +9,11 @@ lookup's (reader/fi_lookup.py sentence cache): a sentence already
 translated is not asked for again.
 
 Everything the user sees goes through phrase.finish, as in a book: the
-lemmas are the FST's, nothing invented. ➕ saves into the text's folder
+lemmas are the FST's, nothing invented. As in a book (10.9) the model is
+shown each marked word's FST lemmas (phrase.marked_lemmas) and its schema
+carries is_proper (a name keeps its sentence-initial capital); a lemma not
+among the FST's is shown as the FST's variants joined by " / ", ⚠️ only for
+a word the FST has no reading for. ➕ saves into the text's folder
 deck (reader/cards.save_in_chapter_deck picks it for a text), with the
 sentence's translation as example_ru.
 
@@ -116,6 +120,7 @@ async def _ask_model(
     target: PhraseTarget,
     ask_sentence: bool,
     usage: Usage,
+    fst_lemmas: list[list[str]],
 ) -> dict:
     breaker.check(datetime.now(UTC))
     schema = FI_PHRASE_SCHEMA_WITH_SENTENCE if ask_sentence else FI_PHRASE_SCHEMA
@@ -128,6 +133,11 @@ async def _ask_model(
             "start": target.start - target.sentence_first,
             "end": target.end - target.sentence_first,
         },
+        # 10.9, as in a book: the lemma is picked from the FST's.
+        "marked_words": [
+            {"fi": word, "fst_lemmas": lemmas}
+            for word, lemmas in zip(target.words, fst_lemmas, strict=True)
+        ],
     }
     response = await client.responses.create(
         model=model,
@@ -173,11 +183,14 @@ async def _explain(
     usage: Usage,
     warmup: Warmup | None,
 ) -> tuple[dict, bool]:
+    fst_lemmas = await asyncio.to_thread(book_phrase.marked_lemmas, target)
     s_key = sentence_key(model, target.sentence)
     async with locks.hold(s_key):
         sentence_ru = await cached_sentence(session_factory, s_key)
         try:
-            answer = await _ask_model(client, breaker, model, target, sentence_ru is None, usage)
+            answer = await _ask_model(
+                client, breaker, model, target, sentence_ru is None, usage, fst_lemmas
+            )
         except CircuitOpenError:
             raise
         except BaseException:
