@@ -33,7 +33,6 @@ ingest, morphology and cards_save lines quote words).
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import time
 import uuid
@@ -147,9 +146,6 @@ class PendingStore:
 
 
 PENDING = PendingStore()
-# texts-core before b590025 asked the phrase model without fst_lemmas; after
-# the merge of b590025 this is always True and can go (TODO after the merge).
-_PHRASE_TAKES_FST_LEMMAS = "fst_lemmas" in inspect.signature(fi_phrase._ask_model).parameters
 # ➕ into "Общая": one at a time per user, so two taps make one deck.
 _COMMON_DECK_LOCKS = KeyedLocks()
 
@@ -367,10 +363,8 @@ async def _phrase(
         sentence_first=0,
     )
     # The model picks each word's lemma from the FST's (10.9).
-    extra = []
-    if _PHRASE_TAKES_FST_LEMMAS:
-        extra.append(await asyncio.to_thread(marked_lemmas, target))
-    answer = await fi_phrase._ask_model(client, breaker, model, target, True, usage, *extra)
+    fst_lemmas = await asyncio.to_thread(marked_lemmas, target)
+    answer = await fi_phrase._ask_model(client, breaker, model, target, True, usage, fst_lemmas)
     # The FST's lemmas, the text's own spelling of a free combination.
     shown = await asyncio.to_thread(finish, target, answer)
 
