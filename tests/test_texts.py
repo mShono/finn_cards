@@ -372,6 +372,14 @@ async def test_opening_a_text_in_the_reader_does_not_wake_the_translator(
 async def test_the_worker_skips_a_text_it_was_handed(session_factory):
     made, _ = await texts_core.create_text(session_factory, OWNER, TEXT)
     chapter_id = made["chapters"][0]["id"]
+    async with session_factory() as session:
+        # As a bug elsewhere would leave it.
+        await session.execute(
+            update(BookChapter)
+            .where(BookChapter.id == chapter_id)
+            .values(status=ChapterStatus.translating)
+        )
+        await session.commit()
     client_factory = MagicMock()
     notify = AsyncMock()
     translator = Translator(session_factory, client_factory, "m", make_breaker(), notify)
@@ -521,6 +529,68 @@ async def test_someone_elses_folders_and_texts_are_404(client, session_factory):
     async with session_factory() as session:
         assert (await session.get(Book, other_text)) is not None
         assert (await session.get(Book, mine["id"])).folder_id == mine["folder_id"]
+
+
+async def test_reading_someone_elses_text_is_404(client, fake, session_factory):
+    made, _ = await texts_core.create_text(session_factory, STRANGER, TEXT)
+    chapter_id = made["chapters"][0]["id"]
+    word = {"chapter_id": chapter_id, "paragraph": 0, "token": ASUU}
+    phrase = {"chapter_id": chapter_id, "paragraph": 0, "start": 1, "end": 2}
+    for path, body in [
+        ("/api/lookup", word),
+        ("/api/lemma", word),
+        ("/api/tts", word),
+        ("/api/cards", word),
+        ("/api/phrase", phrase),
+        ("/api/phrase/cards", phrase),
+        ("/api/phrase/tts", phrase),
+    ]:
+        response = await client.post(path, json=body, headers=header())
+        assert response.status == 404, path
+    assert (await client.get(f"/api/chapters/{chapter_id}", headers=header())).status == 404
+    assert fake.requests == []
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Note)) == 0
+
+
+async def test_a_folder_deleted_while_the_title_is_made_is_404(session_factory, tmp_path):
+    fake = FakeOpenAI()
+    app = build_app(session_factory, fake, tmp_path)
+    async with TestClient(TestServer(app)) as client:
+        folder = await new_folder(client, "YKI")
+        create = fake._create
+
+        async def delete_first(**kwargs):
+            if kwargs["text"]["format"]["name"] == TITLE_SCHEMA_NAME:
+                await texts_core.delete_folder(session_factory, OWNER, folder["id"])
+            return await create(**kwargs)
+
+        fake.responses.create = delete_first
+        response = await client.post(
+            "/api/texts", json={"text": TEXT, "folder_id": folder["id"]}, headers=header()
+        )
+        assert response.status == 404
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Book)) == 0
+
+
+async def test_a_text_deleted_during_a_plus_is_404(session_factory, tmp_path):
+    fake = FakeOpenAI()
+    app = build_app(session_factory, fake, tmp_path)
+    async with TestClient(TestServer(app)) as client:
+        text = (await new_text(client))["text"]
+        create = fake._create
+
+        async def delete_first(**kwargs):
+            if kwargs["text"]["format"]["name"] == FI_LOOKUP_SCHEMA_NAME:
+                await texts_core.delete_text(session_factory, OWNER, text["id"])
+            return await create(**kwargs)
+
+        fake.responses.create = delete_first
+        response = await plus_word(client, text["chapters"][0]["id"], ASUU)
+        assert response.status == 404
+    async with session_factory() as session:
+        assert await session.scalar(select(func.count()).select_from(Note)) == 0
 
 
 async def test_texts_api_needs_init_data(client):
@@ -914,13 +984,66 @@ def test_migration_puts_books_into_a_folder_and_back_without_losses(tmp_path, mo
         placed = dict(conn.execute(sql("SELECT id, folder_id FROM books")).all())
         assert placed == {"b1": by_user[1], "b2": by_user[1], "b3": by_user[2]}
 
+    # What T1 adds on top: a Finnish text, a folder deck with a note and a card.
+    with engine.begin() as conn:
+        conn.execute(
+            sql(
+                "INSERT INTO books (id, user_id, title, source_lang, source_hash, front_matter, "
+                "created_at, kind, folder_id) VALUES ('t1', 3, 'Teksti', 'fi', 't1', '[]', 0, "
+                "'text', NULL)"
+            )
+        )
+        conn.execute(
+            sql(
+                "INSERT INTO chapters (id, book_id, number, title, source_paragraphs, "
+                "fi_paragraphs, status) VALUES ('ct1', 't1', 1, '', '[]', '[\"Hei.\"]', 'done')"
+            )
+        )
+        conn.execute(
+            sql("INSERT INTO decks (id, user_id, name, created_at) VALUES ('fd', 3, 'YKI', 0)")
+        )
+        conn.execute(
+            sql(
+                "INSERT INTO folders (id, user_id, name, deck_id, created_at) "
+                "VALUES ('f3', 3, 'YKI', 'fd', 0)"
+            )
+        )
+        conn.execute(sql("UPDATE books SET folder_id = 'f3' WHERE id = 't1'"))
+        conn.execute(
+            sql(
+                "INSERT INTO notes (id, user_id, lemma, pos, translation_ru, example_fi, "
+                "example_ru, kind, deck_id, meta, created_at) VALUES ('n1', 3, 'hei', NULL, "
+                "'привет', 'Hei.', 'Привет.', 'word', 'fd', '{}', 0)"
+            )
+        )
+        conn.execute(
+            sql(
+                "INSERT INTO cards (id, note_id, user_id, type, status, state, due, reps, "
+                "lapses) VALUES ('k1', 'n1', 3, 'recognition', 'introduced', 'learning', 0, 0, 0)"
+            )
+        )
+
     command.downgrade(config, "3f9a6c2e8b15")
     with engine.connect() as conn:
         assert "folders" not in inspect(conn).get_table_names()
         columns = {c["name"] for c in inspect(conn).get_columns("books")}
         assert columns.isdisjoint({"kind", "folder_id"})
-        assert conn.execute(sql("SELECT count(*) FROM books")).scalar() == 3
-        assert conn.execute(sql("SELECT count(*) FROM chapters")).scalar() == 3
-        assert conn.execute(sql("SELECT chapter_id FROM decks")).scalar() == "cb1"
+        assert conn.execute(sql("SELECT count(*) FROM books")).scalar() == 4
+        assert conn.execute(sql("SELECT source_lang FROM books WHERE id = 't1'")).scalar() == "fi"
+        assert conn.execute(sql("SELECT count(*) FROM chapters")).scalar() == 4
+        assert conn.execute(sql("SELECT chapter_id FROM decks WHERE id = 'd1'")).scalar() == "cb1"
+        assert conn.execute(sql("SELECT name FROM decks WHERE id = 'fd'")).scalar() == "YKI"
+        assert conn.execute(sql("SELECT deck_id FROM notes WHERE id = 'n1'")).scalar() == "fd"
+        assert conn.execute(sql("SELECT note_id FROM cards WHERE id = 'k1'")).scalar() == "n1"
+
     command.upgrade(config, "head")
+    with engine.connect() as conn:
+        # The text is a text again, without a folder (the folder list places
+        # it into the inbox); user 3 has no books, so no "📚 Книги".
+        row = conn.execute(sql("SELECT kind, folder_id FROM books WHERE id = 't1'")).one()
+        assert tuple(row) == ("text", None)
+        assert conn.execute(sql("SELECT count(*) FROM folders WHERE user_id = 3")).scalar() == 0
+        assert conn.execute(sql("SELECT DISTINCT kind FROM books WHERE id != 't1'")).scalar() == (
+            "book"
+        )
     engine.dispose()
