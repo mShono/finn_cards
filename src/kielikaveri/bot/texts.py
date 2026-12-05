@@ -46,9 +46,11 @@ from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from openai import AsyncOpenAI
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from finn_cards.morphology import pos_set_for_lemma
 from kielikaveri import texts_core
 from kielikaveri.bot.add import AddStates, chat_message
 from kielikaveri.bot.handlers import SEND_TEXT_HINT, _web_app_markup, with_query_param
@@ -56,9 +58,10 @@ from kielikaveri.cards_save import DedupState, SaveOutcome, SaveStatus, Usage, s
 from kielikaveri.config import Settings
 from kielikaveri.db.books import chapter_by_number, find_book, queue_chapter, store_book, text_hash
 from kielikaveri.db.decks import get_or_create_common_deck
-from kielikaveri.db.models import NoteKind
+from kielikaveri.db.folders import BOOKS_NAME, INBOX_NAME
+from kielikaveri.db.models import BOOK_KIND, BookChapter, Folder, NoteKind
 from kielikaveri.ingest import SURFACE_FIELD, existing_note_keys, resolve_note_lemma
-from kielikaveri.lang_detect import FINNISH, OTHER, RUSSIAN, message_lang
+from kielikaveri.lang_detect import FINNISH, OTHER, RUSSIAN, SHORT_WORDS, message_lang
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
 from kielikaveri.llm.client import make_client
 from kielikaveri.reader import fi_lookup, fi_phrase
@@ -73,7 +76,7 @@ from kielikaveri.reader.lookup import (
 from kielikaveri.reader.phrase import ORIGIN as PHRASE_ORIGIN
 from kielikaveri.reader.phrase import PhraseTarget, finish, marked_lemmas
 from kielikaveri.reader.sentences import word_span
-from kielikaveri.translate.chapters import split_book
+from kielikaveri.translate.chapters import MAX_CHAPTERS, split_book
 from kielikaveri.translate.fst_check import unknown_words, words
 from kielikaveri.translate.worker import Translator
 
@@ -83,7 +86,7 @@ router = Router(name="texts")
 
 # Up to this many words a Finnish message is explained in the chat; more
 # is a text (the plan's "~5 words", the reader's phrase limit too).
-SHORT_MAX_WORDS = 5
+SHORT_MAX_WORDS = SHORT_WORDS
 # Telegram's callback_data cap is 64 bytes: "chatadd:" + 12 + ":" + index.
 _KEY_CHARS = 12
 _LABEL_CHARS = 32
@@ -104,12 +107,22 @@ OPENAI_DOWN_TEXT = (
 )
 NOT_IN_DICTIONARY_HINT = "⚠️ - не нашла в словаре, проверь написание."
 STALE_TEXT = "Это сообщение уже неактуально - пришли текст ещё раз."
+SHORT_ENGLISH_TEXT = (
+    "Похоже на английский. Короткие сообщения разбираю только на финском; "
+    "английский текст длиннее 5 слов могу перевести на финский как текст."
+)
 TRANSLATE_QUESTION = (
     "Это не финский. Перевести как текст? Переведу на финский, читать - "
     "в 📱 Приложение → 📄 Тексты, папка «📚 Книги»."
 )
-TRANSLATE_STARTED = "Перевожу «{title}». Напишу, когда будет готово."
-TRANSLATE_EXISTS = "Этот текст уже есть: «{title}», папка «📚 Книги»."
+TRANSLATE_STARTED = (
+    "Перевожу как книгу: «{title}», глав - {chapters}, папка «{folder}». "
+    "Напишу, когда будет готово."
+)
+TRANSLATE_EXISTS = "Этот текст уже есть: «{title}», папка «{folder}»."
+TRANSLATE_TOO_MANY_CHAPTERS = (
+    "В тексте получилось глав - {count}, это слишком много: беру до {limit} глав."
+)
 TRANSLATE_DECLINED = "Хорошо, не перевожу."
 
 
@@ -182,6 +195,9 @@ async def text_message(
         await _explain_in_chat(message, settings, breaker, text)
     elif lang == FINNISH:
         await save_text(message, session_factory, settings, breaker, text)
+    elif count <= SHORT_MAX_WORDS:
+        # Plainly English and short: neither a breakdown nor a book.
+        await message.answer(SHORT_ENGLISH_TEXT)
     else:
         await _offer_translation(message, text)
 
@@ -241,6 +257,9 @@ class _Plus:
     candidate: dict | None
     index: int = 0
     origin: str = "text"
+    # A phrase word's lemma as the breakdown shows it (phrase.finish, the
+    # FST's): the card keeps it, whatever the tap's lookup answers.
+    lemma: str | None = None
 
 
 @dataclass(frozen=True)
@@ -303,6 +322,20 @@ async def _explain_word(
         "translation_ru": " ".join(str(answer["translation_ru"]).split()),
         "puhekieli": puhekieli,
     }
+
+
+def _with_lemma(word: dict, lemma: str) -> dict:
+    """The looked-up word under the lemma its button shows. The part of
+    speech follows the lemma when the FST gives it only another one, so the
+    save's own lemma check (resolve_note_lemma: a lemma of the surface and
+    of the pos) keeps it."""
+    if word["lemma"] == lemma:
+        return word
+    pos = word["pos"]
+    allowed = pos_set_for_lemma(lemma)
+    if pos not in allowed and len(allowed) == 1:
+        pos = next(iter(allowed))
+    return {**word, "lemma": lemma, "pos": pos}
 
 
 def _word_candidate(word: dict, text: str) -> dict:
@@ -408,10 +441,11 @@ async def _phrase(
     labels = {pluses[0].label}
     for index, word in enumerate(shown["words"]):
         # "kuvi / kuva": the FST left a choice - the tap's lookup makes it.
-        label = _label(word["surface"] if " / " in word["lemma"] else word["lemma"])
+        chosen = None if " / " in word["lemma"] else word["lemma"]
+        label = _label(chosen or word["surface"])
         if label not in labels:
             labels.add(label)
-            pluses.append(_Plus(label, None, index=index))
+            pluses.append(_Plus(label, None, index=index, lemma=chosen))
     return _Breakdown(text, "\n".join(lines), pluses)
 
 
@@ -524,6 +558,8 @@ async def add_from_chat(
         in_dictionary = True
         if candidate is None:
             word = await _explain_word(client, breaker, model, breakdown.text, plus.index, usage)
+            if plus.lemma is not None:
+                word = _with_lemma(word, plus.lemma)
             candidate = _word_candidate(word, breakdown.text)
             in_dictionary = word["in_dictionary"]
         outcome, deck = await _save_in_common(
@@ -597,8 +633,16 @@ async def translation_confirmed(
     if not isinstance(text, str):
         await callback.answer(STALE_TEXT, show_alert=True)
         return
-    await callback.answer()
     source_hash = text_hash(text)
+    parsed = split_book(text)
+    if len(parsed.chapters) > MAX_CHAPTERS:
+        # As a .txt is refused (bot/books.py); a message hardly gets here.
+        await callback.answer()
+        await callback.message.answer(
+            TRANSLATE_TOO_MANY_CHAPTERS.format(count=len(parsed.chapters), limit=MAX_CHAPTERS)
+        )
+        return
+    await callback.answer()
     async with session_factory() as session:
         book = await find_book(session, user_id, source_hash)
         if book is None:
@@ -608,7 +652,7 @@ async def translation_confirmed(
                     user_id,
                     texts_core.fallback_title(texts_core.split_paragraphs(text)),
                     text,
-                    split_book(text),
+                    parsed,
                     source_lang=OTHER,
                     source_hash=source_hash,
                 )
@@ -623,11 +667,22 @@ async def translation_confirmed(
         # Conditional: only a pending chapter of a translatable book.
         queued = first is not None and await queue_chapter(session, first.id)
         await session.commit()
-        title = book.title
-        book_id = book.id
+        title, book_id = book.title, book.id
+        # Wherever it lies now and of whatever kind: it may have been moved,
+        # or be a text (find_book takes any record of the user's).
+        folder = await session.get(Folder, book.folder_id) if book.folder_id else None
+        if folder is not None:
+            folder_name = folder.name
+        else:
+            folder_name = BOOKS_NAME if book.kind == BOOK_KIND else INBOX_NAME
+        chapters = await session.scalar(
+            select(func.count()).select_from(BookChapter).where(BookChapter.book_id == book_id)
+        )
     logger.info("event=texts.translate book_id=%s queued=%s", book_id, queued)
     if not queued:
-        await callback.message.answer(TRANSLATE_EXISTS.format(title=title))
+        await callback.message.answer(TRANSLATE_EXISTS.format(title=title, folder=folder_name))
         return
     translator.wake()
-    await callback.message.answer(TRANSLATE_STARTED.format(title=title))
+    await callback.message.answer(
+        TRANSLATE_STARTED.format(title=title, chapters=chapters, folder=folder_name)
+    )

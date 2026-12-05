@@ -32,7 +32,7 @@ from sqlalchemy import select
 from kielikaveri.bot import texts as bot_texts
 from kielikaveri.bot.add import AddStates
 from kielikaveri.bot.handlers import MAIN_KEYBOARD, SEND_TEXT_HINT
-from kielikaveri.bot.texts import NO_OPENAI_TEXT, TRANSLATE_QUESTION
+from kielikaveri.bot.texts import NO_OPENAI_TEXT, SHORT_ENGLISH_TEXT, TRANSLATE_QUESTION
 from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.folders import BOOKS_NAME, INBOX_NAME
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus, Deck, Folder, Note
@@ -52,6 +52,13 @@ LONG_EN = "This is a test message with some words in it, please translate it for
 RUSSIAN = "Привет, как сказать по-фински «я устала»?"
 
 WORDS = {
+    "kirjastosa": {
+        "lemma": "kirjasto",
+        "pos": "substantiivi",
+        "form_ru": "инессив ед. ч. (с опечаткой)",
+        "translation_ru": "библиотека",
+        "puhekieli": None,
+    },
     "talossa": {
         "lemma": "talo",
         "pos": "substantiivi",
@@ -414,13 +421,76 @@ async def test_english_asks_and_yes_makes_a_book_in_books(routed, session_factor
     [book] = await _books(session_factory)
     assert (book.kind, book.source_lang) == ("book", "en")
     assert await _folder_name(session_factory, book.folder_id) == BOOKS_NAME
-    assert reply.text.startswith("Перевожу «")
+    assert reply.text.startswith("Перевожу как книгу: «")
+    assert "глав - 1, папка «📚 Книги»" in reply.text
     async with session_factory() as session:
         [chapter] = (await session.scalars(select(BookChapter))).all()
     assert chapter.status is ChapterStatus.queued
     routed.translator.wake.assert_called_once()
     assert again == []  # the second tap: an alert, nothing stored twice
     routed.check.assert_not_awaited()
+
+
+async def test_english_too_many_chapters_is_refused(routed, session_factory, monkeypatch):
+    monkeypatch.setattr(bot_texts, "MAX_CHAPTERS", 0)
+    [question] = await routed.send(LONG_EN)
+
+    [reply] = await routed.tap(_buttons(question)[0].callback_data)
+
+    assert "слишком много" in reply.text
+    assert await _books(session_factory) == []
+    routed.translator.wake.assert_not_called()
+
+
+async def test_english_again_names_the_folder_it_lies_in_now(routed, session_factory):
+    [question] = await routed.send(LONG_EN)
+    await routed.tap(_buttons(question)[0].callback_data)
+    [book] = await _books(session_factory)
+    async with session_factory() as session:
+        folder = Folder(user_id=1, name="YKI")
+        session.add(folder)
+        await session.flush()
+        (await session.get(Book, book.id)).folder_id = folder.id
+        await session.commit()
+
+    [again] = await routed.send(LONG_EN)
+    [reply] = await routed.tap(_buttons(again)[0].callback_data)
+
+    assert reply.text == f"Этот текст уже есть: «{book.title}», папка «YKI»."
+    routed.translator.wake.assert_called_once()
+
+
+@pytest.mark.parametrize("text", ["I am at home", "Hi", "Thank you"])
+async def test_short_english_gets_a_hint_not_a_breakdown_nor_a_book(routed, session_factory, text):
+    [reply] = await routed.send(text)
+
+    assert reply.text == SHORT_ENGLISH_TEXT
+    assert routed.fake.requests == []
+    assert await _books(session_factory) == []
+
+
+@pytest.mark.parametrize("text", ["kirjastosa", "Mä en tiiä", "Me ollaan tääl"])
+async def test_short_finnish_with_a_typo_or_puhekieli_is_explained(routed, session_factory, text):
+    [reply] = await routed.send(text)
+
+    assert reply.text != TRANSLATE_QUESTION
+    assert _buttons(reply)[0].text.startswith("➕")
+    assert await _books(session_factory) == []
+
+
+async def test_a_phrase_words_plus_keeps_the_lemma_on_its_button(
+    routed, session_factory, monkeypatch
+):
+    # The tap's lookup answers another lemma than the breakdown showed.
+    monkeypatch.setitem(WORDS, "Asun", {**WORDS["Asun"], "lemma": "asu", "pos": "substantiivi"})
+    [reply] = await routed.send("Asun Helsingissä")
+    word_plus = _buttons(reply)[1]
+    assert word_plus.text == "➕ asua"
+
+    [saved] = await routed.tap(word_plus.callback_data)
+
+    assert saved.text == "➕ «asua» - в колоде «Общая»."
+    assert await _notes(session_factory) == [("asua", "verbi", "word", "Общая")]
 
 
 async def test_english_no_stores_nothing(routed, session_factory):

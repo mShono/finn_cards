@@ -84,6 +84,41 @@ def test_no_words_is_none(text):
     assert message_lang(text) is None
 
 
+# Short messages (<= 5 words): Finnish unless plainly English. The share
+# misleads on them: "kirjastosa" 0.0, "Mä en tiiä" 0.67, "I am at home" 0.75.
+@pytest.mark.parametrize(
+    "text",
+    ["kirjastosa", "Mä en tiiä", "Me ollaan tääl", "ok", "kiitos", "Hyvää huomenta", "talo is big"],
+)
+def test_short_messages_are_finnish_by_default(text):
+    assert message_lang(text) == "fi"
+
+
+@pytest.mark.parametrize("text", ["I am at home", "Hi", "Thank you", "what is this"])
+def test_short_messages_with_english_function_words_are_english(text):
+    assert message_lang(text) == "en"
+
+
+def test_short_shares_that_misled():
+    assert finnish_share("kirjastosa") == 0.0
+    assert finnish_share("Mä en tiiä") < FINNISH_SHARE
+    assert finnish_share("I am at home") >= FINNISH_SHARE
+
+
+@pytest.mark.parametrize(
+    "text, lang",
+    [
+        # Finnish with typos in the mixed band: no English markers - Finnish.
+        ("Minä asun Helsingisä ja opiskelen suomia joka päivää kovasti nyt", "fi"),
+        ("Me ollaan tääl kotona ja oottelen et sä tuut kotiin", "fi"),
+        # The mixed band with English markers - English.
+        ("Minä asun Helsingissä and I study Finnish every day.", "en"),
+    ],
+)
+def test_longer_messages_in_the_mixed_band(text, lang):
+    assert message_lang(text) == lang
+
+
 def test_file_lang():
     russian = "Он ушёл из дома рано утром. Его звали John Smith. " * 20
     finnish = "Hän lähti kotoa aikaisin aamulla, eikä kukaan nähnyt minne. " * 20
