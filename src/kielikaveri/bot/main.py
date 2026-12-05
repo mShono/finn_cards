@@ -21,21 +21,24 @@ from kielikaveri.bot.middleware import (
     WhitelistMiddleware,
     is_navigation,
 )
+from kielikaveri.bot.texts import router as texts_router
 from kielikaveri.config import Settings, load_settings
 from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.llm.breaker import CallBreaker
 from kielikaveri.llm.client import make_client
 from kielikaveri.logging_config import setup_logging
 from kielikaveri.reader.app import make_app
+from kielikaveri.reader.lookup import install_log_redaction
 from kielikaveri.translate.worker import Translator
 
 # Shown behind Telegram's "/" menu button (plan 2026-11-20-kirjakaveri-reader,
-# П8/8.1): only the app, /add and /help. /app opens the Mini App - books,
+# П8/8.1): only the app, /add and /help. /add stays until Т5 of П11 removes
+# the conversational /add (a plain message is taken by bot/texts.py now). /app opens the Mini App - books,
 # learning, decks (bot/handlers.py's app_entry). /read, /learn, /decks and
 # /delete are out of the menu, but typed by hand they still answer with a
 # button to their own screen (read, learn_entry, decks_entry, delete_entry).
 BOT_COMMANDS = [
-    BotCommand(command="app", description="📱 Приложение: книги, учёба, колоды"),
+    BotCommand(command="app", description="📱 Приложение: тексты, учёба, колоды"),
     BotCommand(command="add", description="Добавить слова из текста"),
     BotCommand(command="help", description="Справка"),
 ]
@@ -88,6 +91,10 @@ def build_dispatcher(whitelist: set[int]) -> Dispatcher:
     Callable once per process - aiogram refuses to attach a router twice.
     """
     dp = Dispatcher()
+    # The user's text never reaches the log: bot/texts.py runs the shared
+    # ingest/morphology/cards_save code with the reader's redaction on, and
+    # the filter must be in place even before make_app installs it.
+    install_log_redaction()
     # bot/books.py ignores a .txt sent while one of these waits for input.
     dp["input_states"] = INPUT_STATES
     # Registered after construction, so both run after the Dispatcher's own
@@ -105,6 +112,9 @@ def build_dispatcher(whitelist: set[int]) -> Dispatcher:
     # (П6/К4); their old buttons are answered by the core router.
     dp.include_router(router)
     dp.include_router(books_router)
+    # Every plain text outside add.py's input states: Finnish, English, and
+    # Russian handed on to add.py's chat_message (П11, Т2).
+    dp.include_router(texts_router)
     # add_router last - chat_message's plain-text catch-all would otherwise
     # shadow every other router's text/state-based message handlers
     # registered after it.

@@ -1,5 +1,11 @@
 """Conversational card creation (plan: /add redesign).
 
+Since П11 (Т2) a plain message reaches chat_message only when it is in
+Russian (bot/texts.py routes Finnish and English itself) or while this
+module waits for an answer (AddStates); /add <text> still comes here
+whatever the language. Т4 replaces the Russian path with instructions, Т5
+removes this module.
+
 Any plain message - pasted Finnish text, a translation attempt, a plain
 question - goes to one LLM call (ingest.check_and_suggest) that replies in
 chat and decides for itself whether it has enough to act on. A bare Finnish
@@ -65,7 +71,6 @@ logger = logging.getLogger(__name__)
 
 router = Router(name="add")
 
-ADD_BUTTON_TEXT = "💬 Добавить"
 ADD_PROMPT = "Просто напиши мне текст на финском или свой перевод - отвечу в чате."
 UNKNOWN_COMMAND_TEXT = "Не знаю такой команды. Список команд - /help"
 RESEND_HINT = "Чтобы сохранить, пришли текст ещё раз."
@@ -84,11 +89,6 @@ class AddStates(StatesGroup):
     choosing_deck = State()
     # Data: same as choosing_deck, carried over - waiting for the new deck's name.
     naming_new_deck = State()
-
-
-@router.message(F.text == ADD_BUTTON_TEXT)
-async def add_button_prompt(message: Message) -> None:
-    await message.answer(ADD_PROMPT)
 
 
 @router.message(Command("add"))

@@ -21,12 +21,11 @@ from conftest import add_users
 from sqlalchemy import select
 
 from kielikaveri.bot.add import (
-    ADD_PROMPT,
     UNKNOWN_COMMAND_TEXT,
     WORDS_NOT_SAVED_TEXT,
     AddStates,
 )
-from kielikaveri.bot.handlers import DECKS_ENTRY_TEXT, DELETE_ENTRY_TEXT
+from kielikaveri.bot.handlers import DECKS_ENTRY_TEXT, DELETE_ENTRY_TEXT, SEND_TEXT_HINT
 from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import Deck, Note
 from kielikaveri.ingest import TokenUsage
@@ -110,7 +109,7 @@ NAMING_DATA = {"batch_id": "abc123", "candidates": [WORD_CANDIDATE]}
     [
         ("/delete hakea", DELETE_ENTRY_TEXT),
         ("🗂 Колоды", DECKS_ENTRY_TEXT),
-        ("/help", "/app"),
+        ("/help", "Что можно прислать"),
     ],
 )
 async def test_command_during_deck_naming_runs_the_command_and_creates_no_deck(
@@ -133,11 +132,13 @@ async def test_add_prompt_during_deck_naming_drops_the_naming(routed, text):
 
     replies = await routed["send"](text)
     # After the warning about the unsaved words
-    assert replies[-1].startswith("Просто напиши мне текст")
+    # /add's prompt, or the old button's hint (П11)
+    assert replies[-1].startswith("Просто")
     assert await routed["get_state"]() is None
 
-    # The text the prompt asked for goes to the chat, not into a deck name
-    await routed["send"]("Minä opiskelen suomea")
+    # The next text goes to the chat, not into a deck name (Russian: the
+    # old chat; Finnish goes to bot/texts.py since П11)
+    await routed["send"]("Как сказать «я учу финский»?")
     routed["check"].assert_awaited_once()
     assert await _deck_names(routed["session_factory"]) == []
 
@@ -189,7 +190,7 @@ async def test_navigation_during_question_drops_the_question(routed, text):
     assert await routed["get_state"]() is None
 
     # The next text is a fresh one, not an answer about "kuusi"
-    await routed["send"]("Asun Helsingissä")
+    await routed["send"]("Где живёт Калле?")
     routed["check"].assert_awaited_once()
     assert routed["check"].await_args.kwargs["context_text"] is None
 
@@ -215,10 +216,10 @@ async def test_old_edit_menu_cancel_leaves_a_deck_pick_alone(routed):
     assert await routed["get_data"]() == NAMING_DATA
 
 
-async def test_add_button_only_prompts(routed):
+async def test_old_add_button_only_hints(routed):
     replies = await routed["send"]("💬 Добавить")
 
-    assert replies == [ADD_PROMPT]
+    assert replies == [SEND_TEXT_HINT]
 
 
 @pytest.mark.parametrize(

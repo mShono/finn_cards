@@ -6,6 +6,10 @@ chapter 1 for the background translator (translate/worker.py); later
 chapters are queued by the reader as the previous one is opened. A failed
 chapter comes back with a retry button.
 
+A .txt in Finnish is not a book (П11, Т2): it becomes a text in
+"📥 Входящие" (bot/texts.save_text), untranslated, with no size floor.
+The language is lang_detect.file_lang's.
+
 The book's text never goes to the log - ids, counts and the hash only.
 """
 
@@ -21,17 +25,19 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from kielikaveri.bot.texts import save_text
 from kielikaveri.config import Settings
 from kielikaveri.db.books import (
     chapter_by_number,
     delete_unstarted_book,
-    detect_lang,
     find_book,
     queue_chapter,
     store_book,
     text_hash,
 )
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus
+from kielikaveri.lang_detect import FINNISH, file_lang
+from kielikaveri.llm.breaker import CallBreaker
 from kielikaveri.translate.chapters import (
     MAX_CHAPTERS,
     UndecodableError,
@@ -74,7 +80,8 @@ ENGLISH_NOTE = (
 @dataclass(frozen=True)
 class _Parsed:
     text: str
-    book: SplitBook
+    # None for a Finnish text: not split as a book.
+    book: SplitBook | None
     source_hash: str
     source_lang: str
 
@@ -82,9 +89,12 @@ class _Parsed:
 def _parse(raw: bytes) -> _Parsed:
     """Everything CPU-bound about an upload, run in one worker thread: a
     multi-megabyte book would otherwise stall the event loop (every other
-    user's update) for the whole decode and split."""
+    user's update) for the whole decode, the language (the FST) and the
+    split."""
     text = decode_text(raw)
-    return _Parsed(text, split_book(text), text_hash(text), detect_lang(text))
+    lang = file_lang(text)
+    book = None if lang == FINNISH else split_book(text)
+    return _Parsed(text, book, text_hash(text), lang)
 
 
 def _translate_question(source_lang: str) -> str:
@@ -163,6 +173,7 @@ async def book_upload(
     input_states: set[str],
     session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
+    breaker: CallBreaker,
 ) -> None:
     if not _is_txt(message):
         await message.answer(NOT_TXT_TEXT)
@@ -184,6 +195,10 @@ async def book_upload(
         parsed = await asyncio.to_thread(_parse, downloaded.read())
     except UndecodableError:
         await message.answer(UNDECODABLE_TEXT)
+        return
+    if parsed.book is None:
+        logger.info("event=book.finnish_text chars=%d", len(parsed.text))
+        await save_text(message, session_factory, settings, breaker, parsed.text)
         return
     book = parsed.book
     chars = sum(c.chars for c in book.chapters)

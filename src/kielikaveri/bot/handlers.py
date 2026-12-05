@@ -19,21 +19,31 @@ from kielikaveri.config import Settings
 
 router = Router(name="core")
 
-# Persistent menu (plan 2026-11-20-kirjakaveri-reader, П8/8.1): the app and
-# /add. Sent with /start and /help; is_persistent keeps it shown - without it
-# Telegram lets the user fold it away and never brings it back. Button labels
-# double as message text the other routers match on directly (see app_entry
-# below, bot/add.py, bot/main.py's MENU_TEXTS/PICKER_BREAKERS) - keep them in
-# sync if these change.
+# Persistent menu (plan 2026-11-20-kirjakaveri-reader, П8/8.1, П11): the app
+# only - "💬 Добавить" went in П11 (Т2): any text sent to the bot is taken as
+# it is (bot/texts.py). Sent with /start and /help; is_persistent keeps it
+# shown - without it Telegram lets the user fold it away and never brings it
+# back. Button labels double as message text the other routers match on
+# directly (see app_entry below, bot/main.py's MENU_TEXTS/PICKER_BREAKERS) -
+# keep them in sync if these change.
 APP_BUTTON_TEXT = "📱 Приложение"
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text=APP_BUTTON_TEXT), KeyboardButton(text="💬 Добавить")]],
+    keyboard=[[KeyboardButton(text=APP_BUTTON_TEXT)]],
     resize_keyboard=True,
     is_persistent=True,
 )
-# Buttons of the keyboard before П8, still cached by Telegram clients: their
-# texts are answered as before (learn_entry, decks_entry).
-OLD_MENU_TEXTS = {"📚 Учить", "🗂 Колоды"}
+# Buttons of older keyboards, still cached by Telegram clients: "📚 Учить"
+# and "🗂 Колоды" (before П8) are answered as before (learn_entry,
+# decks_entry), "💬 Добавить" (before П11) with a hint (old_add_button).
+OLD_ADD_BUTTON_TEXT = "💬 Добавить"
+OLD_MENU_TEXTS = {"📚 Учить", "🗂 Колоды", OLD_ADD_BUTTON_TEXT}
+
+SEND_TEXT_HINT = (
+    "Просто пришли текст на финском - сохраню его в 📄 Тексты, во «📥 Входящие»: "
+    "там по словам можно тапать и добавлять их в колоду. "
+    "Слово или короткую фразу (до 5 слов) разберу прямо здесь, с ➕ в колоду «Общая». "
+    "По-русски - вопрос или просьба, например «проверь мой финский: …»."
+)
 
 
 @router.message(Command("start"))
@@ -42,20 +52,25 @@ async def start(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         "Привет! Kielikaveri на связи - бот для практики финского.\n"
-        "Кнопки внизу: 📱 Приложение - книги, учёба, колоды; "
-        "💬 Добавить - новые слова. "
-        "Добавлять можно и просто текстом: напиши мне слово, текст на "
-        "финском или свой перевод - отвечу в чате.",
+        "Кнопка внизу: 📱 Приложение - тексты и книги, учёба, колоды.\n"
+        f"{SEND_TEXT_HINT}",
         reply_markup=MAIN_KEYBOARD,
     )
 
 
 HELP_TEXT = (
-    "/app - 📱 приложение: книги, учёба, колоды (поиск, правка и удаление слов)\n"
-    "/add <текст> - добавить слова: то же самое, что просто написать текст в чат\n"
-    "/help - эта справка\n\n"
-    "Пришли книгу файлом .txt - переведу её на финский по главам, "
-    "читать её можно в приложении."
+    "Что можно прислать:\n"
+    "• текст на финском (больше 5 слов) - сохраню его в 📄 Тексты, во «📥 Входящие»: "
+    "читай в приложении, тапай по словам, ➕ добавляет слово в колоду папки;\n"
+    "• слово или фразу на финском (до 5 слов) - разберу здесь: лемма, форма, перевод "
+    "и ➕ в колоду «Общая»;\n"
+    "• текст на английском - спрошу, перевести ли его на финский как текст;\n"
+    "• файл .txt: на финском - станет текстом, на русском или английском - книгой "
+    "(переведу на финский по главам, она будет в папке «📚 Книги»);\n"
+    "• по-русски - вопрос или просьба: «проверь мой финский: …», вопрос по грамматике.\n\n"
+    "/app - 📱 приложение: тексты и книги, учёба, колоды (поиск, правка и удаление слов)\n"
+    "/add <текст> - старый разговорный режим добавления слов\n"
+    "/help - эта справка"
 )
 
 
@@ -64,8 +79,17 @@ async def help_(message: Message) -> None:
     await message.answer(HELP_TEXT, reply_markup=MAIN_KEYBOARD)
 
 
+# The button left the keyboard in П11; a client that still shows it gets
+# the hint and the new keyboard, which replaces the cached one. State left
+# as is, like decks_entry: a pending input is already dropped by
+# InputEscapeMiddleware (the button is in MENU_TEXTS).
+@router.message(F.text == OLD_ADD_BUTTON_TEXT)
+async def old_add_button(message: Message) -> None:
+    await message.answer(SEND_TEXT_HINT, reply_markup=MAIN_KEYBOARD)
+
+
 READER_NOT_CONFIGURED_TEXT = "Читалка не настроена."
-APP_ENTRY_TEXT = "Книги, учёба и колоды - в приложении:"
+APP_ENTRY_TEXT = "Тексты и книги, учёба и колоды - в приложении:"
 APP_BUTTON = "📱 Открыть приложение"
 LEARN_ENTRY_TEXT = "Карточки теперь учатся в читалке:"
 LEARN_MOVED_TEXT = "Учёба теперь в читалке: 📚 Учить"

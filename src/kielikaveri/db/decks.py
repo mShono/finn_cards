@@ -13,7 +13,7 @@ from sqlalchemy import literal_column, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from kielikaveri.db.models import BookChapter, Deck
+from kielikaveri.db.models import BookChapter, Deck, Folder
 
 DEFAULT_DECK_NAME = "Общая"
 
@@ -54,6 +54,26 @@ async def get_or_create_default_deck(session: AsyncSession, user_id: int) -> Dec
     if decks:
         return decks[0]
     return await create_deck(session, user_id, DEFAULT_DECK_NAME)
+
+
+async def get_or_create_common_deck(session: AsyncSession, user_id: int) -> Deck:
+    """The user's oldest deck named "Общая" that is neither a chapter's
+    nor a folder's, made if there is none (П11: ➕ of the bot's word
+    breakdown goes there, not to whichever deck is first). Names are not
+    unique; a caller that may race with itself holds a lock around this."""
+    found = await session.scalar(
+        select(Deck)
+        .where(
+            Deck.user_id == user_id,
+            Deck.name == DEFAULT_DECK_NAME,
+            Deck.chapter_id.is_(None),
+            # A folder "Общая" has its deck of that name too.
+            Deck.id.not_in(select(Folder.deck_id).where(Folder.deck_id.is_not(None))),
+        )
+        .order_by(Deck.created_at, literal_column("decks.rowid"))
+        .limit(1)
+    )
+    return found if found is not None else await create_deck(session, user_id, DEFAULT_DECK_NAME)
 
 
 def _is_chapter_deck_duplicate_error(error: IntegrityError) -> bool:
