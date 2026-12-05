@@ -55,6 +55,7 @@ from kielikaveri import texts_core
 from kielikaveri.cards_save import SaveStatus
 from kielikaveri.config import Settings
 from kielikaveri.db.books import chapter_by_number, mark_opened
+from kielikaveri.db.folders import TextGoneError
 from kielikaveri.db.models import FINNISH, Book, BookChapter, ChapterStatus
 from kielikaveri.learn_core import LearnSide
 from kielikaveri.llm.breaker import BudgetExceededError, CallBreaker, CircuitOpenError
@@ -477,6 +478,9 @@ async def save_word(request: web.Request) -> web.Response:
         )
     except (CircuitOpenError, LookupFailedError, OpenAIError) as exc:
         return _call_failed("reader.card_failed", target, exc)
+    except TextGoneError:
+        # The text was deleted while the ➕ was on its way: as if never there.
+        raise web.HTTPNotFound() from None
     except Exception as exc:  # noqa: BLE001 - logged by class, then 500
         # Not aiohttp's own handler: its traceback would carry the book's
         # text (an IntegrityError quotes its parameters). The class only.
@@ -970,6 +974,8 @@ async def save_phrase(request: web.Request) -> web.Response:
         )
     except (CircuitOpenError, LookupFailedError, OpenAIError) as exc:
         return _call_failed("reader.phrase_card_failed", target.ids, exc)
+    except TextGoneError:
+        raise web.HTTPNotFound() from None
     except Exception as exc:  # noqa: BLE001 - logged by class, then 500
         logger.error("event=reader.phrase_card_failed %s error=%s", target.ids, type(exc).__name__)
         raise web.HTTPInternalServerError() from None

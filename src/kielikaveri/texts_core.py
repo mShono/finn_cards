@@ -491,8 +491,11 @@ async def create_text(
         try:
             await session.flush()
         except IntegrityError:
-            # The same text twice at once: the other one is stored first.
+            # The same text twice at once: the other one is stored first -
+            # or the folder was deleted just now (its FK): 404, as before.
             await session.rollback()
+            if folder_id is not None:
+                await _own_folder(session, user_id, folder_id)
             existing = await find_book(session, user_id, source_hash)
             if existing is None:
                 raise
