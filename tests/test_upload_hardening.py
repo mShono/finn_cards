@@ -69,13 +69,13 @@ async def test_decode_split_and_hash_run_in_one_worker_thread(routed, monkeypatc
 
         return wrapper
 
-    for name in ("decode_text", "split_book", "text_hash", "detect_lang"):
+    for name in ("decode_text", "split_book", "text_hash", "file_lang"):
         monkeypatch.setattr(bot_books, name, spy(name, getattr(bot_books, name)))
 
     [reply] = await routed.upload()
 
     assert "глав - 3" in reply.text
-    assert set(threads) == {"decode_text", "split_book", "text_hash", "detect_lang"}
+    assert set(threads) == {"decode_text", "split_book", "text_hash", "file_lang"}
     assert len(set(threads.values())) == 1
     assert threading.main_thread() not in threads.values()
 

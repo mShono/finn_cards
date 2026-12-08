@@ -24,7 +24,7 @@ from bot_helpers import (
 from conftest import add_users
 from sqlalchemy import select
 
-from kielikaveri.bot.add import ADD_PROMPT, WORDS_NOT_SAVED_TEXT, AddStates
+from kielikaveri.bot.add import WORDS_NOT_SAVED_TEXT, AddStates
 from kielikaveri.bot.handlers import (
     APP_BUTTON,
     APP_BUTTON_TEXT,
@@ -34,6 +34,7 @@ from kielikaveri.bot.handlers import (
     LEARN_ENTRY_TEXT,
     MAIN_KEYBOARD,
     READER_NOT_CONFIGURED_TEXT,
+    SEND_TEXT_HINT,
     help_,
 )
 from kielikaveri.bot.main import BOT_COMMANDS, MENU_TEXTS, PICKER_BREAKERS
@@ -130,16 +131,15 @@ async def _notes(session_factory) -> list[tuple[str, str]]:
 def test_bot_commands_are_app_add_help():
     assert [c.command for c in BOT_COMMANDS] == ["app", "add", "help"]
     (app,) = [c for c in BOT_COMMANDS if c.command == "app"]
-    assert app.description == "📱 Приложение: книги, учёба, колоды"
+    assert app.description == "📱 Приложение: тексты, учёба, колоды"
 
 
 # --- the keyboard -------------------------------------------------------------------
 
 
-def test_main_keyboard_is_app_and_add_and_persistent():
-    assert [[b.text for b in row] for row in MAIN_KEYBOARD.keyboard] == [
-        ["📱 Приложение", "💬 Добавить"]
-    ]
+def test_main_keyboard_is_only_the_app_and_persistent():
+    # "💬 Добавить" left in П11 (Т2): any text is taken as it is
+    assert [[b.text for b in row] for row in MAIN_KEYBOARD.keyboard] == [["📱 Приложение"]]
     assert MAIN_KEYBOARD.is_persistent is True
     assert MAIN_KEYBOARD.resize_keyboard is True
     # Plain text buttons: a keyboard web_app button would get no initData
@@ -276,13 +276,13 @@ async def _two_decks(session_factory) -> str:
         return book.id
 
 
-async def test_add_button_still_prompts(routed):
+async def test_old_add_button_hints(routed):
     sent = await routed["send"]("💬 Добавить")
 
-    assert [m.text for m in sent] == [ADD_PROMPT]
+    assert [m.text for m in sent] == [SEND_TEXT_HINT]
 
 
-@pytest.mark.parametrize("text", ["/add hakea", "hakea"])
+@pytest.mark.parametrize("text", ["/add hakea", "добавь hakea"])
 async def test_add_saves_into_the_picked_deck(routed, text):
     book_id = await _two_decks(routed["session_factory"])
 
@@ -319,7 +319,7 @@ async def test_add_new_deck_creates_it_and_saves_the_words(routed):
 @pytest.mark.parametrize("text", ["/help", "🗂 Колоды", "/decks"])
 async def test_browsing_during_deck_pick_keeps_the_pick_working(routed, text):
     book_id = await _two_decks(routed["session_factory"])
-    picker = (await routed["send"]("hakea"))[-1]
+    picker = (await routed["send"]("добавь hakea"))[-1]
 
     sent = await routed["send"](text)
 
