@@ -23,6 +23,7 @@ from test_books import (
     translation,
 )
 from test_translator_loop import OTHER, OTHER_BOOK_TEXT, flaky_store
+from test_translator_loop import SECRET as CHAPTER_TEXT
 
 from kielikaveri.db.books import queue_chapter
 from kielikaveri.db.models import BookChapter, ChapterStatus
@@ -122,25 +123,32 @@ async def test_third_party_exception_with_book_text_is_logged_without_it(
 
 
 async def test_loop_error_is_logged_without_book_text(session_factory, production_log):
+    """An error outside translate_one's own handling is logged clean and
+    the loop goes on to the next chapter."""
     book_id = await _stored(session_factory)
-    async with session_factory() as session:
-        await queue_chapter(session, (await _chapter(session_factory, book_id, 1)).id)
-        await session.commit()
-    translator, _, _ = make_translator(session_factory)
-    seen = asyncio.Event()
+    other_id = await _stored(session_factory, user_id=2, text=OTHER_BOOK_TEXT)
+    for b in (book_id, other_id):
+        async with session_factory() as session:
+            await queue_chapter(session, (await _chapter(session_factory, b, 1)).id)
+            await session.commit()
+    translator, _, notify = make_translator(session_factory, *OTHER)
+    real = translator.translate_one
+    calls = []
 
-    async def breaks(chapter_id):
-        seen.set()
-        raise _quoting_error()
+    async def first_one_breaks(chapter_id):
+        calls.append(chapter_id)
+        if len(calls) == 1:
+            raise _quoting_error()
+        await real(chapter_id)
 
-    translator.translate_one = breaks
+    translator.translate_one = first_one_breaks
     task = asyncio.create_task(translator.run())
     try:
-        await asyncio.wait_for(seen.wait(), 5)
-        await _wait_for(lambda: "loop_error" in production_log[0].getvalue())
+        await _wait_for(lambda: notify.await_count == 1)
     finally:
         await _stop(task)
 
+    assert (await _chapter(session_factory, other_id, 1)).status is ChapterStatus.done
     _assert_clean(production_log, "event=translate.loop_error")
 
 
@@ -167,7 +175,10 @@ async def test_task_death_is_logged_without_book_text(session_factory, productio
     await asyncio.sleep(0)  # done-callbacks run on the next loop step
 
     text = _assert_clean(production_log, "event=translate.task_died")
+    [died] = [r for r in production_log[1] if "event=translate.task_died" in r.getMessage()]
+    assert died.levelno == logging.ERROR
     assert "error=KeyError" in text
+    assert "task=translator" in died.getMessage()
 
 
 def test_chain_names_follow_cause_and_context_but_not_suppressed_context():
@@ -341,7 +352,7 @@ async def test_a_lost_final_write_keeps_the_result_and_does_not_notify(session_f
 
 
 async def test_run_writes_the_kept_result_before_taking_the_next_chapter(session_factory, caplog):
-    caplog.set_level("INFO", logger="kielikaveri")
+    caplog.set_level("DEBUG", logger="kielikaveri")
     book_id = await _stored(session_factory)
     other_id = await _stored(session_factory, user_id=2, text=OTHER_BOOK_TEXT)
     for b in (book_id, other_id):
@@ -375,6 +386,11 @@ async def test_run_writes_the_kept_result_before_taking_the_next_chapter(session
     assert (await _chapter(session_factory, book_id, 1)).fi_paragraphs == ["Hän meni.", "Talo."]
     failed = [r for r in caplog.records if "event=translate.store_failed" in r.getMessage()]
     assert len(failed) == 3
+    chapter_id = (await _chapter(session_factory, book_id, 1)).id
+    assert all(f"chapter_id={chapter_id}" in r.getMessage() for r in failed)
+    # The locked UPDATE's parameters carry the chapter's text: never logged.
+    assert CHAPTER_TEXT not in "\n".join(r.getMessage() for r in caplog.records)
+    assert not any(r.exc_info for r in caplog.records if r.levelno >= logging.WARNING)
     assert translator._unstored is None
 
 

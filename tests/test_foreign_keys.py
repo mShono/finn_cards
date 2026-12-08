@@ -2,8 +2,9 @@
 
 What it takes for the app to keep working with it: a whitelisted user's
 `users` row is created on their first update (bot/middleware.py), deleting
-a word removes reviews and cards before their note (decks_core.delete_note),
-and deleting a book leaves its chapter decks in place with chapter_id NULL.
+a word removes reviews and cards before their note (decks_core.delete_note,
+tested in tests/test_decks_core_words.py), and deleting a book leaves its
+chapter decks in place with chapter_id NULL.
 """
 
 from types import SimpleNamespace
@@ -17,22 +18,17 @@ from sqlalchemy.exc import IntegrityError
 
 from kielikaveri.bot.middleware import DECLINE_TEXT, WhitelistMiddleware
 from kielikaveri.db.decks import get_or_create_chapter_deck
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
-from kielikaveri.db.models import Book, BookChapter, Card, Deck, Note, NoteKind, Review, User
-from kielikaveri.decks_core import delete_note
+from kielikaveri.db.engine import make_engine, make_session_factory
+from kielikaveri.db.models import Book, BookChapter, Card, Deck, Note, NoteKind, User
 
 USER_ID = 1
 
 
-@pytest.fixture(params=["memory", "file"])
-async def session_factory(request, tmp_path):
-    url = (
-        "sqlite+aiosqlite://"
-        if request.param == "memory"
-        else f"sqlite+aiosqlite:///{tmp_path}/fk.db"
-    )
-    engine = make_engine(url)
-    await create_all(engine)
+@pytest.fixture
+async def session_factory(db_url):
+    """A file database with no users: the tests below create them, or
+    check that nothing does."""
+    engine = make_engine(db_url)
     yield make_session_factory(engine)
     await engine.dispose()
 
@@ -57,9 +53,15 @@ async def _count(session_factory, model) -> int:
         return await session.scalar(select(func.count()).select_from(model))
 
 
-async def test_every_connection_has_foreign_keys_on(session_factory):
-    async with session_factory() as session:
-        assert await session.scalar(text("PRAGMA foreign_keys")) == 1
+@pytest.mark.parametrize("kind", ["memory", "file"])
+async def test_every_connection_has_foreign_keys_on(kind, tmp_path):
+    url = "sqlite+aiosqlite://" if kind == "memory" else f"sqlite+aiosqlite:///{tmp_path}/fk.db"
+    engine = make_engine(url)
+    try:
+        async with make_session_factory(engine)() as session:
+            assert await session.scalar(text("PRAGMA foreign_keys")) == 1
+    finally:
+        await engine.dispose()
 
 
 async def test_card_without_its_note_is_rejected(session_factory):
@@ -150,38 +152,3 @@ async def test_update_from_a_stranger_creates_no_users_row(session_factory):
     handler.assert_not_awaited()
     update.message.answer.assert_awaited_once_with(DECLINE_TEXT)
     assert await _count(session_factory, User) == 0
-
-
-async def test_delete_of_a_word_with_cards_and_reviews_then_again(session_factory):
-    await add_users(session_factory, USER_ID)
-    async with session_factory() as session:
-        deck = Deck(user_id=USER_ID, name="Общая")
-        session.add(deck)
-        await session.flush()
-        session.add(_note(deck_id=deck.id))
-        await session.flush()
-        session.add_all(
-            [
-                Card(id="c1", note_id="n1", user_id=USER_ID, type="recognition"),
-                Card(id="c2", note_id="n1", user_id=USER_ID, type="production"),
-            ]
-        )
-        await session.flush()
-        session.add_all(
-            [
-                Review(card_id="c1", user_id=USER_ID, rating=3),
-                Review(card_id="c2", user_id=USER_ID, rating=1),
-            ]
-        )
-        await session.commit()
-
-    async with session_factory() as session:
-        first = await delete_note(session, USER_ID, "n1")
-    assert (first.lemma, first.deck_name) == ("naapuri", "Общая")
-
-    for model in (Note, Card, Review):
-        assert await _count(session_factory, model) == 0
-    assert await _count(session_factory, Deck) == 1
-
-    async with session_factory() as session:
-        assert await delete_note(session, USER_ID, "n1") is None

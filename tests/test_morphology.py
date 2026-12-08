@@ -11,26 +11,27 @@ from finn_cards.morphology import (
 )
 
 
-def test_lemmatize_returns_dictionary_form():
-    assert "käsi" in lemmatize("kättä")
-    assert "työ" in lemmatize("töitä")
+@pytest.mark.parametrize(("word", "lemma"), [("kättä", "käsi"), ("töitä", "työ")])
+def test_lemmatize_finds_the_dictionary_form(word, lemma):
+    assert lemma in lemmatize(word)
 
 
-def test_lemmatize_unknown_word_returns_empty():
-    assert lemmatize("xyzquu") == []
-
-
-def test_lemmatize_joins_compound_across_cmp_boundary():
-    # bug: reading.split("+", 1)[0] on a Cmp# reading ("auto+N+Sg+Nom+Cmp#talli+N+Sg+Ine")
-    # returned just "auto", not the word's real lemma "autotalli".
-    assert lemmatize("autotallissa") == ["autotalli"]
-
-
-def test_lemmatize_compound_with_no_whole_word_entry():
-    # "keittiöpöytä" has no lexicalized whole-word FST entry at all, only
-    # the Cmp# split - the old code returned "keittiö" (wrong) here, not
-    # merely a lesser-evil duplicate like in the autotalli case above.
-    assert lemmatize("keittiöpöydässä") == ["keittiöpöytä"]
+@pytest.mark.parametrize(
+    ("word", "lemmas"),
+    [
+        ("xyzquu", []),
+        # bug: reading.split("+", 1)[0] on a Cmp# reading
+        # ("auto+N+Sg+Nom+Cmp#talli+N+Sg+Ine") returned just "auto", not the
+        # word's real lemma "autotalli".
+        ("autotallissa", ["autotalli"]),
+        # "keittiöpöytä" has no lexicalized whole-word FST entry at all, only
+        # the Cmp# split - the old code returned "keittiö" (wrong) here, not
+        # merely a lesser-evil duplicate like in the autotalli case.
+        ("keittiöpöydässä", ["keittiöpöytä"]),
+    ],
+)
+def test_lemmatize_unknown_and_compound_words(word, lemmas):
+    assert lemmatize(word) == lemmas
 
 
 # --- pos_set_for_lemma --------------------------------------------------------
@@ -42,57 +43,47 @@ def test_lemmatize_compound_with_no_whole_word_entry():
 # produced nothing.
 
 
-def test_pos_set_for_lemma_ignores_another_lemmas_reading():
-    # "tuli" analyzes as tulla+V+Act+Ind+Prt+Sg3 ("he came") *and* as
-    # tuli+N+Sg+Nom ("fire"). The verb reading belongs to the lemma "tulla",
-    # so it must not end up in the lemma "tuli"'s own set.
+@pytest.mark.parametrize(
+    ("lemma", "pos_set"),
+    [
+        # "tuli" analyzes as tulla+V+Act+Ind+Prt+Sg3 ("he came") *and* as
+        # tuli+N+Sg+Nom ("fire"). The verb reading belongs to the lemma
+        # "tulla", so it must not end up in the lemma "tuli"'s own set.
+        ("tuli", {"substantiivi"}),
+        # Five of "voi"'s eight readings are forms of the verb "voida"; the
+        # rest are the lemma "voi" itself (butter / particle / interjection).
+        ("voi", {"substantiivi", "partikkeli", "interjektio"}),
+        # "kuusi" analyzes as kuu+N+...+PxSg2 ("your moon") beside its own
+        # two readings. Only the latter say anything about the lemma
+        # "kuusi", and both of them are real - a set, not a pick.
+        ("kuusi", {"substantiivi", "numeraali"}),
+        # "hakea" is both the verb "to fetch" and a noun. Nothing in the FST
+        # ranks them (both readings carry weight 0.0), so both stay and the
+        # choice belongs to whoever has the sentence.
+        ("hakea", {"verbi", "substantiivi"}),
+        # "+A" is a substring of "+Adv" - tags must match whole, or every
+        # adjective would look like an adverb too.
+        ("kissa", {"substantiivi"}),
+        ("lyhyt", {"adjektiivi"}),
+        ("xyzquu", set()),
+        # "sinivalkoinen" has a Cmp# reading whose first component "sini" is
+        # a noun, but the lexicalized whole-word reading says adjective and
+        # wins. Taking the class from every reading gave both.
+        ("sinivalkoinen", {"adjektiivi"}),
+        # "keittiöpöytä" has only the Cmp# split - the compound's class is
+        # its head's ("pöytä"), not its modifier's.
+        ("keittiöpöytä", {"substantiivi"}),
+    ],
+)
+def test_pos_set_for_lemma(lemma, pos_set):
+    assert pos_set_for_lemma(lemma) == pos_set
+
+
+def test_the_other_lemmas_readings_are_really_there():
+    """Guards the guard: "tuli" and "voi" really are forms of tulla and
+    voida, so the sets above prove those readings were dropped."""
     assert "tulla" in lemmatize("tuli")
-    assert pos_set_for_lemma("tuli") == {"substantiivi"}
-
-
-def test_pos_set_for_lemma_drops_voida_readings_from_voi():
-    # Five of "voi"'s eight readings are forms of the verb "voida"; the rest
-    # are the lemma "voi" itself (butter / particle / interjection).
     assert "voida" in lemmatize("voi")
-    assert pos_set_for_lemma("voi") == {"substantiivi", "partikkeli", "interjektio"}
-
-
-def test_pos_set_for_lemma_drops_a_different_lemmas_possessive_reading():
-    # "kuusi" analyzes as kuu+N+...+PxSg2 ("your moon") beside its own two
-    # readings. Only the latter say anything about the lemma "kuusi", and
-    # both of them are real - a set, not a pick.
-    assert pos_set_for_lemma("kuusi") == {"substantiivi", "numeraali"}
-
-
-def test_pos_set_for_lemma_keeps_both_when_one_lemma_really_has_two():
-    # "hakea" is both the verb "to fetch" and a noun. Nothing in the FST
-    # ranks them (both readings carry weight 0.0), so both stay and the
-    # choice belongs to whoever has the sentence.
-    assert pos_set_for_lemma("hakea") == {"verbi", "substantiivi"}
-
-
-def test_pos_set_for_lemma_unambiguous_word():
-    # "+A" is a substring of "+Adv" - tags must match whole, or every
-    # adjective would look like an adverb too.
-    assert pos_set_for_lemma("kissa") == {"substantiivi"}
-    assert pos_set_for_lemma("lyhyt") == {"adjektiivi"}
-
-
-def test_pos_set_for_lemma_unknown_word_is_empty():
-    assert pos_set_for_lemma("xyzquu") == set()
-
-
-def test_pos_set_for_lemma_not_polluted_by_compound_modifier_class():
-    # "sinivalkoinen" has a Cmp# reading whose first component "sini" is a
-    # noun, but the lexicalized whole-word reading says adjective and wins.
-    # Taking the class from every reading gave {"substantiivi", "adjektiivi"}.
-    assert pos_set_for_lemma("sinivalkoinen") == {"adjektiivi"}
-
-
-def test_pos_set_for_lemma_compound_with_no_whole_word_entry_uses_the_head():
-    # "keittiöpöytä" has only the Cmp# split - the compound's class is its
-    # head's ("pöytä"), not its modifier's.
-    assert pos_set_for_lemma("keittiöpöytä") == {"substantiivi"}
 
 
 def test_generate_forms_unambiguous_verb():

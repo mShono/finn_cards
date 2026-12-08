@@ -461,64 +461,51 @@ async def test_a_pattern_needs_no_forms(session_factory):
 # --- lemma: clashes --------------------------------------------------------------------
 
 
-async def test_lemma_edit_refuses_a_clash_with_an_existing_note(session_factory):
-    await add_note(session_factory, id="n1", lemma="hakea")
-    await add_note(session_factory, id="n2", lemma="mennä", translation_ru="идти")
+@pytest.mark.parametrize("deck_id", [None, "d1"], ids=["no-deck", "same-deck"])
+async def test_lemma_edit_refuses_a_clash_with_an_existing_note(session_factory, deck_id):
+    if deck_id:
+        await add_decks(session_factory, deck_id)
+    await add_note(session_factory, id="n1", lemma="hakea", deck_id=deck_id)
+    await add_note(session_factory, id="n2", lemma="mennä", translation_ru="идти", deck_id=deck_id)
 
     assert await edit_lemma(session_factory, "mennä") == "clash"
     assert (await load(session_factory)).lemma == "hakea"
 
 
-async def test_lemma_edit_refuses_a_clash_within_the_same_deck(session_factory):
-    await add_decks(session_factory, "d1")
-    await add_note(session_factory, id="n1", lemma="hakea", deck_id="d1")
-    await add_note(session_factory, id="n2", lemma="mennä", translation_ru="идти", deck_id="d1")
-
-    assert await edit_lemma(session_factory, "mennä") == "clash"
-    assert (await load(session_factory)).lemma == "hakea"
-
-
-async def test_lemma_edit_allows_the_same_word_in_another_deck(session_factory):
+@pytest.mark.parametrize(
+    ("old", "new", "new_pos"),
+    [(("puhua", "verbi"), "hakea", "verbi"), (("hakea", "verbi"), "talo", "substantiivi")],
+    ids=["same-pos", "pos-change"],
+)
+async def test_lemma_edit_allows_the_same_word_in_another_deck(session_factory, old, new, new_pos):
     # /add lets one word live in two decks (03.09.2026) and so does the
     # unique index - an edit must not be the one place that refuses it.
+    # With a pos change (hakea -> talo resolves to substantiivi) it is no
+    # clash either, whichever pos the pre-resolve lookup used.
     await add_decks(session_factory, "d1", "d2")
     await add_note(
         session_factory,
         id="n1",
-        lemma="puhua",
-        translation_ru="говорить",
+        lemma=old[0],
+        pos=old[1],
         example_fi="Puhun suomea.",
         deck_id="d1",
-        meta=fst_meta("puhua", "verbi"),
+        meta=fst_meta(*old),
     )
-    await add_note(
-        session_factory, id="n2", lemma="hakea", deck_id="d2", meta=fst_meta("hakea", "verbi")
-    )
-
-    assert await edit_lemma(session_factory, "hakea") != "clash"
-    edited, other = await load(session_factory, "n1"), await load(session_factory, "n2")
-    assert (edited.lemma, edited.deck_id) == ("hakea", "d1")
-    assert (other.lemma, other.deck_id) == ("hakea", "d2")
-
-
-async def test_lemma_edit_with_a_pos_change_allows_the_word_in_another_deck(session_factory):
-    # hakea (verbi) -> talo resolves to substantiivi; talo/substantiivi in
-    # another deck is no clash, whichever pos the pre-resolve lookup used.
-    await add_decks(session_factory, "d1", "d2")
-    await add_note(session_factory, id="n1", deck_id="d1", meta=fst_meta("hakea", "verbi"))
     await add_note(
         session_factory,
         id="n2",
-        lemma="talo",
-        pos="substantiivi",
-        translation_ru="дом",
+        lemma=new,
+        pos=new_pos,
+        translation_ru="другое",
         deck_id="d2",
-        meta=fst_meta("talo", "substantiivi"),
+        meta=fst_meta(new, new_pos),
     )
 
-    assert await edit_lemma(session_factory, "talo") != "clash"
-    note = await load(session_factory)
-    assert (note.lemma, note.pos, note.deck_id) == ("talo", "substantiivi", "d1")
+    assert await edit_lemma(session_factory, new) != "clash"
+    edited, other = await load(session_factory, "n1"), await load(session_factory, "n2")
+    assert (edited.lemma, edited.pos, edited.deck_id) == (new, new_pos, "d1")
+    assert (other.lemma, other.deck_id) == (new, "d2")
 
 
 async def test_a_clash_that_appears_during_the_llm_call_keeps_the_old_lemma(session_factory):

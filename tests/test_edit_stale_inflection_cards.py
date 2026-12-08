@@ -273,35 +273,41 @@ async def run_learn(session_factory) -> list[CardView]:
     return shown
 
 
-# --- A: verbi -> substantiivi -------------------------------------------------------
+# --- A: the part of speech changes ------------------------------------------------
+
+CARD_FORMS = {"verbi": VERB_CARD_FORMS, "substantiivi": NOUN_CARD_FORMS}
 
 
 @pytest.mark.parametrize(
-    ("new_lemma", "llm"),
+    ("old", "new_lemma", "new_pos", "llm"),
     [
         # talo is only a noun to the FST - pos is corrected without asking.
-        ("talo", []),
+        (("puhua", "verbi"), "talo", "substantiivi", []),
         # kuusi is a noun or a numeral - the POS tie-break goes to the LLM,
         # then kuusi's own ambiguous plural genitive does too.
         (
+            ("puhua", "verbi"),
             "kuusi",
+            "substantiivi",
             [
                 llm_response({"pos": "substantiivi"}),
                 llm_response({"monikon_genetiivi": "kuusten"}),
             ],
         ),
+        (("talo", "substantiivi"), "puhua", "verbi", []),
     ],
+    ids=["verb-to-noun", "verb-to-ambiguous-noun", "noun-to-verb"],
 )
-async def test_verb_to_noun_replaces_the_verb_cards_with_the_noun_ones(
-    session_factory, monkeypatch, new_lemma, llm
+async def test_a_pos_change_replaces_the_old_form_cards_with_the_new_ones(
+    session_factory, monkeypatch, old, new_lemma, new_pos, llm
 ):
     now = datetime.now(UTC)
-    await create_learned_note(session_factory, "puhua", "verbi", now - timedelta(days=10))
+    await create_learned_note(session_factory, *old, now - timedelta(days=10))
     _note, before_cards = await load(session_factory)
     before = await snapshot(session_factory)
-    verb_ids = {c.id for c in before_cards if c.type == CardType.inflection}
+    old_ids = {c.id for c in before_cards if c.type == CardType.inflection}
     word = word_card(before_cards)
-    assert {c.form for c in before_cards if c.type == CardType.inflection} == VERB_CARD_FORMS
+    assert {c.form for c in before_cards if c.type == CardType.inflection} == CARD_FORMS[old[1]]
     create = patch_openai(monkeypatch, *llm)
 
     recomputed = await edit_lemma(session_factory, new_lemma)
@@ -309,22 +315,23 @@ async def test_verb_to_noun_replaces_the_verb_cards_with_the_noun_ones(
     assert recomputed  # no error on the way
     assert create.await_count == len(llm)
     note, cards = await load(session_factory)
-    assert (note.lemma, note.pos) == (new_lemma, "substantiivi")
+    assert (note.lemma, note.pos) == (new_lemma, new_pos)
 
-    # Every verb card is physically gone, not suspended and not kept around.
+    # Every old card is physically gone, not suspended and not kept around.
     after = await snapshot(session_factory)
-    assert verb_ids & set(after) == set()
+    assert old_ids & set(after) == set()
     assert not [c for c in cards if c.status == CardStatus.suspended]
 
-    # The noun's forms took their place, as brand new cards.
-    noun_cards = by_form(cards)
-    assert set(noun_cards) == set(note.meta["principal_forms"]) & NOUN_CARD_FORMS
-    assert {c.id for c in noun_cards.values()} & verb_ids == set()
-    assert all(c.status == CardStatus.not_introduced for c in noun_cards.values())
+    # The new part of speech's forms took their place, as brand new cards.
+    new_cards = by_form(cards)
+    assert new_cards
+    assert set(new_cards) == set(note.meta["principal_forms"]) & CARD_FORMS[new_pos]
+    assert {c.id for c in new_cards.values()} & old_ids == set()
+    assert all(c.status == CardStatus.not_introduced for c in new_cards.values())
     assert all(
-        (c.reps, c.stability, c.introduced_at) == (0, None, None) for c in noun_cards.values()
+        (c.reps, c.stability, c.introduced_at) == (0, None, None) for c in new_cards.values()
     )
-    for card in noun_cards.values():
+    for card in new_cards.values():
         # A real question, not the bare-lemma fallback.
         assert card_view(card, note).cue is not None
 
@@ -337,41 +344,11 @@ async def test_verb_to_noun_replaces_the_verb_cards_with_the_noun_ones(
     assert await review_owners(session_factory) == {word.id}
 
 
-# --- B: substantiivi -> verbi -------------------------------------------------------
-
-
-async def test_noun_to_verb_replaces_the_noun_cards_with_the_verb_ones(
-    session_factory, monkeypatch
-):
-    now = datetime.now(UTC)
-    await create_learned_note(session_factory, "talo", "substantiivi", now - timedelta(days=10))
-    _note, before_cards = await load(session_factory)
-    before = await snapshot(session_factory)
-    noun_ids = {c.id for c in before_cards if c.type == CardType.inflection}
-    word = word_card(before_cards)
-    assert {c.form for c in before_cards if c.type == CardType.inflection} == NOUN_CARD_FORMS
-    patch_openai(monkeypatch)
-
-    await edit_lemma(session_factory, "puhua")
-
-    note, cards = await load(session_factory)
-    assert (note.lemma, note.pos) == ("puhua", "verbi")
-    after = await snapshot(session_factory)
-    assert noun_ids & set(after) == set()
-    assert set(by_form(cards)) == VERB_CARD_FORMS
-    assert {c.id for c in by_form(cards).values()} & noun_ids == set()
-    assert all(c.status == CardStatus.not_introduced for c in by_form(cards).values())
-    assert after[word.id] == before[word.id]
-    assert await orphan_reviews(session_factory) == set()
-    assert await review_owners(session_factory) == {word.id}
-
-
 # --- C: the recompute failed --------------------------------------------------------
 
 
-@pytest.mark.parametrize("failure", ["breaker", "openai"])
 async def test_lemma_change_without_recompute_deletes_the_cards_and_creates_none(
-    session_factory, monkeypatch, failure
+    session_factory, monkeypatch
 ):
     # puhua -> mennä: mennä has FST-ambiguous forms, so the recompute needs
     # the LLM; when it can't run, the edit drops the old forms - and the cards
@@ -381,12 +358,11 @@ async def test_lemma_change_without_recompute_deletes_the_cards_and_creates_none
     _note, before_cards = await load(session_factory)
     before = await snapshot(session_factory)
     word = word_card(before_cards)
-    if failure == "breaker":
-        patch_openai(monkeypatch)
-        breaker = make_breaker(max_calls=0)
-    else:
-        patch_openai(monkeypatch, openai.APIConnectionError(request=SimpleNamespace()))
-        breaker = make_breaker()
+    # A tripped breaker; an OpenAI error takes the same path (resolved=None
+    # into save_lemma), see test_decks_core_words.py's
+    # test_a_new_lemma_saved_without_its_forms_drops_the_old_lemmas.
+    patch_openai(monkeypatch)
+    breaker = make_breaker(max_calls=0)
 
     recomputed = await edit_lemma(session_factory, "mennä", breaker)
 
