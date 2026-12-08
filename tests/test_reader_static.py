@@ -7,6 +7,7 @@ is checked by hand on the phone, not by string search."""
 import re
 from unittest.mock import MagicMock
 
+import esprima
 import pytest
 from bot_helpers import make_settings
 from test_reader import OWNER, TOKEN
@@ -179,3 +180,10 @@ def test_audio_is_unlocked_inside_the_tap():
     body = APP_JS.split("function playSound", 1)[1].split("\n}\n", 1)[0]
     assert "unlockAudio()" in body
     assert "await" not in body
+
+
+def test_app_js_parses():
+    """A syntax error in app.js leaves the whole reader blank: no browser runs
+    in the tests, so at least the parser does. esprima knows ES2017 only (no
+    ?., ??, #private): if app.js needs them, decide on node, do not rewrite."""
+    esprima.parseScript(APP_JS)
