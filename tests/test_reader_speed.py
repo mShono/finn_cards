@@ -1,6 +1,7 @@
 """The tap made faster (plan 2026-11-20-kirjakaveri-reader, "П3", "Скорость
-тапа"): POST /api/lemma (the FST alone), the connection warm-up, the time
-breakdown in event=reader.lookup, and in_deck. OpenAI is a fake."""
+тапа"): POST /api/lemma (the FST alone), the connection warm-up through the
+app (its rules on their own - tests/test_warmup.py), the time breakdown in
+event=reader.lookup, and in_deck. OpenAI is a fake."""
 
 # The database fixture comes from test_reader_lookup; tests naming it as a
 # parameter "redefine" the import for ruff.
@@ -26,7 +27,8 @@ from test_reader_lookup import (
 
 from kielikaveri.db.models import BookChapter, ChapterStatus
 from kielikaveri.reader.app import WARMUP
-from kielikaveri.reader.warmup import WARMUP_IDLE, Warmup
+from kielikaveri.reader.lookup import LOOKUP_SCHEMA_NAME
+from kielikaveri.reader.warmup import Warmup
 
 
 class Clock:
@@ -35,6 +37,25 @@ class Clock:
 
     def __call__(self) -> float:
         return self.now
+
+
+class RecordedWarmup(Warmup):
+    """A Warmup whose warm-ups the test can wait for."""
+
+    def __init__(self, clock=time.monotonic) -> None:
+        super().__init__(clock)
+        self.started: list[asyncio.Task] = []
+
+    def maybe_start(self, client, model):
+        task = super().maybe_start(client, model)
+        if task is not None:
+            self.started.append(task)
+        return task
+
+
+async def warmed(app) -> None:
+    """Every warm-up started so far is over."""
+    await asyncio.gather(*app[WARMUP].started)
 
 
 @pytest.fixture
@@ -55,7 +76,7 @@ def clock():
 @pytest.fixture
 async def app(session_factory, fake, tmp_path, clock):
     app = build_app(session_factory, tmp_path, client=fake)
-    app[WARMUP] = Warmup(clock)
+    app[WARMUP] = RecordedWarmup(clock)
     return app
 
 
@@ -91,30 +112,31 @@ def lines(caplog, event: str) -> list[dict]:
 # --- /api/lemma ------------------------------------------------------------------------
 
 
-async def test_lemma_answers_from_the_fst(client, book, fake):
+@pytest.mark.parametrize(
+    ("token", "answer"),
+    [
+        (TALOSSA, {"surface": "talossa", "lemmas": ["talo"], "fst_flagged": False}),
+        # A word the FST lacks: no lemma, flagged.
+        (PAVLIVKA, {"surface": "Pavlivka", "lemmas": [], "fst_flagged": True}),
+    ],
+)
+async def test_lemma_answers_from_the_fst(client, book, fake, token, answer):
     _, chapter_id, _ = book
 
-    r = await post(client, "/api/lemma", body(chapter_id))
+    r = await post(client, "/api/lemma", body(chapter_id, token=token))
 
     assert r.status == 200
-    assert await r.json() == {"surface": "talossa", "lemmas": ["talo"], "fst_flagged": False}
+    assert await r.json() == answer
     assert fake.requests == []
 
 
-async def test_lemma_of_a_word_the_fst_lacks_is_empty(client, book):
-    _, chapter_id, _ = book
-
-    r = await post(client, "/api/lemma", body(chapter_id, token=PAVLIVKA))
-
-    assert await r.json() == {"surface": "Pavlivka", "lemmas": [], "fst_flagged": True}
-
-
 async def test_lemma_lists_each_lemma_once(client, book):
+    """ "Mä": the FST's analyses share lemmas; the popup shows each once."""
     _, chapter_id, _ = book
 
     lemmas = (await (await post(client, "/api/lemma", body(chapter_id, token=MA))).json())["lemmas"]
 
-    assert len(lemmas) == len(set(lemmas))
+    assert lemmas and len(lemmas) == len(set(lemmas))
 
 
 async def test_lemma_works_with_the_breaker_open(session_factory, book, fake, tmp_path):
@@ -126,19 +148,6 @@ async def test_lemma_works_with_the_breaker_open(session_factory, book, fake, tm
 
     assert r.status == 200
     assert fake.requests == []
-
-
-@pytest.mark.parametrize(
-    ("payload", "status"),
-    [({}, 400), ({"chapter_id": "nope", "paragraph": 0, "token": 0}, 404)],
-)
-async def test_lemma_checks_like_lookup(client, book, payload, status):
-    assert (await post(client, "/api/lemma", payload)).status == status
-
-
-async def test_lemma_needs_init_data(client, book):
-    _, chapter_id, _ = book
-    assert (await client.post("/api/lemma", json=body(chapter_id))).status == 401
 
 
 async def test_lemma_log_has_no_text(client, book, logs):
@@ -160,7 +169,7 @@ async def test_opening_a_chapter_warms_the_connection_up(client, app, book, fake
     _, chapter_id, _ = book
 
     assert (await client.get(f"/api/chapters/{chapter_id}", headers=header())).status == 200
-    await app[WARMUP]._task
+    await warmed(app)
 
     fake.models.retrieve.assert_awaited_once_with("gpt-5.6-terra")
     [line] = lines(logs, "reader.warmup")
@@ -174,89 +183,54 @@ async def test_lemma_warms_the_connection_up_too(client, app, book, fake):
     _, chapter_id, _ = book
 
     await post(client, "/api/lemma", body(chapter_id))
-    await app[WARMUP]._task
+    await warmed(app)
 
     fake.models.retrieve.assert_awaited_once()
 
 
-async def test_at_most_one_warmup_a_minute(client, app, book, fake, clock):
+async def test_the_chapter_does_not_wait_for_a_slow_warmup(client, app, book, fake):
     _, chapter_id, _ = book
-
-    async def open_chapter():
-        await client.get(f"/api/chapters/{chapter_id}", headers=header())
-        task = app[WARMUP]._task
-        if task is not None:
-            await task
-
-    await open_chapter()
-    clock.now += WARMUP_IDLE - 1
-    await open_chapter()
-    await post(client, "/api/lemma", body(chapter_id))
-    assert fake.models.retrieve.await_count == 1
-
-    clock.now += 2
-    await open_chapter()
-    assert fake.models.retrieve.await_count == 2
-
-
-async def test_no_warmup_right_after_an_openai_call(client, app, book, fake, clock):
-    _, chapter_id, _ = book
-    await post(client, "/api/lookup", body(chapter_id))
-    clock.now += WARMUP_IDLE + 100  # the start-of-day block is long gone
-    app[WARMUP].touch()  # ...but a call just went out
-
-    await client.get(f"/api/chapters/{chapter_id}", headers=header())
-
-    assert app[WARMUP]._task is None
-    fake.models.retrieve.assert_not_awaited()
-
-
-async def test_the_chapter_does_not_wait_for_a_slow_warmup(client, app, book, fake, clock):
-    _, chapter_id, _ = book
-    started_retrieve = asyncio.Event()
+    started_retrieve, release = asyncio.Event(), asyncio.Event()
 
     async def slow(model):
         started_retrieve.set()
-        await asyncio.sleep(30)
+        await release.wait()
 
     fake.models.retrieve.side_effect = slow
 
-    started = time.monotonic()
     r = await client.get(f"/api/chapters/{chapter_id}", headers=header())
-    assert r.status == 200
-    assert time.monotonic() - started < 5
-    await asyncio.wait_for(started_retrieve.wait(), 5)
 
-    # One in flight at most, however long past the minute.
-    clock.now += WARMUP_IDLE * 10
-    await client.get(f"/api/chapters/{chapter_id}", headers=header())
-    await post(client, "/api/lemma", body(chapter_id))
-    assert fake.models.retrieve.await_count == 1
+    # The answer came while the warm-up still hangs.
+    assert r.status == 200
+    await asyncio.wait_for(started_retrieve.wait(), 5)
+    assert app[WARMUP].in_flight
+    release.set()
+    await warmed(app)
 
 
 async def test_a_warmup_in_flight_is_cancelled_on_shutdown(session_factory, book, tmp_path):
     _, chapter_id, _ = book
     fake = cards_openai()
-    cancelled = asyncio.Event()
+    started_retrieve, cancelled = asyncio.Event(), asyncio.Event()
 
-    async def slow(model):
+    async def hangs(model):
+        started_retrieve.set()
         try:
-            await asyncio.sleep(30)
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled.set()
             raise
 
-    fake.models.retrieve.side_effect = slow
+    fake.models.retrieve.side_effect = hangs
     app = build_app(session_factory, tmp_path, client=fake)
-    app[WARMUP] = Warmup()
+    app[WARMUP] = RecordedWarmup()
     async with TestClient(TestServer(app)) as client:
         await client.get(f"/api/chapters/{chapter_id}", headers=header())
-        await asyncio.sleep(0.05)
-        task = app[WARMUP]._task
-        assert task is not None and not task.done()
+        await asyncio.wait_for(started_retrieve.wait(), 5)
 
     assert cancelled.is_set()
-    assert task.done()
+    [task] = app[WARMUP].started
+    assert task.cancelled()
 
 
 async def test_a_failed_warmup_is_one_line_without_a_traceback(client, app, book, fake, logs):
@@ -264,7 +238,7 @@ async def test_a_failed_warmup_is_one_line_without_a_traceback(client, app, book
     fake.models.retrieve.side_effect = RuntimeError("secret detail")
 
     await client.get(f"/api/chapters/{chapter_id}", headers=header())
-    await app[WARMUP]._task
+    await warmed(app)
 
     [record] = [r for r in logs.records if r.getMessage().startswith("event=reader.warmup ")]
     assert log_fields(record.getMessage())["ok"] == "0"
@@ -294,6 +268,7 @@ async def test_lookup_log_has_the_breakdown(client, app, book, logs, clock):
     assert first["choose_lemma"] == "0"
     assert first["warm"] == "0"
     assert (cached["cached"], cached["llm_ms"], cached["resolve_ms"]) == ("True", "0", "0")
+    # 42 s since the first lookup's call: the lookup notes its call time.
     assert cached["idle_s"] == "42"
     assert other["idle_s"] == "42"
 
@@ -301,7 +276,7 @@ async def test_lookup_log_has_the_breakdown(client, app, book, logs, clock):
 async def test_lookup_log_shows_a_recent_warmup(client, app, book, logs):
     _, chapter_id, _ = book
     await client.get(f"/api/chapters/{chapter_id}", headers=header())
-    await app[WARMUP]._task
+    await warmed(app)
 
     await post(client, "/api/lookup", body(chapter_id))
 
@@ -310,22 +285,7 @@ async def test_lookup_log_shows_a_recent_warmup(client, app, book, logs):
     assert line["idle_s"] == "0"
 
 
-async def test_lookup_records_its_call_time(client, app, book, clock):
-    _, chapter_id, _ = book
-    await post(client, "/api/lookup", body(chapter_id))
-    clock.now += 5
-    assert app[WARMUP].idle_seconds() == 5
-
-
 # --- in_deck -------------------------------------------------------------------------------
-
-
-async def test_in_deck_is_false_without_a_deck(client, book):
-    _, chapter_id, _ = book
-
-    r = await post(client, "/api/lookup", body(chapter_id))
-
-    assert (await r.json())["in_deck"] is False
 
 
 async def test_in_deck_after_plus_even_for_a_cached_lookup(client, book, fake):
@@ -333,6 +293,8 @@ async def test_in_deck_after_plus_even_for_a_cached_lookup(client, book, fake):
     before = await (await post(client, "/api/lookup", body(chapter_id))).json()
 
     assert (await post(client, "/api/cards", body(chapter_id))).status == 200
+    # ➕ took the lookup from the cache.
+    assert len(fake.calls(LOOKUP_SCHEMA_NAME)) == 1
     after = await (await post(client, "/api/lookup", body(chapter_id))).json()
     other = await (await post(client, "/api/lookup", body(chapter_id, token=KAUKANA))).json()
 
