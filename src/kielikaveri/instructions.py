@@ -61,8 +61,9 @@ ACTIONS = (MOVE, RENAME, APPEND)
 
 MAX_VARIANTS = 3
 MAX_WORDS = 5
-# Telegram's message cap is 4096; an answer is a few lines.
+# Telegram's message cap is 4096: a field of the answer, and the message.
 MAX_REPLY_CHARS = 3000
+MAX_MESSAGE_CHARS = 4000
 LABEL_CHARS = 32
 
 UNCLEAR_TEXT = (
@@ -418,8 +419,16 @@ def _add_plus(pluses: list[Plus], plus: Plus) -> None:
 
 
 def render(instruction: Instruction) -> tuple[str, list[Plus]]:
-    """The chat answer to how_to_say, check, grammar and unclear, and its ➕.
-    text_action is the bot's: it answers with what was done."""
+    """The chat answer to how_to_say, check, grammar and unclear, and its ➕,
+    cut to one Telegram message. text_action is the bot's: it answers with
+    what was done."""
+    text, pluses = _render(instruction)
+    if len(text) > MAX_MESSAGE_CHARS:
+        text = text[: MAX_MESSAGE_CHARS - 1] + "…"
+    return text, pluses
+
+
+def _render(instruction: Instruction) -> tuple[str, list[Plus]]:
     if instruction.kind == HOW_TO_SAY:
         lines: list[str] = []
         pluses: list[Plus] = []

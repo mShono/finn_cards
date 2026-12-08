@@ -9,19 +9,11 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand, MenuButtonCommands
 from aiohttp import web
 
-from kielikaveri.bot.add import CANCEL_WORDS, WORDS_NOT_SAVED_TEXT, AddStates
-from kielikaveri.bot.add import router as add_router
 from kielikaveri.bot.books import router as books_router
 from kielikaveri.bot.books import send_chapter_event
-from kielikaveri.bot.handlers import APP_BUTTON_TEXT, MAIN_KEYBOARD, OLD_MENU_TEXTS, router
+from kielikaveri.bot.handlers import router
 from kielikaveri.bot.instructions import router as instructions_router
-from kielikaveri.bot.middleware import (
-    InputEscapeMiddleware,
-    RequestLoggingMiddleware,
-    UnsavedWordsMiddleware,
-    WhitelistMiddleware,
-    is_navigation,
-)
+from kielikaveri.bot.middleware import RequestLoggingMiddleware, WhitelistMiddleware
 from kielikaveri.bot.texts import router as texts_router
 from kielikaveri.config import Settings, load_settings
 from kielikaveri.db.engine import make_engine, make_session_factory
@@ -33,47 +25,15 @@ from kielikaveri.reader.lookup import install_log_redaction
 from kielikaveri.translate.worker import Translator
 
 # Shown behind Telegram's "/" menu button (plan 2026-11-20-kirjakaveri-reader,
-# П8/8.1): only the app, /add and /help. /add stays until Т5 of П11 removes
-# the conversational /add (a plain message is taken by bot/texts.py now). /app opens the Mini App - books,
+# П8/8.1, П11): only the app and /help - a plain message is taken by
+# bot/texts.py and bot/instructions.py. /app opens the Mini App - texts,
 # learning, decks (bot/handlers.py's app_entry). /read, /learn, /decks and
 # /delete are out of the menu, but typed by hand they still answer with a
 # button to their own screen (read, learn_entry, decks_entry, delete_entry).
 BOT_COMMANDS = [
     BotCommand(command="app", description="📱 Приложение: тексты, учёба, колоды"),
-    BotCommand(command="add", description="Добавить слова из текста"),
     BotCommand(command="help", description="Справка"),
 ]
-
-# States whose handler takes the next message as a value - see
-# InputEscapeMiddleware for why commands and menu buttons must skip them.
-# The old deck and edit screens' states (DeckStates, EditStates) went with
-# bot/decks.py and bot/edit.py (П6/К4): FSM storage is in memory, so none
-# survives the restart of that deploy.
-INPUT_STATES = {
-    AddStates.naming_new_deck.state,
-    AddStates.awaiting_instruction.state,
-}
-# The keyboard's buttons, and the old keyboard's - still cached by clients
-# and still answered (bot/handlers.py's OLD_MENU_TEXTS).
-MENU_TEXTS = {button.text for row in MAIN_KEYBOARD.keyboard for button in row} | OLD_MENU_TEXTS
-# The deck picker itself survives browsing (🗂 Колоды, /help) - its buttons
-# still work after. Only these overwrite its state and kill it (app_entry and
-# learn_entry clear the state, as /start does).
-PICKER_BREAKERS = {"/app", "/learn", "/start", APP_BUTTON_TEXT, "📚 Учить"}
-
-
-def drops_unsaved_words(raw_state: str | None, text: str) -> bool:
-    """Whether this message ends a deck pick without saving its words."""
-    if raw_state == AddStates.naming_new_deck.state:
-        # InputEscapeMiddleware drops the naming on any navigation
-        return is_navigation(text, MENU_TEXTS, CANCEL_WORDS)
-    if raw_state == AddStates.choosing_deck.state:
-        if text in PICKER_BREAKERS:
-            return True
-        # "/learn@bot args" -> "/learn"
-        command = text.split(maxsplit=1)[0].split("@")[0] if text.startswith("/") else ""
-        return command in PICKER_BREAKERS
-    return False
 
 
 async def set_up_menu(bot: Bot) -> None:
@@ -96,17 +56,12 @@ def build_dispatcher(whitelist: set[int]) -> Dispatcher:
     # ingest/morphology/cards_save code with the reader's redaction on, and
     # the filter must be in place even before make_app installs it.
     install_log_redaction()
-    # bot/books.py ignores a .txt sent while one of these waits for input.
-    dp["input_states"] = INPUT_STATES
     # Registered after construction, so both run after the Dispatcher's own
     # UserContextMiddleware and can rely on event_from_user being set.
     # RequestLoggingMiddleware first - it must wrap WhitelistMiddleware to
     # log request_completed for updates the whitelist check blocks too.
     dp.update.outer_middleware(RequestLoggingMiddleware())
     dp.update.outer_middleware(WhitelistMiddleware(whitelist))
-    # Before InputEscapeMiddleware - it must see the words before they're dropped
-    dp.message.outer_middleware(UnsavedWordsMiddleware(drops_unsaved_words, WORDS_NOT_SAVED_TEXT))
-    dp.message.outer_middleware(InputEscapeMiddleware(INPUT_STATES, MENU_TEXTS, CANCEL_WORDS))
     # No learning, decks or edit routers: those live in the Mini App, the
     # bot only hands out their buttons (bot/handlers.py's learn_entry,
     # decks_entry, delete_entry). bot/decks.py and bot/edit.py are gone
@@ -114,14 +69,9 @@ def build_dispatcher(whitelist: set[int]) -> Dispatcher:
     dp.include_router(router)
     dp.include_router(books_router)
     # Russian (any Cyrillic) is an instruction (П11, Т4), before the texts
-    # router takes every other plain text: Finnish and English (Т2). Both
-    # outside add.py's input states.
+    # router takes every other plain text: Finnish and English (Т2).
     dp.include_router(instructions_router)
     dp.include_router(texts_router)
-    # add_router last - chat_message's plain-text catch-all would otherwise
-    # shadow every other router's text/state-based message handlers
-    # registered after it.
-    dp.include_router(add_router)
     return dp
 
 

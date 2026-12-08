@@ -333,7 +333,7 @@ in `.env`.
 The reader opens via `/app` ("📱 Приложение: книги, учёба, колоды" in the
 commands menu, also the "📱 Приложение" keyboard button): the bot replies with
 an inline "📱 Открыть приложение" button that launches the Mini App. The
-commands menu is only `/app`, `/add`, `/help`; typed by hand, `/read`,
+commands menu is only `/app` and `/help`; typed by hand, `/read`,
 `/learn`, `/decks` and `/delete <слово>` still answer with a button to their
 own screen (`?screen=learn|decks|search`, `/delete` adds `&q=<слово>`).
 Empty `READER_URL` makes these answer "Читалка не настроена.". Why not a
@@ -402,10 +402,10 @@ original from the database) and, for 🔊, the same body to `/api/tts`
 - Everything comes from the server: the lookup's answer from
   `lookup_cache` (a fresh lookup on a miss, same breaker and errors), the
   chapter's deck (found by `decks.chapter_id`, created on the first ➕) and
-  `/add`'s own saving (`kielikaveri/cards_save.py`): the FST's lemma and
+  the shared saving (`kielikaveri/cards_save.py`): the FST's lemma and
   forms, the schema, the dedup. `origin` is `text`; a puhekieli word gets
   the literary lemma and its spelling in `meta.puhekieli`. Cards appear in
-  learning (📚 in the reader) as for `/add`.
+  learning (📚 in the reader) as for any other card.
 - **The example** (`reader/excerpt.py`) is a piece of the book, shorter
   than its sentence: one small call to `OPENAI_TEXT_MODEL` picks a Finnish
   fragment with the word and the matching piece of the original, and the

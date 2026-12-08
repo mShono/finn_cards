@@ -1,6 +1,6 @@
 """FST check of translated Finnish: which word forms does omorfi not know?
 
-This is the translation-side counterpart of how /add uses the FST, but
+This is the translation-side counterpart of how a card's save uses the FST, but
 after the fact: free text can't be restricted to FST candidates the way a
 single card's forms are, so every word of the output is analyzed instead.
 A word with no analysis at all is a strong hint of an invented form or a

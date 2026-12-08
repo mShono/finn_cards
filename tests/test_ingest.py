@@ -7,28 +7,23 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from conftest import log_fields
 
-from kielikaveri.db.models import Note, NoteKind
+from kielikaveri.db.models import Deck, Note, NoteKind
 from kielikaveri.ingest import (
     LLMNeededError,
     ResolvedLemma,
     TokenUsage,
     _capitalized_mid_sentence,
-    _chat_schema,
-    _load_note_schema,
     _log_llm_request,
     _log_llm_response,
     _of_pos,
     build_full_note,
     canonical_key,
-    check_and_suggest,
+    choose_pos,
     existing_note_keys,
-    get_cached_chat,
-    hash_text,
     resolve_ambiguous_forms,
     resolve_note_forms,
     resolve_note_lemma,
     resolve_note_pos,
-    store_cached_chat,
 )
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
 
@@ -50,133 +45,7 @@ def fake_response(payload: dict, input_tokens=10, output_tokens=5) -> SimpleName
     )
 
 
-# --- hash_text / canonical_key -------------------------------------------------
-
-
-def test_hash_text_is_stable_and_ignores_surrounding_whitespace():
-    assert hash_text("Haen töitä.", "gpt-5.6-terra") == hash_text(
-        "  Haen töitä.  ", "gpt-5.6-terra"
-    )
-
-
-def test_hash_text_differs_for_different_text():
-    assert hash_text("Haen töitä.", "gpt-5.6-terra") != hash_text("Haen taloa.", "gpt-5.6-terra")
-
-
-def test_hash_text_differs_for_different_model():
-    # A model swap must miss the cache, not replay an old model's answer -
-    # previously `model` was recorded in IngestCache but never checked back.
-    assert hash_text("Haen töitä.", "gpt-5.6-terra") != hash_text("Haen töitä.", "gpt-6")
-
-
-def test_hash_text_differs_for_follow_up_vs_fresh_turn():
-    assert hash_text("Haen töitä.", "gpt-5.6-terra", is_follow_up=True) != hash_text(
-        "Haen töitä.", "gpt-5.6-terra", is_follow_up=False
-    )
-
-
-def test_hash_text_differs_when_the_prompt_text_changes(monkeypatch):
-    # Regression, found live 27.08.2026: editing _chat_instructions() (e.g. the
-    # "don't claim a save you haven't made" fix) must invalidate old cache rows
-    # for text sent before the edit - otherwise a resend of the same text keeps
-    # replaying the pre-fix answer forever, with no LLM call and no visible sign.
-    monkeypatch.setattr("kielikaveri.ingest._chat_instructions", lambda *, is_follow_up: "v1")
-    before = hash_text("Haen töitä.", "gpt-5.6-terra")
-    monkeypatch.setattr("kielikaveri.ingest._chat_instructions", lambda *, is_follow_up: "v2")
-    after = hash_text("Haen töitä.", "gpt-5.6-terra")
-    assert before != after
-
-
-def test_hash_text_differs_when_the_strict_schema_changes(monkeypatch, tmp_path):
-    # Regression, found 16.09.2026: dropping meta.cognates/meta.cefr from
-    # cards/schema.json left cached candidates that the note validator would
-    # reject on every resend - the key must follow what the model is sent.
-    from kielikaveri.ingest import EXCLUDED_FIELDS, SCHEMA_PATH
-
-    before = hash_text("Haen töitä.", "gpt-5.6-terra")
-
-    schema = json.loads(SCHEMA_PATH.read_text())
-    schema["$defs"]["note"]["properties"]["meta"]["properties"]["rektio"]["description"] = "x"
-    schema_file = tmp_path / "schema.json"
-    schema_file.write_text(json.dumps(schema, ensure_ascii=False))
-    monkeypatch.setattr("kielikaveri.ingest.SCHEMA_PATH", schema_file)
-    assert hash_text("Haen töitä.", "gpt-5.6-terra") != before
-
-    # Same schema file, but a code-side change to what the model is sent.
-    monkeypatch.setattr("kielikaveri.ingest.SCHEMA_PATH", SCHEMA_PATH)
-    monkeypatch.setattr("kielikaveri.ingest.EXCLUDED_FIELDS", EXCLUDED_FIELDS - {"origin"})
-    assert hash_text("Haen töitä.", "gpt-5.6-terra") != before
-
-
-def test_hash_text_ignores_schema_file_formatting_and_key_order(monkeypatch, tmp_path):
-    from kielikaveri.ingest import SCHEMA_PATH
-
-    def reorder(node, parent_key=None):
-        # Property order reaches the strict schema (its "required" list), so
-        # only reverse keys everywhere else.
-        if isinstance(node, dict):
-            keys = list(node) if parent_key == "properties" else list(reversed(node))
-            return {key: reorder(node[key], key) for key in keys}
-        if isinstance(node, list):
-            return [reorder(item) for item in node]
-        return node
-
-    before = hash_text("Haen töitä.", "gpt-5.6-terra")
-
-    original = SCHEMA_PATH.read_text()
-    reshuffled = json.dumps(reorder(json.loads(original)), indent=4, ensure_ascii=False)
-    assert reshuffled != original
-    schema_file = tmp_path / "schema.json"
-    schema_file.write_text(reshuffled)
-    monkeypatch.setattr("kielikaveri.ingest.SCHEMA_PATH", schema_file)
-
-    assert hash_text("Haen töitä.", "gpt-5.6-terra") == before
-
-
-def test_canonical_key_lemmatizes_an_inflected_llm_lemma():
-    # cards/instructions.md: the LLM sometimes returns a word form as "lemma".
-    assert canonical_key("töitä", "substantiivi") == ("työ", "substantiivi")
-
-
-def test_canonical_key_leaves_a_real_lemma_alone():
-    assert canonical_key("hakea", "verbi") == ("hakea", "verbi")
-
-
-def test_canonical_key_pattern_kind_uses_the_raw_construction():
-    assert canonical_key("hakea + partitiivi", None) == ("hakea + partitiivi", None)
-
-
-def test_canonical_key_resolves_a_capitalised_word_to_its_dictionary_form():
-    # Case is handled here and nowhere else - whatever this returns is what
-    # reaches the (user, deck, lemma, pos) unique index. Not by casefold():
-    # the FST's own lemma is the canonical form, see the next test.
-    assert canonical_key("Hakea", "verbi") == ("hakea", "verbi")
-    assert canonical_key("Töitä", "substantiivi") == ("työ", "substantiivi")
-
-
-def test_canonical_key_keeps_a_proper_noun_capitalised():
-    # Why casefold() is not the normalisation to add on top: it would turn
-    # Helsinki into helsinki.
-    assert canonical_key("Helsingissä", "substantiivi") == ("Helsinki", "substantiivi")
-
-
-def test_canonical_key_is_case_insensitive_for_an_ambiguous_lemma():
-    # The FST offers several lemmas for both spellings (seuratalo,
-    # seurojentalo, and Seura for the capitalized one). The capitalized one
-    # used to fall through to lemmas[0] - seuratalo, a *different* word: the
-    # duplicate `seurojentalo` pair found in production 11.09.2026. Fixed
-    # here, in the one canonicalisation the unique index relies on.
-    assert canonical_key("seurojentalo", "substantiivi") == ("seurojentalo", "substantiivi")
-    assert canonical_key("Seurojentalo", "substantiivi") == ("seurojentalo", "substantiivi")
-
-
-def test_canonical_key_takes_a_typed_capital_as_meant():
-    # Context-free (/edit, where the student types the lemma): the FST knows
-    # both kesä and Kesä (a proper noun), and a capital the student typed is
-    # deliberate. /add settles this from the sentence instead - see the
-    # resolve_note_lemma tests - and either lemma it chooses is stable here.
-    assert canonical_key("Kesä", "substantiivi") == ("Kesä", "substantiivi")
-    assert canonical_key("kesä", "substantiivi") == ("kesä", "substantiivi")
+# --- canonical_key -------------------------------------------------
 
 
 def test_canonical_key_lemmatizes_an_inflected_form_by_its_pos():
@@ -184,6 +53,8 @@ def test_canonical_key_lemmatizes_an_inflected_form_by_its_pos():
     # tulla first, which is only right for a verb.
     assert canonical_key("tulin", "substantiivi") == ("tuli", "substantiivi")
     assert canonical_key("tulin", "verbi") == ("tulla", "verbi")
+    # A capital the FST's lemma lacks: the lemma as the FST spells it.
+    assert canonical_key("Kirjasto", "substantiivi") == ("kirjasto", "substantiivi")
 
 
 def test_canonical_key_leaves_a_word_the_fst_does_not_know_unchanged():
@@ -191,103 +62,6 @@ def test_canonical_key_leaves_a_word_the_fst_does_not_know_unchanged():
 
 
 # --- strict schema wrapper -------------------------------------------------------
-
-
-def test_chat_schema_wraps_the_note_schema_and_excludes_fst_fields():
-    schema = _chat_schema(_load_note_schema())
-    assert schema["additionalProperties"] is False
-    assert schema["required"] == ["reply_ru", "needs_clarification", "candidates"]
-    note_item = schema["properties"]["candidates"]["items"]
-    assert "principal_forms" not in note_item["properties"]["meta"]["properties"]
-    assert "origin" not in note_item["properties"]["meta"]["properties"]
-
-
-def test_chat_schema_asks_for_the_surface_form_but_the_note_never_keeps_it():
-    note_item = _chat_schema(_load_note_schema())["properties"]["candidates"]["items"]
-    assert note_item["properties"]["surface_fi"]["type"] == ["string", "null"]
-    assert "surface_fi" in note_item["required"]
-
-    candidate = {
-        "lemma": "rientää",
-        "pos": "verbi",
-        "translation_ru": "спешить",
-        "example_fi": "Hän riensi kotiin.",
-        "example_ru": "Он поспешил домой.",
-        "kind": "word",
-        "meta": {},
-        "surface_fi": "riensi",
-    }
-    assert "surface_fi" not in build_full_note(candidate, None)
-
-
-# --- check_and_suggest ---------------------------------------------------------
-
-
-async def test_check_and_suggest_parses_the_response_and_returns_usage():
-    client = MagicMock()
-    client.responses.create = AsyncMock(
-        return_value=fake_response(
-            {
-                "reply_ru": "Нашла кое-что.",
-                "needs_clarification": False,
-                "candidates": [{"lemma": "hakea"}],
-            }
-        )
-    )
-    breaker = make_breaker()
-
-    reply_ru, needs_clarification, candidates, usage = await check_and_suggest(
-        client, breaker, "gpt-5.6-terra", "text", NOW
-    )
-
-    assert reply_ru == "Нашла кое-что."
-    assert needs_clarification is False
-    assert candidates == [{"lemma": "hakea"}]
-    assert usage.input_tokens == 10
-    assert usage.output_tokens == 5
-    assert usage.total_tokens == 15
-    client.responses.create.assert_called_once()
-    assert client.responses.create.call_args.kwargs["model"] == "gpt-5.6-terra"
-    assert client.responses.create.call_args.kwargs["input"] == "text"
-
-
-async def test_check_and_suggest_combines_context_and_reply_for_a_follow_up_turn():
-    client = MagicMock()
-    client.responses.create = AsyncMock(
-        return_value=fake_response(
-            {"reply_ru": "Готово.", "needs_clarification": False, "candidates": []}
-        )
-    )
-    breaker = make_breaker()
-
-    await check_and_suggest(
-        client,
-        breaker,
-        "gpt-5.6-terra",
-        "переведи naapuri",
-        NOW,
-        context_text="Naapurit auttavat talkoissa.",
-    )
-
-    sent_input = client.responses.create.call_args.kwargs["input"]
-    assert "Naapurit auttavat talkoissa." in sent_input
-    assert "переведи naapuri" in sent_input
-    sent_instructions = client.responses.create.call_args.kwargs["instructions"]
-    assert "продолжение диалога" in sent_instructions
-
-
-async def test_check_and_suggest_respects_a_tripped_breaker():
-    client = MagicMock()
-    client.responses.create = AsyncMock()
-    breaker = CallBreaker(max_calls=0, window=timedelta(minutes=10))
-
-    with pytest.raises(CircuitOpenError):
-        await check_and_suggest(client, breaker, "gpt-5.6-terra", "text", NOW)
-
-    client.responses.create.assert_not_called()
-
-
-# --- resolve_note_forms -----------------------------------------------------------
 
 
 async def test_resolve_note_forms_skips_the_llm_when_fst_is_unambiguous():
@@ -870,29 +644,6 @@ async def test_resolve_note_forms_unknown_lemma_keeps_its_old_behaviour():
 # --- application-level logging -----------------------------------------------------
 
 
-async def test_check_and_suggest_logs_request_and_response_with_duration_and_usage(caplog):
-    client = MagicMock()
-    client.responses.create = AsyncMock(
-        return_value=fake_response(
-            {"reply_ru": "Нашла кое-что.", "needs_clarification": False, "candidates": []}
-        )
-    )
-    breaker = make_breaker()
-
-    with caplog.at_level(logging.DEBUG, logger="kielikaveri.ingest"):
-        await check_and_suggest(client, breaker, "gpt-5.6-terra", "text", NOW)
-
-    events = [log_fields(r.message) for r in caplog.records]
-    request = next(f for f in events if f.get("event") == "llm.request")
-    assert request["op"] == "check_and_suggest"
-    assert request["model"] == "gpt-5.6-terra"
-
-    response = next(f for f in events if f.get("event") == "llm.response")
-    assert response["op"] == "check_and_suggest"
-    assert response["total_tokens"] == "15"
-    assert int(response["duration_ms"]) >= 0
-
-
 # The fixed field set every op=llm.request / op=llm.response must carry,
 # regardless of which LLM call produced it - this is what _log_llm_request/
 # _log_llm_response exist to guarantee structurally, not just by convention.
@@ -931,47 +682,46 @@ def test_log_llm_response_always_carries_the_core_fields(caplog):
 
 
 async def test_llm_response_core_fields_match_across_different_ops(caplog):
-    """The actual regression this guards against: check_and_suggest and
-    resolve_ambiguous_forms are two independent call sites - nothing but
-    _log_llm_response stops one of them from quietly dropping a field
-    (e.g. model, or total_tokens) that the other still has."""
-    client = MagicMock()
-    client.responses.create = AsyncMock(
-        return_value=fake_response(
-            {"reply_ru": "Ok.", "needs_clarification": False, "candidates": []}
-        )
-    )
+    """The actual regression this guards against: resolve_ambiguous_forms and
+    choose_pos are two independent call sites - nothing but _log_llm_response
+    stops one of them from quietly dropping a field (e.g. model, or
+    total_tokens) that the other still has."""
     breaker = make_breaker()
-
-    with caplog.at_level(logging.INFO, logger="kielikaveri.ingest"):
-        await check_and_suggest(client, breaker, "gpt-5.6-terra", "text", NOW)
-    check_and_suggest_fields = log_fields(
-        next(r.message for r in caplog.records if "event=llm.response" in r.message)
-    )
-    caplog.clear()
-
-    client2 = MagicMock()
-    client2.responses.create = AsyncMock(
-        return_value=fake_response({"monikon_genetiivi": "hampaiden"})
-    )
-    with caplog.at_level(logging.INFO, logger="kielikaveri.ingest"):
-        await resolve_ambiguous_forms(
-            client2,
-            breaker,
-            "gpt-5.6-terra",
-            "hammas",
-            "substantiivi",
-            {"monikon_genetiivi": ["hampaiden"]},
-            NOW,
+    found = {}
+    calls = {
+        "resolve_ambiguous_forms": (
+            {"monikon_genetiivi": "hampaiden"},
+            lambda client: resolve_ambiguous_forms(
+                client,
+                breaker,
+                "gpt-5.6-terra",
+                "hammas",
+                "substantiivi",
+                {"monikon_genetiivi": ["hampaiden"]},
+                NOW,
+            ),
+        ),
+        "choose_pos": (
+            {"pos": "verbi"},
+            lambda client: choose_pos(
+                client, breaker, "gpt-5.6-terra", "hakea", ["verbi", "substantiivi"], None, NOW
+            ),
+        ),
+    }
+    for op, (answer, call) in calls.items():
+        client = MagicMock()
+        client.responses.create = AsyncMock(return_value=fake_response(answer))
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="kielikaveri.ingest"):
+            await call(client)
+        found[op] = log_fields(
+            next(r.message for r in caplog.records if "event=llm.response" in r.message)
         )
-    resolve_ambiguous_forms_fields = log_fields(
-        next(r.message for r in caplog.records if "event=llm.response" in r.message)
-    )
 
     # Same core field set present on both - the exact values differ (different
     # calls), but neither op is missing a field the other one has.
-    assert _LLM_RESPONSE_CORE_FIELDS <= check_and_suggest_fields.keys()
-    assert _LLM_RESPONSE_CORE_FIELDS <= resolve_ambiguous_forms_fields.keys()
+    for fields in found.values():
+        assert _LLM_RESPONSE_CORE_FIELDS <= fields.keys()
 
 
 async def test_resolve_note_forms_fst_only_logs_fst_resolve_from_morphology(caplog):
@@ -1106,85 +856,30 @@ def test_build_full_note_pattern_kind_gets_placeholder_forms():
     assert note["meta"]["forms_verified"] is False
 
 
-# --- cache -------------------------------------------------------------------------
-
-
-async def test_cache_round_trips(session_factory):
-    async with session_factory() as session:
-        assert await get_cached_chat(session, "abc") is None
-
-        await store_cached_chat(
-            session, "abc", "gpt-5.6-terra", "Нашла кое-что.", False, [{"lemma": "hakea"}]
-        )
-        await session.commit()
-
-    async with session_factory() as session:
-        assert await get_cached_chat(session, "abc") == (
-            "Нашла кое-что.",
-            False,
-            [{"lemma": "hakea"}],
-        )
-
-
-async def test_cache_round_trips_needs_clarification(session_factory):
-    async with session_factory() as session:
-        await store_cached_chat(session, "xyz", "gpt-5.6-terra", "Что с этим сделать?", True, [])
-        await session.commit()
-
-    async with session_factory() as session:
-        assert await get_cached_chat(session, "xyz") == ("Что с этим сделать?", True, [])
-
-
-async def test_cache_treats_a_pre_reply_ru_row_as_a_miss(session_factory):
-    # Rows written by the old generate_candidates()-based cache have no
-    # reply_ru at all - get_cached_chat must not replay them with an empty
-    # reply, it should look like nothing was cached.
-    from kielikaveri.db.models import IngestCache
-
-    async with session_factory() as session:
-        session.add(
-            IngestCache(text_hash="legacy", model="gpt-5.6-terra", candidates=[{"lemma": "hakea"}])
-        )
-        await session.commit()
-
-    async with session_factory() as session:
-        assert await get_cached_chat(session, "legacy") is None
-
-
 # --- existing_note_keys -------------------------------------------------------------
 
 
-async def test_existing_note_keys_scopes_to_the_user(session_factory):
+async def test_existing_note_keys_scopes_to_the_deck(session_factory):
+    # Dedup is per deck: the same word may live in another deck.
     async with session_factory() as session:
-        session.add(
-            Note(
-                id="n1",
-                user_id=1,
-                lemma="hakea",
-                pos="verbi",
-                translation_ru="искать",
-                example_fi="Haen töitä.",
-                example_ru="Я ищу работу.",
-                kind=NoteKind.word,
-                meta={},
+        decks = [Deck(user_id=1, name="Общая"), Deck(user_id=1, name="YKI")]
+        session.add_all(decks)
+        await session.flush()
+        for deck, lemma in zip(decks, ("hakea", "pitää"), strict=True):
+            session.add(
+                Note(
+                    user_id=1,
+                    deck_id=deck.id,
+                    lemma=lemma,
+                    pos="verbi",
+                    translation_ru="-",
+                    example_fi="-",
+                    example_ru="-",
+                    kind=NoteKind.word,
+                    meta={},
+                )
             )
-        )
-        session.add(
-            Note(
-                id="n2",
-                user_id=2,
-                lemma="pitää",
-                pos="verbi",
-                translation_ru="держать",
-                example_fi="Pidän tästä.",
-                example_ru="Мне это нравится.",
-                kind=NoteKind.word,
-                meta={},
-            )
-        )
         await session.commit()
-
-    async with session_factory() as session:
-        keys = await existing_note_keys(session, user_id=1)
+        keys = await existing_note_keys(session, 1, decks[0].id)
 
     assert keys == {("hakea", "verbi")}

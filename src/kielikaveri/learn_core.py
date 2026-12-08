@@ -284,7 +284,7 @@ class CardView:
     example_fi: str
     example_ru: str
     # The note's kind: "word", or "pattern" - a phrase from the reader
-    # ("П9") or a construction from /add.
+    # ("П9") or a construction from the old /add.
     kind: NoteKind = NoteKind.word
     # A reader phrase only: [start, end) of the phrase in example_fi, for
     # highlighting (meta.phrase_span); None for everything else.
@@ -326,7 +326,7 @@ class CardView:
 
 def _phrase_span(note: Note) -> tuple[int, int] | None:
     """meta.phrase_span of a pattern note, if it is a usable [start, end)
-    inside example_fi; None otherwise (a word, an /add construction)."""
+    inside example_fi; None otherwise (a word, an old /add construction)."""
     if note.kind != NoteKind.pattern:
         return None
     span = (note.meta or {}).get("phrase_span")
@@ -353,7 +353,7 @@ class PhraseBreakdown:
 def phrase_breakdown(note: Note) -> PhraseBreakdown:
     """meta.words, meta.note_ru and meta.is_idiom of a reader phrase
     ("П10"), checked: a breakdown entry is kept only with all four string
-    fields; anything else - a word, an /add construction, a phrase saved
+    fields; anything else - a word, an old /add construction, a phrase saved
     before П10 - gives [], "" and None (is_idiom of a pattern without it)."""
     if note.kind != NoteKind.pattern:
         return PhraseBreakdown()

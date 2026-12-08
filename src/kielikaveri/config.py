@@ -41,13 +41,13 @@ class Settings(BaseSettings):
     # breaker sees only one check for all of them - fewer than the bot's 3.
     translate_max_retries: int = 1
     # A 6k-char block comes back as ~6k chars of Finnish - minutes, not the
-    # 60 s an /add reply gets.
+    # 60 s a reply in the chat gets.
     translate_timeout_seconds: float = 300.0
 
     # The reader (word lookup, TTS) has its own breaker too (plan
     # 2026-11-20-kirjakaveri-reader, И6): a learner easily taps 60 words in
-    # 10 minutes at reading pace, and that must not starve /add and TTS in
-    # the bot. 150 in 10 minutes is still faster than anyone reads.
+    # 10 minutes at reading pace, and that must not starve the bot's own
+    # calls. 150 in 10 minutes is still faster than anyone reads.
     reader_breaker_max_calls: int = 150
     reader_breaker_window_minutes: int = 10
     # The total the reader's rate window can't cap (lookup and TTS cache

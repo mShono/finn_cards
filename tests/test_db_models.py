@@ -241,7 +241,7 @@ async def test_a_second_note_with_the_same_key_is_refused(session_factory, note)
 
 
 async def test_is_note_duplicate_error_rejects_an_unrelated_integrity_error(session_factory):
-    # The race handler in bot/add.py must not swallow a NOT NULL miss or a
+    # A save losing the race (cards_save.store_note) must not swallow a NOT NULL miss or a
     # broken FK as "already added".
     async with session_factory() as session:
         session.add(User(id=1))

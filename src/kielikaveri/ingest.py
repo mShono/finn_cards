@@ -1,28 +1,23 @@
-"""Phase 3 (v2, conversational): turn a chat message into a reply plus note
-candidates (plan 3.11, "Текст", revised - a chat instead of a fixed
-one-by-one confirmation list).
+"""The FST's side of saving a card candidate (plan 3.4): its lemma, part of
+speech and forms, with the model only ever picking among what the FST
+offers. Used by cards_save (the reader's ➕, the bot's ➕).
 
-Up to four separate LLM calls, all structured (strict: true) - all but the
-first only fire for a genuine ambiguity the FST can't settle alone:
+Up to three separate LLM calls, all structured (strict: true), each only
+for a genuine ambiguity the FST can't settle alone:
 
-1. check_and_suggest() - reads one chat message (pasted text, or a
-   translation attempt) and returns a conversational Russian reply plus
-   notes shaped like cards/schema.json's note def, minus the fields our own
-   code fills in (id, principal_forms, forms_source, forms_verified,
-   origin). The LLM never touches word forms - see resolve_note_forms().
-2. resolve_note_forms() - plan 3.4: the FST (finn_cards.morphology) is the
+1. resolve_note_forms() - plan 3.4: the FST (finn_cards.morphology) is the
    only thing allowed to produce a word form. When it resolves a form to
    several equally-weighted candidates ("ambiguous"), a second, separate LLM
    call picks the literary one - constrained by an enum built from exactly
    those FST candidates, so the schema itself makes it impossible for the
    model to return anything the FST didn't already generate.
-3. choose_pos() - the same pattern one level up, for the part of speech
+2. choose_pos() - the same pattern one level up, for the part of speech
    itself. The FST says which parts of speech a lemma can have
    (morphology.pos_set_for_lemma); when the LLM's answer isn't one of them
    and there is more than one to choose from ("hakea" is both a verb and a
    noun), only the sentence can decide, so the LLM picks again from an enum
    of exactly the FST's set. See resolve_note_pos().
-4. choose_lemma() - the same pattern for the lemma: when the LLM's lemma
+3. choose_lemma() - the same pattern for the lemma: when the LLM's lemma
    is not itself an FST lemma, the FST lemmatizes the word as the text
    spells it instead; when the text still leaves several (or the lemma is
    both a common word and a proper noun, "Kesä"), the LLM only picks among
@@ -31,7 +26,6 @@ first only fire for a genuine ambiguity the FST can't settle alone:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import re
@@ -39,7 +33,6 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 
 from openai import AsyncOpenAI
 from sqlalchemy import select
@@ -52,43 +45,18 @@ from finn_cards.morphology import (
     lemmatize,
     pos_set_for_lemma,
 )
-from finn_cards.strict_schema import convert_to_strict
-from kielikaveri.db.models import IngestCache, Note
-from kielikaveri.import_cards import SCHEMA_PATH
+from kielikaveri.db.models import Note
 from kielikaveri.llm.breaker import CallBreaker
 
 logger = logging.getLogger(__name__)
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-INSTRUCTIONS_PATH = REPO_ROOT / "cards" / "instructions.md"
-
-# Filled by our own code, never asked of the LLM - see cards/instructions.md's
-# "Strict-схема для LLM" section. `origin` is added here on top of that list:
-# phase 3 ingest is always origin="text" (phase 6's origin="error" is a
-# different entry point), so there's nothing for the LLM to decide. The
-# reader's phrase fields (surface, phrase_span, is_idiom, words, note_ru -
-# reader/phrase.py) are its own too: /add never asks for them.
-EXCLUDED_FIELDS = frozenset(
-    {
-        "id",
-        "principal_forms",
-        "forms_source",
-        "forms_verified",
-        "origin",
-        "surface",
-        "phrase_span",
-        "is_idiom",
-        "words",
-        "note_ru",
-    }
-)
-
-CHAT_SCHEMA_NAME = "kielikaveri_chat_reply"
 FORM_CHOICE_SCHEMA_NAME = "kielikaveri_form_choice"
 POS_CHOICE_SCHEMA_NAME = "kielikaveri_pos_choice"
 LEMMA_CHOICE_SCHEMA_NAME = "kielikaveri_lemma_choice"
 
-# Candidate-only field, see _chat_schema().
+# A candidate's field, never a note's: the word exactly as the text spells
+# it. The FST lemmatizes it when the model's own lemma is made up
+# (resolve_note_lemma); build_full_note() never copies it into the note.
 SURFACE_FIELD = "surface_fi"
 
 
@@ -114,7 +82,7 @@ class ResolvedForms:
 class ResolvedLemma:
     lemma: str
     # False: the FST knows neither the lemma nor the word as the text spells
-    # it - saved anyway, but /add flags it for the student to check.
+    # it - saved anyway, but flagged ⚠️ for the student to check.
     in_dictionary: bool
 
 
@@ -132,154 +100,6 @@ def _llm(client: AsyncOpenAI | None, op: str) -> AsyncOpenAI:
     return client
 
 
-def _load_note_schema() -> dict:
-    return json.loads(SCHEMA_PATH.read_text())
-
-
-def _chat_schema(note_schema: dict) -> dict:
-    note_strict = convert_to_strict(note_schema, "note", exclude=EXCLUDED_FIELDS)
-    # Not a note field, so not in cards/schema.json: the word exactly as the
-    # student's text spells it. The FST lemmatizes it itself when the LLM's
-    # own lemma is made up (resolve_note_lemma). build_full_note() never
-    # copies it into the note.
-    note_strict["properties"][SURFACE_FIELD] = {
-        "type": ["string", "null"],
-        "description": (
-            "kind=word: the word exactly as it is spelled in the student's text, "
-            "unchanged. null for kind=pattern."
-        ),
-    }
-    note_strict["required"].append(SURFACE_FIELD)
-    return {
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["reply_ru", "needs_clarification", "candidates"],
-        "properties": {
-            "reply_ru": {"type": "string"},
-            "needs_clarification": {"type": "boolean"},
-            "candidates": {"type": "array", "items": note_strict},
-        },
-    }
-
-
-def _chat_instructions(*, is_follow_up: bool) -> str:
-    """`is_follow_up=True`: this call carries a student's answer to a clarifying
-    question this same function asked on a previous turn (see build_chat_input()) -
-    the model must act now, not ask a second time.
-    """
-    text = (
-        INSTRUCTIONS_PATH.read_text() + "\n\n---\n\n"
-        "Ты - разговорный ассистент по финскому в Telegram-боте. Один ход - "
-        "одно сообщение ученика. Определи, что перед тобой, и веди себя по "
-        "одному из трёх сценариев:\n\n"
-        "1. **Сообщение уже содержит инструкцию** - свой перевод текста (на "
-        "финский или с финского) на проверку, явная просьба перевести "
-        "конкретное слово/фразу ('как будет...', 'переведи...'), или явная "
-        "просьба добавить конкретные слова в карточки. **Упоминание колоды "
-        "в этой просьбе ('добавь в колоду X', 'в колоду talkoot: ...') - "
-        "не твоя часть работы, это не делает просьбу неясной.** Игнорируй "
-        "название колоды при классификации и при ответе - колоду ученик "
-        "выбирает сам через кнопки уже после этого ответа, ты её не "
-        "выбираешь, не создаёшь и не называешь никогда. Действуй сразу: для "
-        "перевода на проверку - перечисли неточности (что не так и почему) и "
-        "дай исправленный вариант в `reply_ru`; для просьбы перевести - "
-        "переведи именно названное; для просьбы добавить - в `reply_ru` "
-        "напиши только что-то вроде «Добавляю» - никогда не пиши, что слова "
-        "уже сохранены. `needs_clarification: false`. В `candidates` - "
-        "карточки **только** по тем словам/фразам, которые ученик сам назвал "
-        "или перевёл неточно - никогда не добавляй лишнюю лексику из текста "
-        "'на всякий случай', даже если она выше уровня ученика.\n\n"
-        "2. **Голый финский текст или фраза без инструкции** - непонятно, "
-        "что с ним делать. Ничего не переводи и не разбирай. "
-        "`needs_clarification: true`, `candidates: []`, а в `reply_ru` - "
-        "короткий вопрос: пришлёт ли ученик свой перевод этого текста на "
-        "проверку, или сам назовёт слова/фразы, которые перевести или "
-        "добавить в карточки.\n\n"
-        "3. **Обычный вопрос про язык, не про новый текст** - ответь на него "
-        "в `reply_ru`. `needs_clarification: false`, `candidates: []`.\n\n"
-        "**`reply_ru` обязан звучать так, как соответствует твоему же "
-        "`needs_clarification`** - если `true`, `reply_ru` обязан быть "
-        "вопросом (сценарий 2), а не утверждением о действии вроде "
-        "«Добавляю»/«Хорошо»/«Сохранила»; если `false` - `reply_ru` не "
-        "должен звучать как вопрос о том, что делать с уже понятным "
-        "запросом. Проверяй это сама перед ответом - расхождение между "
-        "`needs_clarification` и текстом `reply_ru` вводит ученика в "
-        "заблуждение о том, что реально произошло.\n\n"
-        "Важно для `lemma` и `example_fi` в любом кандидате: только финские "
-        "слова и предложения. Никогда не подставляй английский или русский "
-        "перевод вместо финской леммы (проверяй сам себя - лемма должна быть "
-        "словом финского языка, а не его переводом).\n\n"
-        '`surface_fi` в кандидате `kind: "word"` - это слово ровно так, как '
-        "оно написано у ученика: та же словоформа, то же написание, ничего не "
-        "исправляй и не приводи к лемме (в тексте `riensi` - значит "
-        '`surface_fi: "riensi"`, лемма при этом `rientää`). Если ученик '
-        "назвал слово отдельно, без текста, - это слово и есть `surface_fi`. "
-        'Для `kind: "pattern"` - null.'
-    )
-    if is_follow_up:
-        text += (
-            "\n\n---\n\nЭто продолжение диалога: на предыдущем ходу ты уже "
-            "получила сценарий 2 и спросила, что делать с текстом - входные "
-            "данные ниже содержат исходный текст и ответ ученика на твой "
-            "вопрос. Действуй по этому ответу как по сценарию 1 - "
-            "`needs_clarification` обязан быть false, второй раз "
-            "переспрашивать нельзя."
-        )
-    return text
-
-
-def build_chat_input(text: str, context_text: str | None) -> str:
-    """The literal model input for one turn - also the cache key basis (see
-    hash_text() callers in bot/add.py), so this is the single place that
-    combines a follow-up reply with the original text it answers.
-    """
-    if context_text is None:
-        return text
-    return (
-        f"Исходный текст ученика:\n{context_text}\n\n"
-        f"Ответ ученика на мой вопрос, что с ним сделать:\n{text}"
-    )
-
-
-def _chat_schema_fingerprint() -> str:
-    """sha256 of the strict schema check_and_suggest() actually sends.
-
-    Canonical JSON (sorted keys, no whitespace), so reformatting
-    cards/schema.json alone doesn't invalidate the cache - only a change the
-    model can see does, including one made through EXCLUDED_FIELDS.
-    """
-    canonical = json.dumps(
-        _chat_schema(_load_note_schema()),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def hash_text(text: str, model: str, *, is_follow_up: bool = False) -> str:
-    """Cache key for one chat turn.
-
-    Folds in `model` and the exact instructions text, not just the student's
-    input - a cache keyed on input alone never invalidates when the prompt or
-    model changes (found live 27.08.2026: a prompt fix landed, but resending
-    the same text kept replaying the old, already-fixed answer from cache,
-    because check_and_suggest() was never called again for that text). This
-    also closes the model-mismatch gap noted in the plan for the same reason -
-    `store_cached_chat` already recorded `model`, but nothing compared it back.
-
-    The response schema is folded in for the same reason: a cached candidate
-    shaped by an older schema would otherwise be replayed and then rejected
-    by the note validator on every resend (found 16.09.2026, when
-    meta.cognates/meta.cefr were dropped from cards/schema.json).
-    """
-    composite = (
-        f"{model}\n{_chat_schema_fingerprint()}\n"
-        f"{_chat_instructions(is_follow_up=is_follow_up)}\n{text.strip()}"
-    )
-    return hashlib.sha256(composite.encode("utf-8")).hexdigest()
-
-
 def _usage_from(response) -> TokenUsage:
     return TokenUsage(
         input_tokens=response.usage.input_tokens,
@@ -292,8 +112,8 @@ def _log_llm_request(op: str, model: str, **extra: object) -> None:
     """Every LLM call logs through here, never logger.debug() directly - the
     point is that op/model can't silently go missing at a future call site
     the way two hand-written logger calls eventually would (found while
-    auditing: check_and_suggest and resolve_ambiguous_forms already agreed
-    by coincidence, not by anything enforcing it)."""
+    auditing: two ops already agreed by coincidence, not by anything
+    enforcing it)."""
     suffix = "".join(f" {key}={value}" for key, value in extra.items())
     logger.debug("event=llm.request op=%s model=%s%s", op, model, suffix)
 
@@ -316,83 +136,6 @@ def _log_llm_response(
         usage.total_tokens,
         suffix,
     )
-
-
-async def get_cached_chat(
-    session: AsyncSession, text_hash: str
-) -> tuple[str, bool, list[dict]] | None:
-    cached = await session.get(IngestCache, text_hash)
-    # reply_ru is None for rows written before this field existed (see
-    # models.py) - treat those as a miss rather than replaying an empty reply.
-    if cached is None or cached.reply_ru is None:
-        return None
-    # needs_clarification is None for rows written before that column existed -
-    # those rows always came from a call that acted immediately, never asked
-    # back, so False reproduces their actual behavior.
-    return cached.reply_ru, bool(cached.needs_clarification), cached.candidates
-
-
-async def store_cached_chat(
-    session: AsyncSession,
-    text_hash: str,
-    model: str,
-    reply_ru: str,
-    needs_clarification: bool,
-    candidates: list[dict],
-) -> None:
-    session.add(
-        IngestCache(
-            text_hash=text_hash,
-            model=model,
-            reply_ru=reply_ru,
-            needs_clarification=needs_clarification,
-            candidates=candidates,
-        )
-    )
-
-
-async def check_and_suggest(
-    client: AsyncOpenAI,
-    breaker: CallBreaker,
-    model: str,
-    text: str,
-    now: datetime,
-    context_text: str | None = None,
-) -> tuple[str, bool, list[dict], TokenUsage]:
-    """One chat message in, a reply plus note candidates out. Raises CircuitOpenError via breaker.
-
-    `context_text` is set only for a follow-up turn answering this function's
-    own previous clarifying question - see build_chat_input() and
-    _chat_instructions(is_follow_up=...).
-    """
-    breaker.check(now)
-    _log_llm_request("check_and_suggest", model)
-    start = time.monotonic()
-    response = await client.responses.create(
-        model=model,
-        instructions=_chat_instructions(is_follow_up=context_text is not None),
-        input=build_chat_input(text, context_text),
-        text={
-            "format": {
-                "type": "json_schema",
-                "name": CHAT_SCHEMA_NAME,
-                "schema": _chat_schema(_load_note_schema()),
-                "strict": True,
-            }
-        },
-    )
-    duration_ms = int((time.monotonic() - start) * 1000)
-    payload = json.loads(response.output_text)
-    usage = _usage_from(response)
-    _log_llm_response(
-        "check_and_suggest",
-        model,
-        duration_ms,
-        usage,
-        needs_clarification=payload["needs_clarification"],
-        candidates=len(payload["candidates"]),
-    )
-    return payload["reply_ru"], payload["needs_clarification"], payload["candidates"], usage
 
 
 async def resolve_ambiguous_forms(
@@ -614,17 +357,13 @@ async def resolve_note_forms(
 
     generate_forms()/forms_for_pos() only have a principal-forms table for
     verbi/substantiivi/adjektiivi and raise ValueError on anything else -
-    including pos=None. The LLM's strict schema can still hand us either:
-    note.pos allows all 11 cards/schema.json parts of speech, and the
-    kind=word -> pos required rule lives in schema.json's `allOf`, which
-    strict_schema._make_strict() drops (no strict-mode equivalent), so pos
-    is nullable there regardless of kind. Treat both as "FST has nothing"
-    rather than letting the ValueError crash the /add confirmation handler.
+    including pos=None (note.pos allows all 11 cards/schema.json parts of
+    speech, and a candidate may come without one). Treat both as "FST has
+    nothing" rather than letting the ValueError crash the save.
 
     `client` None: the forms come from the FST alone when it settles them
     (one part of speech, no form with several candidates); a choice the LLM
-    would make raises LLMNeededError instead, nothing decided. /add always
-    passes its client and behaves as it always did.
+    would make raises LLMNeededError instead, nothing decided.
     """
     pos, usage = await resolve_note_pos(client, breaker, model, lemma, pos, context, now)
     try:
@@ -961,7 +700,7 @@ def canonical_key(lemma: str, pos: str | None) -> tuple[str, str | None]:
     the key as-is.
 
     Context-free, for /edit, where the student types the lemma: a capital
-    they typed is taken as meant ("Kesä" stays the proper noun). /add has
+    they typed is taken as meant ("Kesä" stays the proper noun). A ➕ has
     the text's sentence and settles the lemma in resolve_note_lemma()
     instead; whatever lemma it chooses is stable here
     (canonical_key(chosen) keeps `chosen`), being an exact FST lemma.
@@ -975,21 +714,13 @@ def canonical_key(lemma: str, pos: str | None) -> tuple[str, str | None]:
 
 
 async def existing_note_keys(
-    session: AsyncSession, user_id: int, deck_id: str | None = None
+    session: AsyncSession, user_id: int, deck_id: str
 ) -> set[tuple[str, str | None]]:
-    """Dedup universe for one /add batch.
-
-    Scoped to `deck_id` when given (plan: per-deck dedup, requested
-    03.09.2026 - a word already in one deck should still be addable to
-    another; the same word shouldn't live twice in the *same* deck).
-    `deck_id=None` keeps the old global-per-user behaviour for callers that
-    don't yet know which deck (there are none left in bot/add.py, but the
-    parameter is optional rather than required so this isn't a breaking
-    change for any other future caller).
-    """
-    stmt = select(Note.lemma, Note.pos).where(Note.user_id == user_id)
-    if deck_id is not None:
-        stmt = stmt.where(Note.deck_id == deck_id)
+    """The (lemma, pos) keys already in the deck: dedup is per deck (plan,
+    requested 03.09.2026 - a word already in one deck should still be
+    addable to another; the same word shouldn't live twice in the *same*
+    deck)."""
+    stmt = select(Note.lemma, Note.pos).where(Note.user_id == user_id, Note.deck_id == deck_id)
     rows = (await session.execute(stmt)).all()
     return {(lemma, pos) for lemma, pos in rows}
 
@@ -998,8 +729,7 @@ def _drop_nulls(value):
     """Recursively drop dict keys whose value is None.
 
     Strict-mode structured outputs can only express "optional" as a
-    ["type", "null"] union (see strict_schema.py) - every optional field the
-    LLM skipped (pos on a pattern candidate, rektio, puhekieli, ...)
+    ["type", "null"] union - every optional field the LLM skipped (pos on a pattern candidate, rektio, puhekieli, ...)
     comes back explicitly `null` rather than omitted. cards/schema.json
     itself doesn't allow null on most of those fields, only omission, so the
     two need reconciling before the result can validate against it.
@@ -1016,9 +746,9 @@ def build_full_note(
     resolved: ResolvedForms | None,
     origin: str = "text",
 ) -> dict:
-    """Fill in the fields excluded from the LLM's schema (see EXCLUDED_FIELDS).
-    `origin` - "text" for /add and the reader's ➕ of a word, "reader_phrase"
-    for the reader's phrases (reader/phrase.py)."""
+    """Fill in the fields our own code owns: id, the forms (the FST's) and
+    origin - "text" for a word's ➕ (the reader, the bot), "reader_phrase"
+    for a phrase (reader/phrase.py)."""
     candidate = _drop_nulls(candidate)
     meta = candidate.get("meta", {})
     meta["origin"] = origin

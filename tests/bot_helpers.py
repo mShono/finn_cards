@@ -22,16 +22,6 @@ from kielikaveri.bot.main import build_dispatcher
 from kielikaveri.config import Settings
 from kielikaveri.llm.breaker import CallBreaker
 
-WORD_CANDIDATE = {
-    "lemma": "hakea",
-    "pos": "verbi",
-    "translation_ru": "искать",
-    "example_fi": "Haen töitä kaupungista.",
-    "example_ru": "Я ищу работу в городе.",
-    "kind": "word",
-    "meta": {"topics": ["työnhaku"]},
-}
-
 
 def make_settings(**overrides) -> Settings:
     defaults = {

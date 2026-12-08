@@ -217,6 +217,14 @@ async def test_check_shows_the_correction_the_errors_and_words_to_learn():
     assert (plus.label, plus.context) == ("asua", "Asun Helsingissä.")
 
 
+async def test_a_long_answer_fits_one_telegram_message():
+    raw = answer(kind=CHECK, corrected_fi="Talo. " * 600, reply_ru="Хорошо. " * 600)
+
+    text, _pluses = instructions.render(await parsed(raw))
+
+    assert len(text) <= 4096
+
+
 # --- ➕ into "Общая" --------------------------------------------------------------------
 
 

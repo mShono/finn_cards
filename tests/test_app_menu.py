@@ -1,11 +1,11 @@
 """The bot's menu and its ways into the Mini App (plan 2026-11-20-kirjakaveri-
-reader, П5, П6/К3, П8/8.1, П11): the commands menu is /app, /add, /help (/help no longer names /add); the
+reader, П5, П6/К3, П8/8.1, П11): the commands menu is /app and /help; the
 persistent keyboard is «📱 Приложение» alone; /app and 📱 hand out the Mini
 App's inline web_app button, the old entries (/read, /learn, 📚, /decks, 🗂,
 /delete) a button to their own screen, old inline buttons in the chat history
-are answered, an unknown command gets an answer. /add, which stays in the bot
-until Т5, picks and creates decks as before. All routed through bot/main.py's
-real Dispatcher."""
+and the old keyboard's «💬 Добавить» are answered, an unknown command (/add
+since Т5 among them) gets an answer. All routed through bot/main.py's real
+Dispatcher."""
 
 import subprocess
 import sys
@@ -14,11 +14,9 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from aiogram import Bot
-from aiogram.fsm.storage.base import StorageKey
 from aiogram.methods import AnswerCallbackQuery, SendMessage
 from aiogram.types import InlineKeyboardMarkup, MenuButtonCommands, ReplyKeyboardMarkup
 from bot_helpers import (
-    WORD_CANDIDATE,
     RecordingSession,
     make_breaker,
     make_settings,
@@ -27,9 +25,9 @@ from bot_helpers import (
     tg_text_update,
 )
 from conftest import add_users, copy_db
+from reader_helpers import FakeOpenAI
 from sqlalchemy import select
 
-from kielikaveri.bot.add import UNKNOWN_COMMAND_TEXT, WORDS_NOT_SAVED_TEXT, AddStates
 from kielikaveri.bot.handlers import (
     APP_BUTTON,
     APP_BUTTON_TEXT,
@@ -40,19 +38,19 @@ from kielikaveri.bot.handlers import (
     LEARN_ENTRY_TEXT,
     LEARN_MOVED_TEXT,
     MAIN_KEYBOARD,
+    OLD_PICKER_TEXT,
     READER_NOT_CONFIGURED_TEXT,
     SEND_TEXT_HINT,
+    UNKNOWN_COMMAND_TEXT,
     help_,
     with_query_param,
 )
-from kielikaveri.bot.main import BOT_COMMANDS, MENU_TEXTS, PICKER_BREAKERS, set_up_menu
+from kielikaveri.bot.main import BOT_COMMANDS, set_up_menu
 from kielikaveri.db.decks import create_deck
 from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import Deck, Note, NoteKind
-from kielikaveri.ingest import ResolvedForms, TokenUsage
 
 READER_URL = "https://reader.example/"
-PICK_DATA = {"batch_id": "abc123", "candidates": [WORD_CANDIDATE]}
 
 
 @pytest.fixture
@@ -60,20 +58,15 @@ async def routed(db_template, tmp_path, monkeypatch):
     engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     session_factory = make_session_factory(engine)
     await add_users(session_factory, 1)
-
-    # /add's LLM turn and its forms lookup - never a real call
-    check = AsyncMock(return_value=("Нашла слово.", False, [WORD_CANDIDATE], TokenUsage(1, 1, 2)))
-    monkeypatch.setattr("kielikaveri.bot.add.check_and_suggest", check)
-    forms = AsyncMock(return_value=(ResolvedForms({}, "fst", True), None))
-    monkeypatch.setattr("kielikaveri.bot.add.resolve_note_forms", forms)
+    # Any model call fails the test (a menu text taken for an instruction):
+    # never a real one.
+    fake = FakeOpenAI({})
+    for module in ("instructions", "texts"):
+        monkeypatch.setattr(f"kielikaveri.bot.{module}.make_client", lambda *a, **k: fake)
 
     dp = routed_dispatcher()
     telegram = RecordingSession()
     bot = Bot(token="42:TEST", session=telegram)
-    key = StorageKey(bot_id=bot.id, chat_id=1, user_id=1)
-    # The Dispatcher (and its storage) is shared across tests
-    await dp.storage.set_state(key, None)
-    await dp.storage.set_data(key, {})
 
     async def feed(update, reader_url: str) -> list:
         since = len(telegram.sent)
@@ -93,21 +86,12 @@ async def routed(db_template, tmp_path, monkeypatch):
     async def tap(data: str) -> list:
         return await feed(tg_callback_update(len(telegram.sent) + 1, data), READER_URL)
 
-    async def set_state(state, data: dict | None = None) -> None:
-        await dp.storage.set_state(key, state)
-        await dp.storage.set_data(key, data or {})
-
     yield {
         "session_factory": session_factory,
-        "check": check,
+        "openai": fake,
         "send": send,
         "tap": tap,
-        "set_state": set_state,
-        "get_state": lambda: dp.storage.get_state(key),
-        "get_data": lambda: dp.storage.get_data(key),
     }
-    await dp.storage.set_state(key, None)
-    await dp.storage.set_data(key, {})
     await engine.dispose()
 
 
@@ -117,12 +101,6 @@ def web_app_buttons(message: SendMessage) -> list[tuple[str, str]]:
     if not isinstance(markup, InlineKeyboardMarkup):
         return []
     return [(b.text, b.web_app.url) for row in markup.inline_keyboard for b in row if b.web_app]
-
-
-def callback_data(message: SendMessage) -> list[str]:
-    markup = message.reply_markup
-    assert isinstance(markup, InlineKeyboardMarkup)
-    return [b.callback_data for row in markup.inline_keyboard for b in row]
 
 
 async def _notes(session_factory) -> list[tuple[str, str]]:
@@ -135,8 +113,9 @@ async def _notes(session_factory) -> list[tuple[str, str]]:
 # --- the commands menu --------------------------------------------------------------
 
 
-def test_bot_commands_are_app_add_help():
-    assert [c.command for c in BOT_COMMANDS] == ["app", "add", "help"]
+def test_bot_commands_are_app_and_help():
+    # /add left in П11 (Т5)
+    assert [c.command for c in BOT_COMMANDS] == ["app", "help"]
     (app,) = [c for c in BOT_COMMANDS if c.command == "app"]
     assert app.description == "📱 Приложение: тексты, учёба, колоды"
 
@@ -186,13 +165,6 @@ async def test_start_and_help_attach_the_keyboard(routed, text):
     assert sent[0].reply_markup == MAIN_KEYBOARD
 
 
-def test_menu_texts_and_picker_breakers_know_the_app_button():
-    assert {"📱 Приложение", "💬 Добавить", "📚 Учить", "🗂 Колоды"} <= MENU_TEXTS
-    assert {"📱 Приложение", "/app"} <= PICKER_BREAKERS
-    # Browsing the decks still keeps a deck pick
-    assert "🗂 Колоды" not in PICKER_BREAKERS
-
-
 # --- /help --------------------------------------------------------------------------
 
 
@@ -238,7 +210,7 @@ async def test_entries_answer_with_an_inline_web_app_button_to_their_screen(
 
     assert [m.text for m in sent] == [reply]
     assert web_app_buttons(sent[0]) == [button]
-    routed["check"].assert_not_awaited()
+    assert routed["openai"].requests == []
 
 
 # One per handler: a command and its keyboard text share it.
@@ -248,7 +220,7 @@ async def test_entries_without_reader_url_say_not_configured(routed, text):
 
     assert [m.text for m in sent] == [READER_NOT_CONFIGURED_TEXT]
     assert web_app_buttons(sent[0]) == []
-    routed["check"].assert_not_awaited()
+    assert routed["openai"].requests == []
 
 
 @pytest.mark.parametrize(
@@ -290,19 +262,6 @@ def test_with_query_param_keeps_the_rest_of_the_url(url, expected):
     assert with_query_param(url, "screen", "learn") == expected
 
 
-@pytest.mark.parametrize("text, reply", [("/start", "Привет!"), ("📚 Учить", LEARN_ENTRY_TEXT)])
-async def test_start_and_learn_drop_a_state_no_router_knows(routed, text, reply):
-    # A state of a flow since removed: no input state for InputEscapeMiddleware
-    # to drop - the handler clears it itself.
-    await routed["set_state"]("OldStates:waiting", {"queue": ["c1"]})
-
-    sent = await routed["send"](text)
-
-    assert sent[-1].text.startswith(reply)
-    assert await routed["get_state"]() is None
-    assert await routed["get_data"]() == {}
-
-
 async def test_decks_entry_creates_no_deck(routed):
     # The bot's old list created «Общая» - now the reader's GET /api/decks does
     await routed["send"]("🗂 Колоды")
@@ -311,46 +270,11 @@ async def test_decks_entry_creates_no_deck(routed):
         assert (await session.scalars(select(Deck))).all() == []
 
 
-# --- /app during /add's questions (goes with /add in Т5) -----------------------------
-
-
-@pytest.mark.parametrize("text", ["/app", APP_BUTTON_TEXT])
-async def test_app_entry_during_deck_pick_warns_and_drops_the_words(routed, text):
-    await routed["set_state"](AddStates.choosing_deck, PICK_DATA)
-
-    sent = await routed["send"](text)
-
-    assert [m.text for m in sent] == [WORDS_NOT_SAVED_TEXT, APP_ENTRY_TEXT]
-    assert await routed["get_state"]() is None
-    assert await routed["get_data"]() == {}
-
-
-@pytest.mark.parametrize("text", ["/app", APP_BUTTON_TEXT])
-async def test_app_entry_during_new_deck_naming_warns_and_creates_no_deck(routed, text):
-    await routed["set_state"](AddStates.naming_new_deck, PICK_DATA)
-
-    sent = await routed["send"](text)
-
-    assert [m.text for m in sent] == [WORDS_NOT_SAVED_TEXT, APP_ENTRY_TEXT]
-    assert await routed["get_state"]() is None
-    async with routed["session_factory"]() as session:
-        assert (await session.scalars(select(Deck))).all() == []
-
-
-async def test_app_button_during_a_question_drops_it_and_skips_the_llm(routed):
-    await routed["set_state"](AddStates.awaiting_instruction, {"pending_text": "Haen töitä."})
-
-    sent = await routed["send"](APP_BUTTON_TEXT)
-
-    assert [m.text for m in sent] == [APP_ENTRY_TEXT]
-    assert await routed["get_state"]() is None
-    routed["check"].assert_not_awaited()
-
-
 # --- old buttons in the chat history ------------------------------------------------
 
 
-# One per filter (bot/handlers.py: learn:, decks:, noteedit, delnote:).
+# One per filter (bot/handlers.py: learn:, decks:, noteedit, delnote:,
+# /add's picker adddeck: and addnewdeck:).
 @pytest.mark.parametrize(
     "data, answer",
     [
@@ -358,6 +282,8 @@ async def test_app_button_during_a_question_drops_it_and_skips_the_llm(routed):
         ("decks:open:d1:0", DECKS_MOVED_TEXT),
         ("noteeditfield:n1:lemma", DECKS_MOVED_TEXT),
         ("delnote:n1", DECKS_MOVED_TEXT),
+        ("adddeck:abc123:d1", OLD_PICKER_TEXT),
+        ("addnewdeck:abc123", OLD_PICKER_TEXT),
     ],
 )
 async def test_old_button_is_answered_without_a_message(routed, data, answer):
@@ -393,10 +319,9 @@ async def test_old_delete_button_deletes_nothing(routed):
 # --- unknown commands ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("text", ["/foo", "/foo bar", "/cancel", "/Learn"])
+@pytest.mark.parametrize("text", ["/foo", "/foo bar", "/cancel", "/Learn", "/add", "/add hakea"])
 async def test_unknown_command_gets_an_answer(routed, text):
     assert [m.text for m in await routed["send"](text)] == [UNKNOWN_COMMAND_TEXT]
-    routed["check"].assert_not_awaited()
 
 
 @pytest.mark.parametrize("text", ["/help", "/decks"])
@@ -407,66 +332,10 @@ async def test_known_commands_are_not_unknown(routed, text):
     assert UNKNOWN_COMMAND_TEXT not in replies
 
 
-# --- /add still picks and creates decks ---------------------------------------------
-
-
-async def _two_decks(session_factory) -> str:
-    """«Общая» and «Книга»; returns «Книга»'s id."""
-    async with session_factory() as session:
-        await create_deck(session, 1, "Общая")
-        book = await create_deck(session, 1, "Книга")
-        await session.commit()
-        return book.id
+# --- the old keyboard's 💬 Добавить --------------------------------------------
 
 
 async def test_old_add_button_hints(routed):
     sent = await routed["send"]("💬 Добавить")
 
     assert [m.text for m in sent] == [SEND_TEXT_HINT]
-
-
-async def test_add_saves_into_the_picked_deck(routed):
-    book_id = await _two_decks(routed["session_factory"])
-
-    picker = (await routed["send"]("/add hakea"))[-1]
-    assert picker.text == "В какую колоду добавить?"
-    (pick,) = [d for d in callback_data(picker) if d.endswith(f":{book_id}")]
-    assert pick.startswith("adddeck:")
-
-    sent = await routed["tap"](pick)
-
-    assert any(isinstance(m, AnswerCallbackQuery) for m in sent)
-    routed["check"].assert_awaited_once()
-    assert await _notes(routed["session_factory"]) == [("hakea", "Книга")]
-    assert await routed["get_state"]() is None
-
-
-async def test_add_new_deck_creates_it_and_saves_the_words(routed):
-    await _two_decks(routed["session_factory"])
-    picker = (await routed["send"]("/add hakea"))[-1]
-    (new_deck,) = [d for d in callback_data(picker) if d.startswith("addnewdeck:")]
-
-    await routed["tap"](new_deck)
-    assert await routed["get_state"]() == AddStates.naming_new_deck.state
-
-    replies = await routed["send"]("Из книги")
-
-    assert replies[0].text == "Колода «Из книги» создана."
-    # The name went to the deck, not to the LLM
-    routed["check"].assert_awaited_once()
-    assert await _notes(routed["session_factory"]) == [("hakea", "Из книги")]
-    assert await routed["get_state"]() is None
-
-
-@pytest.mark.parametrize("text", ["/help", "🗂 Колоды", "/decks"])
-async def test_browsing_during_deck_pick_keeps_the_pick_working(routed, text):
-    book_id = await _two_decks(routed["session_factory"])
-    picker = (await routed["send"]("/add hakea"))[-1]
-
-    sent = await routed["send"](text)
-
-    assert WORDS_NOT_SAVED_TEXT not in [m.text for m in sent]
-    (pick,) = [d for d in callback_data(picker) if d.endswith(f":{book_id}")]
-    await routed["tap"](pick)
-
-    assert await _notes(routed["session_factory"]) == [("hakea", "Книга")]

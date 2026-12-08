@@ -226,6 +226,20 @@ async def test_the_breaker_is_a_failure_with_its_reason(session_factory, deck_id
     assert isinstance(outcome.error, CircuitOpenError)
 
 
+async def test_the_breaker_while_settling_the_lemma_is_a_failure(monkeypatch):
+    # Step 1 too: a tripped breaker never reaches the save as an exception.
+    async def tripped(*args, **kwargs):
+        raise CircuitOpenError("stop")
+
+    monkeypatch.setattr(cards_save, "resolve_note_lemma", tripped)
+
+    outcome = await settle_lemma(
+        NoOpenAI(), breaker(), MODEL, dict(CANDIDATE), DedupState(set()), NOW
+    )
+
+    assert (outcome.status, outcome.reason) == (SaveStatus.failed, REASON_BREAKER)
+
+
 async def test_openai_failure_is_a_failure_with_its_reason(session_factory, deck_id):
     async def broken(*args, **kwargs):
         raise openai.APIConnectionError(request=SimpleNamespace())

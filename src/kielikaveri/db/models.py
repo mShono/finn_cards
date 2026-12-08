@@ -14,7 +14,6 @@ from datetime import UTC, datetime
 
 from sqlalchemy import (
     JSON,
-    Boolean,
     Enum,
     ForeignKey,
     Index,
@@ -114,7 +113,7 @@ class Deck(Base):
     """A user-named grouping of notes (plan: "колоды", chosen deliberately
     manual - the learner decides what goes where, not an automatic
     new-vs-mature split). Purely organizational: it narrows learning's queue
-    and /add's save target, it does not change FSRS scheduling itself.
+    and a ➕'s save target, it does not change FSRS scheduling itself.
     """
 
     __tablename__ = "decks"
@@ -181,8 +180,8 @@ class Note(Base):
     deck: Mapped[Deck | None] = relationship(back_populates="notes")
 
     # One note per (user, deck, lemma, pos) - the DB's own copy of the dedup
-    # contract /add enforces in Python (ingest.existing_note_keys), so two
-    # concurrent /add turns that both pass the pre-insert lookup can't both
+    # contract cards_save enforces in Python (ingest.existing_note_keys), so
+    # two concurrent saves that both pass the pre-insert lookup can't both
     # land. Deck-scoped on purpose: the same word in a different deck is
     # allowed (requested 03.09.2026, see existing_note_keys).
     #
@@ -261,30 +260,6 @@ class Card(Base):
     # hot path - once per user in graduation.cards_by_note (joined to notes)
     # and once per rating in learn_core.record_review's ensure_card_types.
     __table_args__ = (Index("ix_cards_note_id", "note_id"),)
-
-
-class IngestCache(Base):
-    """Cached /add candidate-generation result, keyed by the input text's hash.
-
-    Saves a re-paid LLM call if the same text comes through /add twice - a
-    crashed confirmation flow, a resent paragraph - see plan 3.8/3.11.
-    """
-
-    __tablename__ = "ingest_cache"
-
-    text_hash: Mapped[str] = mapped_column(String, primary_key=True)
-    model: Mapped[str] = mapped_column(String)
-    candidates: Mapped[list] = mapped_column(JSON)
-    # Chat reply text (plan 3.11 v2: conversational /add) - nullable because
-    # rows written before this column existed have none; get_cached_chat()
-    # treats those as a cache miss rather than crashing or returning empty text.
-    reply_ru: Mapped[str | None] = mapped_column(String, nullable=True)
-    # Whether reply_ru is a clarifying question rather than a finished answer
-    # (plan: /add redesign). Nullable for rows written before this column
-    # existed - get_cached_chat() reads NULL as False, matching those rows'
-    # actual behavior (they always acted immediately, never asked back).
-    needs_clarification: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=lambda: datetime.now(UTC))
 
 
 class LookupCache(Base):
