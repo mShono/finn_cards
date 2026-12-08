@@ -95,10 +95,6 @@ def test_failure_reason_reads_the_new_strings(exc, reason):
     assert failure_reason(_error_text(exc)) == reason
 
 
-def test_json_error_prefix_kept():
-    assert _error_text(_json_error()).startswith("JSONDecodeError:")
-
-
 # --- the data migration ---
 
 

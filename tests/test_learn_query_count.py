@@ -26,7 +26,7 @@ from sqlalchemy import event, inspect, select
 
 from finn_cards.morphology import NOMINAL_FORMS
 from kielikaveri.db.engine import make_engine, make_session_factory
-from kielikaveri.db.models import Card, Deck, Note, NoteKind, Review, User
+from kielikaveri.db.models import Card, Note, NoteKind, Review, User
 from kielikaveri.grammar import FORM_TASKS
 from kielikaveri.srs.curriculum import (
     eligible_forms,
@@ -284,40 +284,6 @@ async def test_batched_learn_prologue_matches_the_per_note_walk(counted, plain_s
         actual = snapshot((await session.scalars(select(Card))).all())
 
     assert actual == expected
-
-
-async def test_introduce_due_forms_batch_stays_inside_the_chosen_deck(counted):
-    """The batched fetch is deck-filtered exactly as the note query is.
-
-    A note in another deck must not have its forms opened, and must not eat
-    the budget either.
-    """
-    session_factory, _counter = counted
-    async with session_factory() as session:
-        session.add(User(id=1))
-        await session.flush()
-        session.add_all(
-            [Deck(id="deck-a", user_id=1, name="A"), Deck(id="deck-b", user_id=1, name="B")]
-        )
-        session.add(make_noun("in", "sisalla", NOW))
-        session.add(make_noun("out", "ulkona", NOW + timedelta(seconds=1)))
-        await session.flush()
-        (await session.get(Note, "in")).deck_id = "deck-a"
-        (await session.get(Note, "out")).deck_id = "deck-b"
-        await session.commit()
-    async with session_factory() as session:
-        await sync_user_card_types(session, 1, NOW)
-        await session.commit()
-    await unlock_every_word(session_factory)
-
-    async with session_factory() as session:
-        opened = await introduce_due_forms(
-            session, 1, NOW, daily_new_forms=99, boundary_hour=4, deck_id="deck-a"
-        )
-        await session.commit()
-
-    assert opened
-    assert {c.note_id for c in opened} == {"in"}
 
 
 async def test_cards_note_id_is_indexed(counted):

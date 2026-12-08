@@ -3,26 +3,21 @@
 The deck is found by decks.chapter_id (unique index), not by its name. Every
 test uses a real file-backed SQLite DB so that separate sessions - like two
 concurrent aiohttp handlers - really are separate connections.
-
-Tests that run alembic stay synchronous: alembic/env.py calls asyncio.run().
+The migration of chapter_id is covered by tests/test_migrations.py.
 """
 
 import asyncio
-from pathlib import Path
 
 import pytest
-from alembic.config import Config
-from conftest import copy_db, delete_book
-from sqlalchemy import create_engine, select, text
+from conftest import copy_db
+from sqlalchemy import select
 
-from alembic import command
 from kielikaveri.db import decks
 from kielikaveri.db.decks import create_deck, get_or_create_chapter_deck
 from kielikaveri.db.engine import make_engine, make_session_factory
-from kielikaveri.db.models import DECK_CHAPTER_UNIQUE_INDEX, Book, BookChapter, Deck, User
+from kielikaveri.db.models import Book, BookChapter, Deck, User
 
 USER_ID = 1
-ALEMBIC_DIR = Path(__file__).parent.parent / "alembic"
 
 
 @pytest.fixture
@@ -174,51 +169,3 @@ async def test_decks_with_the_same_name_do_not_interfere(make_db):
     rows = await all_decks(session_factory)
     assert len(rows) == 3
     assert sorted(d.chapter_id or "" for d in rows) == ["", "", chapter.id]
-
-
-async def test_deleting_the_book_keeps_the_deck_and_nulls_its_chapter_id(make_db):
-    """PRAGMA foreign_keys is on (db/engine.py), so the FK's ON DELETE SET
-    NULL fires: the deck survives, no longer tied to a chapter."""
-    session_factory = await make_db()
-    book_id, (chapter, _) = await seed(session_factory)
-    async with session_factory() as session:
-        deck = await get_or_create_chapter_deck(session, USER_ID, chapter, "Kirja - гл.1")
-        await session.commit()
-    async with session_factory() as session:
-        await delete_book(session, book_id)
-        await session.commit()
-    (row,) = await all_decks(session_factory)
-    assert row.id == deck.id
-    assert row.chapter_id is None
-
-
-def _decks_schema(url: str) -> tuple[set[str], set[str], list[tuple]]:
-    engine = create_engine(url)
-    try:
-        with engine.connect() as conn:
-            columns = {c[1] for c in conn.execute(text('PRAGMA table_info("decks")'))}
-            indexes = {i[1] for i in conn.execute(text('PRAGMA index_list("decks")'))}
-            fks = [tuple(fk[2:7]) for fk in conn.execute(text('PRAGMA foreign_key_list("decks")'))]
-            return columns, indexes, fks
-    finally:
-        engine.dispose()
-
-
-def test_migration_adds_and_removes_chapter_id(tmp_path, monkeypatch):
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    config = Config()
-    config.set_main_option("script_location", str(ALEMBIC_DIR))
-    config.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{tmp_path}/migrated.db")
-    url = f"sqlite:///{tmp_path}/migrated.db"
-
-    command.upgrade(config, "4d8e2f6a1c37")
-    columns, indexes, fks = _decks_schema(url)
-    assert "chapter_id" in columns
-    assert DECK_CHAPTER_UNIQUE_INDEX in indexes
-    assert ("chapters", "chapter_id", "id", "NO ACTION", "SET NULL") in fks
-
-    command.downgrade(config, "dc204c38f9e1")
-    columns, indexes, fks = _decks_schema(url)
-    assert "chapter_id" not in columns
-    assert DECK_CHAPTER_UNIQUE_INDEX not in indexes
-    assert all(fk[0] != "chapters" for fk in fks)

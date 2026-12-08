@@ -30,7 +30,6 @@ from kielikaveri.bot.books import BUSY_TEXT, NOT_TXT_TEXT, send_chapter_event
 from kielikaveri.db.books import (
     chapter_by_number,
     claim_next,
-    detect_lang,
     mark_opened,
     queue_chapter,
     reset_interrupted,
@@ -66,11 +65,6 @@ async def _chapter(session_factory, book_id, number) -> BookChapter:
 
 
 # --- db/books.py -----------------------------------------------------------------
-
-
-def test_detect_lang():
-    assert detect_lang(BOOK_TEXT) == "ru"
-    assert detect_lang("He left the house early.") == "en"
 
 
 async def test_store_book_keeps_chapters_pending_and_aligned(session_factory):
@@ -248,30 +242,27 @@ async def test_later_chapter_reuses_the_stored_guide(session_factory):
     assert (await _chapter(session_factory, book_id, 2)).fi_paragraphs == ["Talo."]
 
 
-async def test_refusal_fails_the_chapter_with_its_kind(session_factory):
+@pytest.mark.parametrize(
+    ("answers", "error"),
+    [
+        ((GUIDE, response(text="")), "RefusedError:"),
+        # Not one of the pipeline's own errors: still the chapter's, not the loop's.
+        ((response(text="not json"),), "JSONDecodeError:"),
+    ],
+    ids=["refusal", "unexpected-error"],
+)
+async def test_a_failing_chapter_is_failed_with_its_kind(session_factory, answers, error):
     book_id = await _stored(session_factory)
     chapter_id = await _claimed(session_factory, book_id, 1)
-    translator, _, notify = make_translator(session_factory, GUIDE, response(text=""))
+    translator, _, notify = make_translator(session_factory, *answers)
 
     await translator.translate_one(chapter_id)
 
     chapter = await _chapter(session_factory, book_id, 1)
     assert chapter.status is ChapterStatus.failed
-    assert chapter.error.startswith("RefusedError:")
+    assert chapter.error.startswith(error)
     assert chapter.fi_paragraphs is None
     assert notify.await_args.args[0].status is ChapterStatus.failed
-
-
-async def test_unexpected_error_fails_the_chapter_instead_of_the_loop(session_factory):
-    book_id = await _stored(session_factory)
-    chapter_id = await _claimed(session_factory, book_id, 1)
-    translator, _, _ = make_translator(session_factory, response(text="not json"))
-
-    await translator.translate_one(chapter_id)
-
-    chapter = await _chapter(session_factory, book_id, 1)
-    assert chapter.status is ChapterStatus.failed
-    assert chapter.error.startswith("JSONDecodeError:")
 
 
 async def test_book_text_stays_out_of_worker_logs(session_factory, caplog):

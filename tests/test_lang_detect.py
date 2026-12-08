@@ -7,6 +7,7 @@ English-led mix ~0.56, English 0.1-0.45, Swedish/German/Estonian ~0.2."""
 
 import pytest
 
+from kielikaveri.db.books import detect_lang
 from kielikaveri.lang_detect import (
     FINNISH_SHARE,
     file_lang,
@@ -128,3 +129,9 @@ def test_file_lang():
     assert file_lang(english) == "en"
     # A Finnish file with a Russian quote stays Finnish: the majority decides.
     assert file_lang(finnish + "«Привет»") == "fi"
+
+
+def test_a_books_source_language_is_russian_or_english():
+    """db.books.detect_lang: the translator's two source languages, by script."""
+    assert detect_lang("Он ушёл из дома рано утром.") == "ru"
+    assert detect_lang("He left the house early.") == "en"

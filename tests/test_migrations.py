@@ -23,6 +23,7 @@ asyncio.run(), which fails inside an already running event loop (async test).
 
 import re
 import warnings
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -31,9 +32,31 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
 
 from alembic import command
-from kielikaveri.db.models import Base
+from kielikaveri.db.folders import BOOKS_NAME
+from kielikaveri.db.models import (
+    BOOK_KIND,
+    TEXT_KIND,
+    Base,
+    Book,
+    BookChapter,
+    Card,
+    CardState,
+    CardStatus,
+    CardType,
+    ChapterStatus,
+    Deck,
+    Folder,
+    IngestCache,
+    LookupCache,
+    Note,
+    NoteKind,
+    Review,
+    User,
+)
+from kielikaveri.translate.worker import _error_text
 
 ALEMBIC_DIR = Path(__file__).parent.parent / "alembic"
 
@@ -44,22 +67,30 @@ INDEX_SQL = text(
 )
 
 
-@pytest.fixture
-def alembic_config(tmp_path, monkeypatch):
-    # env.py lets DATABASE_URL override the URL - never migrate a real DB here.
-    monkeypatch.delenv("DATABASE_URL", raising=False)
+def _config(path: Path) -> Config:
     # A Config without an ini file: env.py then skips fileConfig(), which would
     # otherwise reset logging for the rest of the test session.
     config = Config()
     config.set_main_option("script_location", str(ALEMBIC_DIR))
-    config.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{tmp_path}/migrated.db")
+    config.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{path}")
     return config
 
 
 @pytest.fixture
-def migrated_url(alembic_config, tmp_path):
-    command.upgrade(alembic_config, "head")
-    return f"sqlite:///{tmp_path}/migrated.db"
+def alembic_config(tmp_path, monkeypatch):
+    # env.py lets DATABASE_URL override the URL - never migrate a real DB here.
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    return _config(tmp_path / "migrated.db")
+
+
+@pytest.fixture(scope="module")
+def migrated_url(tmp_path_factory):
+    """One `upgrade head` for the module's read-only checks."""
+    path = tmp_path_factory.mktemp("migrated") / "migrated.db"
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        command.upgrade(_config(path), "head")
+    return f"sqlite:///{path}"
 
 
 def _checks(table_sql):
@@ -160,6 +191,7 @@ def test_migrated_indexes_match_models(migrated_url, tmp_path):
         migrated.dispose()
 
 
+@pytest.mark.slow
 def test_migrations_stairway(alembic_config, tmp_path):
     """Every revision's downgrade() must undo its upgrade() exactly.
 
@@ -303,3 +335,280 @@ def test_migration_puts_books_into_a_folder_and_back_without_losses(alembic_conf
             "book"
         )
     engine.dispose()
+
+
+# --- a round trip on a database with data, as on the server ---------------------
+
+# Back to dc204c38f9e1 (books and chapters, before decks.chapter_id): five
+# downgrades that rebuild decks, chapters and books with batch_alter_table -
+# the tables the rest hang off by foreign key (notes -> decks -> chapters ->
+# books -> folders) - and two data migrations (8e4c1a7f2d90, 5e1b7c3d9a42)
+# that run on real rows on the way up. One step further, dc204c38f9e1's
+# downgrade drops books and chapters outright: the round trip would then
+# only show those rows gone. The older rebuilds (users, notes, cards) are
+# checked by test_migrations_stairway, on an empty database.
+ROUND_TRIP_DOWN_TO = "dc204c38f9e1"
+T0 = datetime(2026, 11, 20, 8, 0, tzinfo=UTC)
+
+
+def _seed(session: Session) -> None:
+    """One of each row the app writes, at head."""
+    session.add_all([User(id=1, created_at=T0), User(id=2, created_at=T0)])
+    session.flush()
+    session.add(Deck(id="d-general", user_id=1, name="Общая", created_at=T0))
+    session.add_all(
+        [
+            Folder(id="f-books", user_id=1, name=BOOKS_NAME, created_at=T0),
+            Folder(id="f-texts", user_id=1, name="Uutiset", created_at=T0),
+        ]
+    )
+    session.flush()
+    session.add_all(
+        [
+            Book(
+                id="b-book",
+                user_id=1,
+                title="Kirja",
+                source_lang="ru",
+                kind=BOOK_KIND,
+                folder_id="f-books",
+                source_hash="h1",
+                front_matter=["Название"],
+                glossary={"Ася": "Asja"},
+                style_notes="kirjakieli",
+                created_at=T0,
+            ),
+            Book(
+                id="b-text",
+                user_id=1,
+                title="Uutinen",
+                source_lang="fi",
+                kind=TEXT_KIND,
+                folder_id="f-texts",
+                source_hash="h2",
+                front_matter=[],
+                created_at=T0,
+            ),
+        ]
+    )
+    session.flush()
+    session.add_all(
+        [
+            BookChapter(
+                id="c-done",
+                book_id="b-book",
+                number=1,
+                part="Часть 1",
+                title="Глава 1",
+                source_paragraphs=["Он ушёл."],
+                fi_paragraphs=["Hän lähti."],
+                fst_flags={"lähti": True},
+                review_issues=[],
+                status=ChapterStatus.done,
+                opened_at=T0,
+                translated_at=T0,
+                calls=3,
+                finished_at=T0,
+            ),
+            BookChapter(
+                id="c-failed",
+                book_id="b-book",
+                number=2,
+                title="Глава 2",
+                source_paragraphs=["Дом."],
+                status=ChapterStatus.failed,
+                # What the worker writes: the data migration leaves it be.
+                error=_error_text(KeyError("Дом.")),
+                calls=1,
+                finished_at=T0,
+            ),
+            BookChapter(
+                id="c-text",
+                book_id="b-text",
+                number=1,
+                title="Uutinen",
+                source_paragraphs=["Talo on vanha."],
+                fi_paragraphs=["Talo on vanha."],
+                status=ChapterStatus.done,
+            ),
+        ]
+    )
+    session.flush()
+    session.add(
+        Deck(id="d-chapter", user_id=1, name="Kirja - гл.1", chapter_id="c-done", created_at=T0)
+    )
+    session.add(
+        LookupCache(key="k1", chapter_id="c-done", model="m", result={"a": 1}, created_at=T0)
+    )
+    session.add(
+        IngestCache(
+            text_hash="t1",
+            model="m",
+            candidates=[{"lemma": "talo"}],
+            reply_ru="Ок.",
+            needs_clarification=False,
+            created_at=T0,
+        )
+    )
+    session.flush()
+    session.add_all(
+        [
+            Note(
+                id="n-word",
+                user_id=1,
+                lemma="talo",
+                pos="substantiivi",
+                translation_ru="дом",
+                example_fi="Talo on vanha.",
+                example_ru="Дом старый.",
+                kind=NoteKind.word,
+                deck_id="d-chapter",
+                meta={
+                    "principal_forms": {"genetiivi": "talon", "partitiivi": "taloa"},
+                    "forms_source": "fst",
+                    "forms_verified": True,
+                    "origin": "text",
+                },
+                created_at=T0,
+            ),
+            Note(
+                id="n-pattern",
+                user_id=1,
+                lemma="hakea + partitiivi",
+                pos=None,
+                translation_ru="искать что-то",
+                example_fi="Haen töitä.",
+                example_ru="Я ищу работу.",
+                kind=NoteKind.pattern,
+                deck_id="d-general",
+                meta={"origin": "text"},
+                created_at=T0,
+            ),
+        ]
+    )
+    session.flush()
+    card = {"note_id": "n-word", "user_id": 1, "due": T0}
+    session.add_all(
+        [
+            Card(
+                id="k-rec",
+                type=CardType.recognition,
+                state=CardState.review,
+                stability=3.5,
+                difficulty=5.1,
+                reps=2,
+                **card,
+            ),
+            Card(id="k-prod", type=CardType.production, reps=1, step=1, **card),
+            Card(
+                id="k-gen",
+                type=CardType.inflection,
+                form="genetiivi",
+                status=CardStatus.introduced,
+                introduced_at=T0,
+                **card,
+            ),
+            Card(
+                id="k-part",
+                type=CardType.inflection,
+                form="partitiivi",
+                status=CardStatus.not_introduced,
+                **card,
+            ),
+            Card(id="k-pat", note_id="n-pattern", user_id=1, type=CardType.recognition, due=T0),
+        ]
+    )
+    session.flush()
+    session.add_all(
+        [
+            Review(id=1, card_id="k-rec", user_id=1, rating=3, reviewed_at=T0),
+            Review(id=2, card_id="k-rec", user_id=1, rating=4, reviewed_at=T0),
+            Review(id=3, card_id="k-prod", user_id=1, rating=1, reviewed_at=T0),
+        ]
+    )
+    session.commit()
+
+
+def _snapshot(url: str) -> dict[str, list[dict]]:
+    """Every row of every table but alembic_version, ordered by primary key."""
+    engine = create_engine(url)
+    try:
+        with engine.connect() as conn:
+            tables = conn.execute(
+                text(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    " AND name NOT LIKE 'sqlite_%' AND name != 'alembic_version'"
+                )
+            ).scalars()
+            snapshot = {}
+            for table in tables:
+                columns = conn.execute(text(f'PRAGMA table_info("{table}")')).all()
+                pk = ", ".join(c[1] for c in sorted(columns, key=lambda c: c[5]) if c[5])
+                rows = conn.execute(text(f'SELECT * FROM "{table}" ORDER BY {pk}')).mappings()
+                snapshot[table] = [dict(row) for row in rows]
+            return snapshot
+    finally:
+        engine.dispose()
+
+
+def _comparable(snapshot: dict[str, list[dict]]) -> dict[str, list]:
+    """Folder ids are new uuids after 5e1b7c3d9a42's upgrade: a book points
+    at its folder by name here, a folder is (user, name, deck)."""
+    names = {f["id"]: f["name"] for f in snapshot["folders"]}
+    return {
+        **snapshot,
+        "books": [{**b, "folder_id": names.get(b["folder_id"])} for b in snapshot["books"]],
+        "folders": sorted((f["user_id"], f["name"], f["deck_id"]) for f in snapshot["folders"]),
+    }
+
+
+def _lost_by_design(snapshot: dict[str, list]) -> dict[str, list]:
+    """What the downgrades to ROUND_TRIP_DOWN_TO drop, as the re-upgrade
+    leaves it: decks.chapter_id (4d8e2f6a1c37) and chapters.calls and
+    finished_at (6b3d9e2f4a17) are NULL, lookup_cache (3f9a6c2e8b15) is
+    empty; of the folders (5e1b7c3d9a42) only "📚 Книги" comes back, one per
+    user with books, holding them - a text is in no folder (the app shows it
+    in "📥 Входящие")."""
+    return {
+        **snapshot,
+        "decks": [{**d, "chapter_id": None} for d in snapshot["decks"]],
+        "chapters": [{**c, "calls": None, "finished_at": None} for c in snapshot["chapters"]],
+        "lookup_cache": [],
+        "books": [
+            {**b, "folder_id": BOOKS_NAME if b["kind"] == BOOK_KIND else None}
+            for b in snapshot["books"]
+        ],
+        "folders": sorted(
+            {(b["user_id"], BOOKS_NAME, None) for b in snapshot["books"] if b["kind"] == BOOK_KIND}
+        ),
+    }
+
+
+@pytest.mark.slow
+def test_a_round_trip_with_data_keeps_every_row(alembic_config, tmp_path):
+    """head -> ROUND_TRIP_DOWN_TO -> head on a database with one of each row
+    the app writes: every row survives the batch rebuilds, except what those
+    downgrades drop by design, and no foreign key dangles (env.py migrates
+    with foreign keys off, so a rebuild could leave one)."""
+    url = f"sqlite:///{tmp_path}/migrated.db"
+    command.upgrade(alembic_config, "head")
+    engine = create_engine(url)
+    try:
+        with Session(engine) as session:
+            _seed(session)
+    finally:
+        engine.dispose()
+    before = _snapshot(url)
+    # Guards the guard: every table has rows, so none passes by being empty.
+    assert [table for table, rows in before.items() if not rows] == []
+
+    command.downgrade(alembic_config, ROUND_TRIP_DOWN_TO)
+    command.upgrade(alembic_config, "head")
+
+    assert _comparable(_snapshot(url)) == _lost_by_design(_comparable(before))
+    engine = create_engine(url)
+    try:
+        with engine.connect() as conn:
+            assert conn.execute(text("PRAGMA foreign_key_check")).all() == []
+    finally:
+        engine.dispose()

@@ -111,15 +111,11 @@ async def test_daily_cap_fails_the_chapter_with_its_own_reason(session_factory):
     assert "дневной лимит переводов исчерпан" in bot.send_message.await_args.args[1]
 
 
-def test_bot_client_keeps_three_retries():
-    assert make_client("sk-test", 60.0).max_retries == 3
-
-
-def test_translator_client_takes_fewer_retries():
-    assert make_client("sk-test", 300.0, max_retries=1).max_retries == 1
-
-
-def test_translator_settings_defaults():
+def test_translator_retries_less_than_the_bot_and_has_a_daily_cap():
+    """The bot's client keeps 3 retries; the translator's takes
+    translate_max_retries (1 by default) and is capped at 150 calls a day."""
     settings = Settings(_env_file=None)
     assert settings.translate_daily_max_calls == 150
     assert settings.translate_max_retries == 1
+    assert make_client("sk-test", 60.0).max_retries == 3
+    assert make_client("sk-test", 300.0, max_retries=1).max_retries == 1

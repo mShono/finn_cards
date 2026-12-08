@@ -1,6 +1,7 @@
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from conftest import log_fields
 
 from kielikaveri.tts import TTS_MAX_RETRIES, make_tts_client, synthesize_speech
@@ -14,44 +15,37 @@ def make_client() -> MagicMock:
     return client
 
 
-async def test_synthesize_speech_passes_model_and_text_and_returns_bytes():
+@pytest.mark.parametrize(
+    ("model", "text", "options", "expected"),
+    [
+        ("tts-1", "Haen töitä.", {}, {"speed": 1.0}),
+        ("tts-1", "Haen töitä.", {"speed": 0.8}, {"speed": 0.8}),
+        # instructions and response_format go to OpenAI only when given.
+        (
+            "gpt-4o-mini-tts",
+            "kirja",
+            {"instructions": "Clearly."},
+            {"speed": 1.0, "instructions": "Clearly."},
+        ),
+        (
+            "gpt-4o-mini-tts",
+            "kirja",
+            {"response_format": "pcm"},
+            {"speed": 1.0, "response_format": "pcm"},
+        ),
+    ],
+    ids=["defaults", "speed", "instructions", "response-format"],
+)
+async def test_synthesize_speech_passes_its_parameters_and_returns_bytes(
+    model, text, options, expected
+):
     client = make_client()
 
-    result = await synthesize_speech(client, "tts-1", "Haen töitä.")
+    result = await synthesize_speech(client, model, text, **options)
 
     assert result == b"fake-mp3-bytes"
     client.audio.speech.create.assert_awaited_once_with(
-        model="tts-1", voice="alloy", input="Haen töitä.", speed=1.0
-    )
-
-
-async def test_synthesize_speech_passes_custom_speed():
-    client = make_client()
-
-    await synthesize_speech(client, "tts-1", "Haen töitä.", speed=0.8)
-
-    client.audio.speech.create.assert_awaited_once_with(
-        model="tts-1", voice="alloy", input="Haen töitä.", speed=0.8
-    )
-
-
-async def test_synthesize_speech_passes_instructions_only_when_given():
-    client = make_client()
-
-    await synthesize_speech(client, "gpt-4o-mini-tts", "kirja", instructions="Clearly.")
-
-    client.audio.speech.create.assert_awaited_once_with(
-        model="gpt-4o-mini-tts", voice="alloy", input="kirja", speed=1.0, instructions="Clearly."
-    )
-
-
-async def test_synthesize_speech_asks_for_another_format_only_when_given():
-    client = make_client()
-
-    await synthesize_speech(client, "gpt-4o-mini-tts", "kirja", response_format="pcm")
-
-    client.audio.speech.create.assert_awaited_once_with(
-        model="gpt-4o-mini-tts", voice="alloy", input="kirja", speed=1.0, response_format="pcm"
+        model=model, voice="alloy", input=text, **expected
     )
 
 
