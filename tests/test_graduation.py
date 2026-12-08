@@ -266,3 +266,26 @@ async def test_sync_user_card_types_covers_every_note_for_that_user_only(session
     assert {c.note_id for c in created} == {"note-1", "note-2"}
     cards_3 = await _cards_for(session_factory, "note-3")
     assert cards_3 == {}
+
+
+async def test_a_pattern_gets_no_inflection_cards(session_factory):
+    """A phrase from the reader (or an /add construction) has no forms to quiz:
+    recognition and production only, even with verified forms in its meta."""
+    async with session_factory() as session:
+        session.add(User(id=1))
+        await session.flush()
+        note = make_note(
+            "note-1",
+            1,
+            origin="reader_phrase",
+            forms_verified=True,
+            principal_forms={"preesens_1s": "olen", "genetiivi": "talon"},
+        )
+        note.kind = NoteKind.pattern
+        session.add(note)
+        await session.flush()
+
+        created = await ensure_card_types(session, note, NOW)
+        await session.commit()
+
+    assert [c.type for c in created] == [CardType.recognition, CardType.production]

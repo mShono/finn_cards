@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 import fsrs
 import pytest
 from conftest import copy_db, log_fields
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 
 from finn_cards.morphology import NOMINAL_FORMS
 from kielikaveri.config import Settings
@@ -36,6 +36,7 @@ from kielikaveri.learn_core import (
     prepare_session,
     record_review,
     session_end_text,
+    undo_review,
 )
 from kielikaveri.srs import scheduler as srs_scheduler
 from kielikaveri.srs.scheduler import Rating
@@ -153,6 +154,9 @@ def test_card_view_asks_the_form_the_card_is_scheduled_for():
     assert (view.cue, view.form_answer, view.form_label) == (task.cue, "kauppaan", task.label)
     # The cue asks by context - it must not name the form it tests.
     assert "illatiivi" not in view.cue
+    # The reader's card JSON carries them.
+    body = view.as_json()
+    assert (body["type"], body["cue"], body["form_answer"]) == ("inflection", task.cue, "kauppaan")
 
 
 @pytest.mark.parametrize(
@@ -176,6 +180,93 @@ def test_card_view_falls_back_to_the_lemma_without_a_usable_form(form, meta):
     view = card_view(card, note)
 
     assert (view.cue, view.form_answer, view.form_label) == (None, "hakea", None)
+    # Still an inflection card's JSON: the page shows the lemma on both sides.
+    assert {"cue", "form_answer", "form_label"} <= set(view.as_json())
+
+
+def pattern_note(**meta) -> Note:
+    """A reader phrase (П9/П10): `meta` is what /api/phrase/cards stored."""
+    return Note(
+        id="n",
+        lemma="oon talossa",
+        translation_ru="в доме",
+        example_fi="– Mä oon talossa, hän sanoi.",
+        example_ru="—",
+        kind=NoteKind.pattern,
+        meta=meta,
+    )
+
+
+TALOSSA_WORDS = [
+    {"surface": "oon", "lemma": "olla", "form_ru": "1 л. ед.ч.", "translation_ru": "быть"},
+    {"surface": "talossa", "lemma": "talo", "form_ru": "инессив", "translation_ru": "в доме"},
+]
+
+
+def test_card_view_of_a_phrase_carries_its_span_and_breakdown():
+    note = pattern_note(
+        origin="reader_phrase",
+        phrase_span=[5, 16],
+        words=TALOSSA_WORDS,
+        note_ru="Это о месте.",
+        is_idiom=True,
+    )
+
+    body = card_view(Card(id="c", note_id="n", type=CardType.recognition), note).as_json()
+
+    assert body["kind"] == "pattern"
+    assert body["phrase_span"] == [5, 16]
+    assert body["words"] == TALOSSA_WORDS
+    assert (body["note_ru"], body["is_idiom"]) == ("Это о месте.", True)
+    assert "cue" not in body
+
+
+@pytest.mark.parametrize(
+    ("words", "expected"),
+    [
+        (None, []),
+        ("x", []),
+        ([{"surface": "a"}], []),
+        ([{"surface": "a", "lemma": "b", "form_ru": "c", "translation_ru": 5}], []),
+        (
+            [{"surface": "a", "lemma": "", "form_ru": "c", "translation_ru": "d", "x": 1}, 7],
+            [{"surface": "a", "lemma": "", "form_ru": "c", "translation_ru": "d"}],
+        ),
+    ],
+)
+def test_card_view_checks_the_breakdown(words, expected):
+    """A broken meta.words / note_ru / is_idiom must not reach the card JSON."""
+    meta = {"origin": "reader_phrase", "note_ru": 5, "is_idiom": "yes"}
+    if words is not None:
+        meta["words"] = words
+    body = card_view(Card(id="c", note_id="n", type=CardType.recognition), pattern_note(**meta))
+    body = body.as_json()
+    assert body["words"] == expected
+    assert body["note_ru"] == ""
+    assert body["is_idiom"] is None
+
+
+@pytest.mark.parametrize(
+    "span", [None, [5], [16, 5], [0, 999], ["5", "16"], [True, 16], "5-16", [-1, 3]]
+)
+def test_card_view_drops_an_unusable_phrase_span(span):
+    """The page highlights example_fi[start:end]: a bad span must be None."""
+    note = pattern_note() if span is None else pattern_note(phrase_span=span)
+    body = card_view(Card(id="c", note_id="n", type=CardType.recognition), note).as_json()
+    assert body["kind"] == "pattern"
+    assert body["phrase_span"] is None
+
+
+def test_card_view_of_a_word_has_no_phrase_span():
+    """Span and breakdown are a phrase's only, even if a word's meta has them."""
+    note = make_note()
+    note.meta = {"phrase_span": [0, 3], "words": TALOSSA_WORDS, "note_ru": "x", "is_idiom": True}
+    body = card_view(make_card("c", "note-1", NOW, card_type=CardType.production), note).as_json()
+    assert body["kind"] == "word"
+    assert body["phrase_span"] is None
+    assert body["words"] == []
+    assert body["note_ru"] == ""
+    assert body["is_idiom"] is None
 
 
 # --- prepare_session: the debt ------------------------------------------------------
@@ -695,3 +786,135 @@ async def test_deleted_cards_are_dropped_from_the_head_only(session_factory, cap
         {"event": "learn.skip_deleted", "card_id": "A"},
         {"event": "learn.skip_deleted", "card_id": "C", "source": "reader"},
     ]
+
+
+# --- undo_review: taking the last rating back -----------------------------------------
+
+
+async def raw_srs(session_factory, card_id) -> tuple:
+    """The card's SRS columns exactly as SQLite stores them."""
+    async with session_factory() as session:
+        row = await session.execute(
+            text(
+                "SELECT state, due, stability, difficulty, reps, lapses, step "
+                "FROM cards WHERE id = :id"
+            ),
+            {"id": card_id},
+        )
+        return tuple(row.one())
+
+
+async def rate(session_factory, card_id, rating=Rating.Good):
+    async with session_factory() as session:
+        card = await session.get(Card, card_id)
+        return await record_review(session, card, rating, datetime.now(UTC))
+
+
+async def undo(session_factory, record) -> bool:
+    async with session_factory() as session:
+        return await undo_review(session, record)
+
+
+async def reviews_of(session_factory) -> list[Review]:
+    async with session_factory() as session:
+        return list((await session.scalars(select(Review).order_by(Review.id))).all())
+
+
+async def card_types(session_factory) -> list[str]:
+    async with session_factory() as session:
+        return sorted(t.value for t in (await session.scalars(select(Card.type))).all())
+
+
+async def seed_reviewed_card(session_factory, *, with_production: bool = True) -> None:
+    """card-A with a history, so every SRS column has a value to restore."""
+    card = make_card("card-A", "note-1", NOW - timedelta(days=1), reps=5)
+    card.state = CardState.review
+    card.stability = 4.123456789
+    card.difficulty = 6.5
+    card.lapses = 1
+    cards = [card]
+    if with_production:
+        cards.append(make_card("card-P", "note-1", NOW, card_type=CardType.production))
+    await seed(session_factory, *cards)
+    async with session_factory() as session:
+        session.add(Review(card_id="card-A", user_id=1, rating=3, reviewed_at=NOW))
+        await session.commit()
+
+
+async def test_undo_restores_the_card_and_deletes_its_review(session_factory):
+    await seed_reviewed_card(session_factory)
+    before = await raw_srs(session_factory, "card-A")
+    record = await rate(session_factory, "card-A", Rating.Again)
+    assert await raw_srs(session_factory, "card-A") != before
+
+    assert await undo(session_factory, record) is True
+
+    assert await raw_srs(session_factory, "card-A") == before
+    [old] = await reviews_of(session_factory)
+    assert old.reviewed_at == NOW  # the earlier answer stays
+    # A production card the rating did not open stays.
+    assert await card_types(session_factory) == ["production", "recognition"]
+
+
+async def test_undo_deletes_a_card_that_rating_opened(session_factory):
+    # The note lacks production (deleted, or from before 8.3): the rating
+    # opens it (ensure_card_types), the undo takes it back with the rating.
+    await seed_reviewed_card(session_factory, with_production=False)
+    record = await rate(session_factory, "card-A")
+    assert record.created_card_ids
+    assert await card_types(session_factory) == ["production", "recognition"]
+
+    assert await undo(session_factory, record) is True
+
+    assert await card_types(session_factory) == ["recognition"]
+
+
+async def test_undo_keeps_an_opened_card_that_has_reviews_of_its_own(session_factory):
+    """Its own answers would be lost with it: such a card stays."""
+    await seed_reviewed_card(session_factory, with_production=False)
+    record = await rate(session_factory, "card-A")
+    [production] = record.created_card_ids
+    await rate(session_factory, production)
+
+    assert await undo(session_factory, record) is True
+
+    assert await card_types(session_factory) == ["production", "recognition"]
+
+
+async def test_undo_refuses_a_card_rated_again_elsewhere(session_factory):
+    """Putting the old columns back would erase the newer answer (bot, other tab)."""
+    await seed_reviewed_card(session_factory)
+    record = await rate(session_factory, "card-A", Rating.Again)
+    await rate(session_factory, "card-A")
+    after_second = await raw_srs(session_factory, "card-A")
+
+    assert await undo(session_factory, record) is False
+
+    assert await raw_srs(session_factory, "card-A") == after_second
+    assert len(await reviews_of(session_factory)) == 3
+
+
+async def test_undo_refuses_when_a_newer_review_exists(session_factory):
+    """The same reps but a later `reviews` row: rated again all the same."""
+    await seed_reviewed_card(session_factory)
+    record = await rate(session_factory, "card-A")
+    after = await raw_srs(session_factory, "card-A")
+    async with session_factory() as session:
+        session.add(Review(card_id="card-A", user_id=1, rating=3, reviewed_at=datetime.now(UTC)))
+        await session.commit()
+
+    assert await undo(session_factory, record) is False
+
+    assert await raw_srs(session_factory, "card-A") == after
+    assert len(await reviews_of(session_factory)) == 3
+
+
+async def test_undo_of_a_deleted_card_changes_nothing(session_factory):
+    await seed_reviewed_card(session_factory)
+    record = await rate(session_factory, "card-A")
+    async with session_factory() as session:
+        await session.execute(delete(Review).where(Review.card_id == "card-A"))
+        await session.execute(delete(Card).where(Card.id == "card-A"))
+        await session.commit()
+
+    assert await undo(session_factory, record) is False
