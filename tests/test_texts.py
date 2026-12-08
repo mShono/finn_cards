@@ -4,25 +4,23 @@ in a Finnish text, and the translator's guards against ever touching one.
 The FST is real; OpenAI is a fake answering by schema name."""
 
 # The database fixture comes from test_reader_lookup.
-# ruff: noqa: F811
 
 import asyncio
 import json
 import logging
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from alembic.config import Config
 from bot_helpers import make_breaker, make_settings
+from reader_helpers import FakeOpenAI, build_app
 from sqlalchemy import create_engine, func, inspect, select, update
 from sqlalchemy import text as sql
 from test_reader import OWNER, STRANGER, TOKEN, header
 from test_reader_lookup import (
     make_book,
-    session_factory,  # noqa: F401 - the fixture
 )
 
 from alembic import command
@@ -44,7 +42,7 @@ from kielikaveri.db.models import (
     LookupCache,
     Note,
 )
-from kielikaveri.reader.app import LOOKUP_CLIENT, TTS_CLIENT, make_app
+from kielikaveri.reader.app import LOOKUP_CLIENT, make_app
 from kielikaveri.reader.excerpt import EXCERPT_SCHEMA_NAME
 from kielikaveri.reader.fi_lookup import FI_LOOKUP_SCHEMA_NAME
 from kielikaveri.reader.fi_phrase import FI_PHRASE_SCHEMA_NAME
@@ -127,78 +125,53 @@ PHRASES = {
 SENTENCE_RU["Kalle tuli kotiin myöhään illalla."] = "Калле пришёл домой поздно вечером."
 
 
-def _response(payload: dict):
-    return SimpleNamespace(
-        output_text=json.dumps(payload, ensure_ascii=False),
-        output=[],
-        usage=SimpleNamespace(input_tokens=200, output_tokens=30, total_tokens=230),
-    )
-
-
 def _plain(marked: str) -> str:
     return marked.replace("⟦", "").replace("⟧", "")
 
 
-class FakeOpenAI:
-    """The fi lookup and phrase, the excerpt and the title, by schema name."""
+def _fi_answer(table: dict, key: str):
+    """A fi lookup or phrase answer; sentence_ru too when the schema asks for it."""
 
-    def __init__(self, title: str | Exception = "Жизнь в Хельсинки"):
-        self.title = title
-        self.requests: list[dict] = []
-        self.responses = SimpleNamespace(create=self._create)
-        self.models = SimpleNamespace(retrieve=AsyncMock())
-        self.close = AsyncMock()
+    def answer(p: dict) -> dict:
+        result = dict(table[p[key]])
+        if "sentence_ru" in p["_request"]["text"]["format"]["schema"]["properties"]:
+            result["sentence_ru"] = SENTENCE_RU[_plain(p["sentence_fi"])]
+        return result
 
-    def calls(self, name: str) -> list[dict]:
-        return [r for r in self.requests if r["text"]["format"]["name"] == name]
-
-    async def _create(self, **kwargs):
-        self.requests.append(kwargs)
-        name = kwargs["text"]["format"]["name"]
-        schema = kwargs["text"]["format"]["schema"]
-        if name == TITLE_SCHEMA_NAME:
-            if isinstance(self.title, Exception):
-                raise self.title
-            return _response({"title": self.title})
-        payload = json.loads(kwargs["input"])
-        if name == EXCERPT_SCHEMA_NAME:
-            return _response(
-                {"fragment_fi": payload["sentence_fi"], "fragment_ru": payload["original_ru"]}
-            )
-        sentence = _plain(payload["sentence_fi"])
-        if name == FI_LOOKUP_SCHEMA_NAME:
-            answer = dict(WORDS[payload["word"]])
-        else:
-            assert name == FI_PHRASE_SCHEMA_NAME, name
-            answer = dict(PHRASES[payload["phrase"]])
-        if "sentence_ru" in schema["properties"]:
-            answer["sentence_ru"] = SENTENCE_RU[sentence]
-        return _response(answer)
+    return answer
 
 
-def build_app(session_factory, fake, tmp_path, **overrides):
-    settings = make_settings(
-        bot_token=TOKEN,
-        whitelist_user_ids=str(OWNER),
-        reader_tts_cache_dir=str(tmp_path / "tts"),
-        **overrides,
+def texts_openai(title: str | Exception = "Жизнь в Хельсинки") -> FakeOpenAI:
+    """The fi lookup and phrase, the excerpt and the title, by schema name;
+    `title` is the title's answer, or the error the title call raises."""
+
+    def name_the_text(p: dict) -> dict:
+        if isinstance(title, Exception):
+            raise title
+        return {"title": title}
+
+    return FakeOpenAI(
+        {
+            TITLE_SCHEMA_NAME: name_the_text,
+            EXCERPT_SCHEMA_NAME: lambda p: {
+                "fragment_fi": p["sentence_fi"],
+                "fragment_ru": p["original_ru"],
+            },
+            FI_LOOKUP_SCHEMA_NAME: _fi_answer(WORDS, "word"),
+            FI_PHRASE_SCHEMA_NAME: _fi_answer(PHRASES, "phrase"),
+        },
+        usage=(200, 30),
     )
-    app = make_app(session_factory, settings, MagicMock())
-    app[LOOKUP_CLIENT] = fake
-    tts = MagicMock()
-    tts.close = AsyncMock()
-    app[TTS_CLIENT] = tts
-    return app
 
 
 @pytest.fixture
 def fake():
-    return FakeOpenAI()
+    return texts_openai()
 
 
 @pytest.fixture
 async def client(session_factory, fake, tmp_path):
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         yield client
 
 
@@ -263,7 +236,7 @@ async def test_the_same_text_again_is_a_duplicate(client, fake):
 
 
 async def test_without_openai_the_title_is_the_first_words(session_factory, fake, tmp_path):
-    app = build_app(session_factory, fake, tmp_path, openai_api_key="")
+    app = build_app(session_factory, tmp_path, client=fake, openai_api_key="")
     async with TestClient(TestServer(app)) as client:
         text = (await new_text(client))["text"]
     assert text["title"] == "Hän asuu Helsingissä Hän on opettaja …"
@@ -274,8 +247,8 @@ async def test_without_openai_the_title_is_the_first_words(session_factory, fake
 async def test_a_failed_title_falls_back(session_factory, tmp_path, title, caplog):
     caplog.set_level(logging.DEBUG)
     logging.getLogger("aiosqlite").setLevel(logging.INFO)
-    fake = FakeOpenAI(title=title)
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = texts_openai(title=title)
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         text = (await new_text(client))["text"]
     assert text["title"].startswith("Hän asuu Helsingissä")
     assert "Helsingissä" not in caplog.text
@@ -554,8 +527,8 @@ async def test_reading_someone_elses_text_is_404(client, fake, session_factory):
 
 
 async def test_a_folder_deleted_while_the_title_is_made_is_404(session_factory, tmp_path):
-    fake = FakeOpenAI()
-    app = build_app(session_factory, fake, tmp_path)
+    fake = texts_openai()
+    app = build_app(session_factory, tmp_path, client=fake)
     async with TestClient(TestServer(app)) as client:
         folder = await new_folder(client, "YKI")
         create = fake._create
@@ -575,8 +548,8 @@ async def test_a_folder_deleted_while_the_title_is_made_is_404(session_factory, 
 
 
 async def test_a_text_deleted_during_a_plus_is_404(session_factory, tmp_path):
-    fake = FakeOpenAI()
-    app = build_app(session_factory, fake, tmp_path)
+    fake = texts_openai()
+    app = build_app(session_factory, tmp_path, client=fake)
     async with TestClient(TestServer(app)) as client:
         text = (await new_text(client))["text"]
         create = fake._create
@@ -769,23 +742,23 @@ async def test_a_lemma_not_from_the_fst_shows_its_variants_without_a_warning(cli
 
 async def test_a_book_lookup_is_unchanged(session_factory, tmp_path):
     from test_reader_cards import TALOSSA
-    from test_reader_cards import FakeOpenAI as BookFake
+    from test_reader_cards import cards_openai as BookFake
     from test_reader_lookup import SOURCE
 
     _, chapter_id, _ = await make_book(session_factory)
     fake = BookFake()
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         response = await client.post(
             "/api/lookup", json=word_body(chapter_id, TALOSSA), headers=header()
         )
         assert response.status == 200
         # The original's sentence, not a translation.
         assert (await response.json())["sentence_ru"] == SOURCE[0].split(" Павловка")[0]
-    assert fake.calls(FI_LOOKUP_SCHEMA_NAME) == 0
+    assert fake.calls(FI_LOOKUP_SCHEMA_NAME) == []
 
 
 async def test_without_openai_lookup_is_503_and_creating_works(session_factory, fake, tmp_path):
-    app = build_app(session_factory, fake, tmp_path, openai_api_key="")
+    app = build_app(session_factory, tmp_path, client=fake, openai_api_key="")
     async with TestClient(TestServer(app)) as client:
         chapter_id = (await new_text(client))["text"]["chapters"][0]["id"]
         for path, body in [
@@ -849,10 +822,10 @@ async def test_plus_in_a_text_goes_to_the_folder_deck(client, session_factory):
 
 async def test_plus_in_a_book_still_goes_to_the_chapter_deck(session_factory, tmp_path):
     from test_reader_cards import TALOSSA
-    from test_reader_cards import FakeOpenAI as BookFake
+    from test_reader_cards import cards_openai as BookFake
 
     _, chapter_id, _ = await make_book(session_factory)
-    app = build_app(session_factory, BookFake(), tmp_path)
+    app = build_app(session_factory, tmp_path, client=BookFake())
     async with TestClient(TestServer(app)) as client:
         response = await plus_word(client, chapter_id, TALOSSA)
         assert response.status == 200

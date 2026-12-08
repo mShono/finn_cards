@@ -12,13 +12,13 @@ from pathlib import Path
 
 import pytest
 from alembic.config import Config
-from conftest import delete_book
+from conftest import copy_db, delete_book
 from sqlalchemy import create_engine, select, text
 
 from alembic import command
 from kielikaveri.db import decks
 from kielikaveri.db.decks import create_deck, get_or_create_chapter_deck
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import DECK_CHAPTER_UNIQUE_INDEX, Book, BookChapter, Deck, User
 
 USER_ID = 1
@@ -26,12 +26,11 @@ ALEMBIC_DIR = Path(__file__).parent.parent / "alembic"
 
 
 @pytest.fixture
-async def make_db(tmp_path):
+async def make_db(db_template, tmp_path):
     engines = []
 
     async def _make():
-        engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/chapter_deck.db")
-        await create_all(engine)
+        engine = make_engine(copy_db(db_template, tmp_path / "chapter_deck.db"))
         engines.append(engine)
         return make_session_factory(engine)
 

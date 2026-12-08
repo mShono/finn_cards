@@ -2,9 +2,10 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from conftest import copy_db
 from sqlalchemy import event, select
 
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import Card, CardStatus, CardType, Deck, Note, NoteKind, Review, User
 from kielikaveri.srs.queue import (
     CardCounters,
@@ -21,9 +22,8 @@ HELSINKI = ZoneInfo("Europe/Helsinki")
 
 
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     yield make_session_factory(engine)
     await engine.dispose()
 
@@ -451,11 +451,10 @@ async def test_reviews_and_new_cards_interleave_by_due_order_not_by_group(sessio
     assert queue == ["new-early", "new-word", "review-form", "review-late", "new-late"]
 
 
-async def test_a_zero_new_budget_sends_no_query_for_new_cards(tmp_path):
+async def test_a_zero_new_budget_sends_no_query_for_new_cards(db_template, tmp_path):
     # Counted at the driver: whatever SQL really reaches SQLite. The positive
     # run proves the check can see the new-card query when it does happen.
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     statements: list[str] = []
     event.listen(
         engine.sync_engine,

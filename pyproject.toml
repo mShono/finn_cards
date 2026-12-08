@@ -26,6 +26,11 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# Locally `uv run pytest` skips the slow tests (subprocess imports of the whole
+# bot, alembic stairways, end-to-end scenarios); `uv run pytest -m ""` runs
+# everything, and CI always does.
+markers = ["slow: heavy test, skipped locally by default, always run in CI"]
+addopts = "-m 'not slow'"
 
 [tool.ruff]
 line-length = 100

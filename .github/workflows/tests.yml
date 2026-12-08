@@ -29,8 +29,9 @@ jobs:
           path: .venv/lib/python3.12/site-packages/uralicNLP/models
           key: fst-models-fin-v1
 
+      # -m "" overrides pyproject's addopts: CI runs the slow tests too.
       - name: Run tests
-        run: uv run pytest
+        run: uv run pytest -m ""
 
       - name: Lint with ruff
         run: uv run ruff check .

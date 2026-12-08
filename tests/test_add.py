@@ -22,7 +22,7 @@ from bot_helpers import (
     tg_callback_update,
     tg_text_update,
 )
-from conftest import add_users, log_fields
+from conftest import log_fields
 from sqlalchemy import select
 
 from kielikaveri.bot.add import (
@@ -37,7 +37,6 @@ from kielikaveri.bot.add import (
     chat_message,
 )
 from kielikaveri.db.decks import create_deck, get_or_create_default_deck
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import Deck, IngestCache, Note
 from kielikaveri.ingest import FORM_CHOICE_SCHEMA_NAME, ResolvedForms, TokenUsage
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
@@ -53,17 +52,6 @@ PATTERN_CANDIDATE = {
     "kind": "pattern",
     "meta": {},
 }
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    # The users the tests' rows point at (PRAGMA foreign_keys is on).
-    await add_users(session_factory, 1, 2)
-    yield session_factory
-    await engine.dispose()
 
 
 def make_state() -> FSMContext:

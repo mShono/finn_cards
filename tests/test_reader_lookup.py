@@ -6,20 +6,20 @@ import asyncio
 import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import openai
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from bot_helpers import make_settings
-from conftest import add_users, delete_book
+from conftest import delete_book
+from reader_helpers import FakeOpenAI, build_app, holders, until
 from sqlalchemy import func, select, update
 from test_reader import OWNER, STRANGER, TOKEN, header
 
 from kielikaveri.db.books import chapter_by_number, store_book
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import BookChapter, ChapterStatus, LookupCache
-from kielikaveri.reader.app import LOOKUP_CLIENT, LOOKUP_LOCKS, TTS_CLIENT, make_app
+from kielikaveri.reader.app import LOOKUP_LOCKS, make_app
 from kielikaveri.reader.lookup import (
     LOOKUP_SCHEMA_NAME,
     MARK_CLOSE,
@@ -79,44 +79,12 @@ ANSWERS = {
 }
 
 
-def response(answer: dict | None, text: str | None = None):
-    return SimpleNamespace(
-        output_text=text if text is not None else json.dumps(answer, ensure_ascii=False),
-        output=[],
-        usage=SimpleNamespace(input_tokens=321, output_tokens=45, total_tokens=366),
+def lookup_openai(answers=None, *, error: Exception | None = None) -> FakeOpenAI:
+    """The lookup only, answered by the word it is sent."""
+    answers = answers or ANSWERS
+    return FakeOpenAI(
+        {LOOKUP_SCHEMA_NAME: lambda p: answers[p["word"]]}, error=error, usage=(321, 45)
     )
-
-
-class FakeOpenAI:
-    """client.responses.create answering the lookup by the word it is sent."""
-
-    def __init__(self, answers=None, delay: float = 0.0, error: Exception | None = None):
-        self.answers = answers or ANSWERS
-        self.delay = delay
-        self.error = error
-        self.requests: list[dict] = []
-        self.responses = SimpleNamespace(create=self._create)
-        self.close = AsyncMock()
-
-    async def _create(self, **kwargs):
-        self.requests.append(kwargs)
-        if self.delay:
-            await asyncio.sleep(self.delay)
-        if self.error is not None:
-            raise self.error
-        assert kwargs["text"]["format"]["name"] == LOOKUP_SCHEMA_NAME
-        payload = json.loads(kwargs["input"])
-        return response(self.answers[payload["word"]])
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    await add_users(session_factory, OWNER, STRANGER)
-    yield session_factory
-    await engine.dispose()
 
 
 async def make_book(session_factory, user_id=OWNER, title="Kirja") -> tuple[str, str, str]:
@@ -146,27 +114,12 @@ async def book(session_factory):
 
 @pytest.fixture
 def fake():
-    return FakeOpenAI()
-
-
-def build_app(session_factory, fake, tmp_path, **overrides):
-    settings = make_settings(
-        bot_token=TOKEN,
-        whitelist_user_ids=str(OWNER),
-        reader_tts_cache_dir=str(tmp_path / "tts"),
-        **overrides,
-    )
-    app = make_app(session_factory, settings, MagicMock())
-    app[LOOKUP_CLIENT] = fake
-    tts = MagicMock()
-    tts.close = AsyncMock()
-    app[TTS_CLIENT] = tts
-    return app
+    return lookup_openai()
 
 
 @pytest.fixture
 async def client(session_factory, fake, tmp_path):
-    app = build_app(session_factory, fake, tmp_path)
+    app = build_app(session_factory, tmp_path, client=fake)
     async with TestClient(TestServer(app)) as client:
         yield client
 
@@ -261,8 +214,8 @@ async def test_bad_sentence_numbers_fall_back_to_the_whole_original(
     session_factory, book, tmp_path, named
 ):
     _, chapter_id, _ = book
-    fake = FakeOpenAI({"talossa": {**ANSWERS["talossa"], "source_sentences": named}})
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = lookup_openai({"talossa": {**ANSWERS["talossa"], "source_sentences": named}})
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         answer = await (await post(client, body(chapter_id))).json()
 
     assert answer["sentence_ru"] == SOURCE[0]
@@ -270,8 +223,8 @@ async def test_bad_sentence_numbers_fall_back_to_the_whole_original(
 
 async def test_two_neighbouring_original_sentences_are_joined(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI({"talossa": {**ANSWERS["talossa"], "source_sentences": [1, 0]}})
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = lookup_openai({"talossa": {**ANSWERS["talossa"], "source_sentences": [1, 0]}})
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         answer = await (await post(client, body(chapter_id))).json()
 
     assert answer["sentence_ru"] == SOURCE[0]
@@ -298,9 +251,9 @@ async def test_second_lookup_comes_from_the_cache(client, book, fake, session_fa
 
 async def test_cache_key_has_the_model(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI()
+    fake = lookup_openai()
     for model in ("gpt-a", "gpt-b"):
-        app = build_app(session_factory, fake, tmp_path, openai_text_model=model)
+        app = build_app(session_factory, tmp_path, client=fake, openai_text_model=model)
         async with TestClient(TestServer(app)) as client:
             await post(client, body(chapter_id))
 
@@ -309,12 +262,16 @@ async def test_cache_key_has_the_model(session_factory, book, tmp_path):
 
 async def test_double_tap_makes_one_call(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI(delay=0.2)
-    app = build_app(session_factory, fake, tmp_path)
+    fake = lookup_openai()
+    gate = fake.hold()
+    app = build_app(session_factory, tmp_path, client=fake)
     async with TestClient(TestServer(app)) as client:
-        first, second = await asyncio.gather(
-            post(client, body(chapter_id)), post(client, body(chapter_id))
-        )
+        taps = [asyncio.create_task(post(client, body(chapter_id))) for _ in range(2)]
+        # One tap is at the model, the other waits for the word's lock (or,
+        # were the lock broken, is at the model too).
+        await until(lambda: len(fake.requests) == 2 or holders(app[LOOKUP_LOCKS]) == 2)
+        gate.set()
+        first, second = await asyncio.gather(*taps)
         answers = sorted([(await first.json())["cached"], (await second.json())["cached"]])
 
     assert len(fake.requests) == 1
@@ -336,8 +293,8 @@ async def test_deleting_the_book_deletes_its_cache(client, book, session_factory
 
 async def test_cache_hit_does_not_touch_the_breaker(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI()
-    app = build_app(session_factory, fake, tmp_path, reader_breaker_max_calls=1)
+    fake = lookup_openai()
+    app = build_app(session_factory, tmp_path, client=fake, reader_breaker_max_calls=1)
     async with TestClient(TestServer(app)) as client:
         statuses = [(await post(client, body(chapter_id))).status for _ in range(3)]
 
@@ -427,8 +384,8 @@ async def test_paragraph_without_an_original_is_422(client, book, fake):
 
 async def test_rate_breaker_is_503_rate(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI()
-    app = build_app(session_factory, fake, tmp_path, reader_breaker_max_calls=1)
+    fake = lookup_openai()
+    app = build_app(session_factory, tmp_path, client=fake, reader_breaker_max_calls=1)
     async with TestClient(TestServer(app)) as client:
         ok = await post(client, body(chapter_id, token=TALOSSA))
         tripped = await post(client, body(chapter_id, token=KAUKANA))
@@ -441,8 +398,8 @@ async def test_rate_breaker_is_503_rate(session_factory, book, tmp_path):
 
 async def test_daily_cap_is_503_daily(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI()
-    app = build_app(session_factory, fake, tmp_path, reader_daily_max_calls=1)
+    fake = lookup_openai()
+    app = build_app(session_factory, tmp_path, client=fake, reader_daily_max_calls=1)
     async with TestClient(TestServer(app)) as client:
         ok = await post(client, body(chapter_id, token=TALOSSA))
         tripped = await post(client, body(chapter_id, token=KAUKANA))
@@ -467,8 +424,8 @@ def api_error(message: str) -> openai.APIStatusError:
 )
 async def test_openai_error_is_502(session_factory, book, tmp_path, error):
     _, chapter_id, _ = book
-    fake = FakeOpenAI(error=error)
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = lookup_openai(error=error)
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         r = await post(client, body(chapter_id))
     assert r.status == 502
 
@@ -476,9 +433,9 @@ async def test_openai_error_is_502(session_factory, book, tmp_path, error):
 @pytest.mark.parametrize("text", ["", "   ", "{not json", '{"lemma": "talo"}'])
 async def test_unusable_model_answer_is_502_and_not_cached(session_factory, book, tmp_path, text):
     _, chapter_id, _ = book
-    fake = FakeOpenAI()
-    fake.responses = SimpleNamespace(create=AsyncMock(return_value=response(None, text=text)))
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = lookup_openai()
+    fake.text = text
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         r = await post(client, body(chapter_id))
 
     assert r.status == 502
@@ -538,8 +495,8 @@ def debug_logs(caplog):
 
 async def test_logs_never_carry_book_text(session_factory, book, tmp_path, debug_logs):
     _, chapter_id, _ = book
-    fake = FakeOpenAI()
-    app = build_app(session_factory, fake, tmp_path, reader_daily_max_calls=3)
+    fake = lookup_openai()
+    app = build_app(session_factory, tmp_path, client=fake, reader_daily_max_calls=3)
     async with TestClient(TestServer(app)) as client:
         for token in (TALOSSA, MA, PAVLIVKA, TALOSSA):
             assert (await post(client, body(chapter_id, token=token))).status == 200
@@ -547,7 +504,7 @@ async def test_logs_never_carry_book_text(session_factory, book, tmp_path, debug
         # request (an API error can do that), with its traceback.
         assert (await post(client, body(chapter_id, token=KAUKANA))).status == 503
     fake.error = api_error("Invalid input: 'talossa' in '– Mä oon talossa, hän sanoi.'")
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         assert (await post(client, body(chapter_id, token=KAUKANA))).status == 502
 
     text = debug_logs.text

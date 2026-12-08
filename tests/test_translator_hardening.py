@@ -25,8 +25,7 @@ from test_books import (
 from test_translator_loop import OTHER, OTHER_BOOK_TEXT, flaky_store
 
 from kielikaveri.db.books import queue_chapter
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
-from kielikaveri.db.models import BookChapter, ChapterStatus, User
+from kielikaveri.db.models import BookChapter, ChapterStatus
 from kielikaveri.llm.breaker import BudgetExceededError, CallBreaker
 from kielikaveri.logging_config import setup_logging
 from kielikaveri.translate import fst_check, worker
@@ -34,18 +33,6 @@ from kielikaveri.translate import fst_check, worker
 # A sentence no real book has, so finding it in the log can only mean a leak.
 SECRET = "Лиловый бегемот Евлампий вязал шарф для маяка на краю света."
 FIRST = (GUIDE, translation((0, "Hän meni."), (1, "Talo.")), NO_ISSUES)
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    factory = make_session_factory(engine)
-    async with factory() as session:
-        session.add_all([User(id=1), User(id=2)])
-        await session.commit()
-    yield factory
-    await engine.dispose()
 
 
 @pytest.fixture(autouse=True)

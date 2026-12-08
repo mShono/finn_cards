@@ -21,9 +21,8 @@ from test_reader_learn import (  # noqa: F401 - fixtures among them
     make_client,
     tts,
 )
-from test_reader_lookup import (  # noqa: F401 - fixtures among them
+from test_reader_lookup import (
     make_book,
-    session_factory,
 )
 from test_reader_tts import WAV
 

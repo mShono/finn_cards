@@ -23,7 +23,6 @@ from test_reader import (  # noqa: F401 - pytest fixtures
     OWNER,
     TOKEN,
     client,
-    session_factory,
     translator,
 )
 
@@ -37,7 +36,7 @@ SECRET = "Фиолетовый жираф Аристарх пересчитыв�
 # --- bot: a book over max_book_bytes ----------------------------------------------
 
 
-async def test_too_big_txt_is_refused_without_downloading(session_factory, monkeypatch):  # noqa: F811
+async def test_too_big_txt_is_refused_without_downloading(session_factory, monkeypatch):
     download = AsyncMock(side_effect=lambda *a, **k: io.BytesIO(SECRET.encode()))
     monkeypatch.setattr(Bot, "download", download)
     settings = make_settings(max_book_bytes=1_000_000)
@@ -157,13 +156,13 @@ async def _fail_chapter_with_secret(factory, caplog):
     assert any(r.exc_info for r in caplog.records)
 
 
-async def test_failed_chapter_log_messages_carry_no_book_text(session_factory, caplog):  # noqa: F811
+async def test_failed_chapter_log_messages_carry_no_book_text(session_factory, caplog):
     await _fail_chapter_with_secret(session_factory, caplog)
 
     assert SECRET not in "\n".join(r.getMessage() for r in caplog.records)
 
 
-async def test_failed_chapter_traceback_carries_no_book_text(session_factory, caplog):  # noqa: F811
+async def test_failed_chapter_traceback_carries_no_book_text(session_factory, caplog):
     await _fail_chapter_with_secret(session_factory, caplog)
 
     assert SECRET not in caplog.text

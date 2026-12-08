@@ -6,7 +6,7 @@ import asyncio
 import logging
 
 import pytest
-from conftest import add_users, delete_book
+from conftest import delete_book
 from sqlalchemy.exc import OperationalError
 from test_books import (
     GUIDE,
@@ -22,7 +22,6 @@ from test_books import (
 )
 
 from kielikaveri.db.books import queue_chapter
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import BookChapter, ChapterStatus
 from kielikaveri.translate import fst_check, worker
 
@@ -31,17 +30,6 @@ FIRST = (GUIDE, translation((0, "Hän meni."), (1, "Talo.")), NO_ISSUES)
 OTHER_BOOK_TEXT = f"Toinen\n\n1\n\n{PARAGRAPH}\n\n2\n\n{PARAGRAPH}"
 OTHER = (GUIDE, translation((0, "Talo.")), NO_ISSUES)
 SECRET = "Hän meni."
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    # The users the tests' rows point at (PRAGMA foreign_keys is on).
-    await add_users(session_factory, 1, 2)
-    yield session_factory
-    await engine.dispose()
 
 
 @pytest.fixture(autouse=True)

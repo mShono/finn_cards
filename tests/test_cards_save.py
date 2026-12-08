@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import jsonschema
 import openai
 import pytest
-from conftest import add_users
+from conftest import add_users, copy_db
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
@@ -26,7 +26,7 @@ from kielikaveri.cards_save import (
     store_note,
 )
 from kielikaveri.db.decks import create_deck
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import Card, Note
 from kielikaveri.ingest import SURFACE_FIELD, ResolvedForms
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
@@ -57,9 +57,8 @@ class NoOpenAI:
 
 
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     factory = make_session_factory(engine)
     await add_users(factory, USER)
     yield factory

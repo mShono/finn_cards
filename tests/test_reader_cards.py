@@ -5,22 +5,20 @@ book is test_reader_lookup's made-up one."""
 
 # The database fixture comes from test_reader_lookup; tests naming it as a
 # parameter "redefine" the import for ruff.
-# ruff: noqa: F811
 
 import asyncio
-import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import jsonschema
 import openai
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from bot_helpers import make_settings
 from conftest import log_fields
+from reader_helpers import FakeOpenAI, build_app, holders, until
 from sqlalchemy import func, select
-from test_reader import OWNER, STRANGER, TOKEN, header
+from test_reader import OWNER, STRANGER, header
 from test_reader_lookup import (
     ANSWERS,
     KAUKANA,
@@ -28,11 +26,10 @@ from test_reader_lookup import (
     TALOSSA,
     api_error,
     make_book,
-    session_factory,  # noqa: F401 - the fixture
 )
 
 from kielikaveri.db.models import Card, Deck, Note
-from kielikaveri.reader.app import CARD_LOCKS, LOOKUP_CLIENT, LOOKUP_LOCKS, TTS_CLIENT, make_app
+from kielikaveri.reader.app import CARD_LOCKS, DECK_LOCKS, LOOKUP_LOCKS
 from kielikaveri.reader.excerpt import EXCERPT_SCHEMA_NAME
 from kielikaveri.reader.lookup import LOOKUP_SCHEMA_NAME
 
@@ -44,57 +41,17 @@ EXCERPTS = {
 }
 
 
-def _response(payload: dict | None, text: str | None = None):
-    return SimpleNamespace(
-        output_text=text if text is not None else json.dumps(payload, ensure_ascii=False),
-        output=[],
-        usage=SimpleNamespace(input_tokens=300, output_tokens=40, total_tokens=340),
-    )
-
-
-class FakeOpenAI:
-    """Answers the lookup and the excerpt by the word they are sent; any
+def cards_openai(*, error: Exception | None = None, excerpts=None) -> FakeOpenAI:
+    """The lookup and the excerpt, answered by the word they are sent; any
     other call (the lemma or forms settling) is a test failure here."""
-
-    def __init__(self, delay: float = 0.0, error: Exception | None = None, excerpts=None):
-        self.delay = delay
-        self.error = error
-        self.excerpts = excerpts or EXCERPTS
-        self.requests: list[dict] = []
-        self.responses = SimpleNamespace(create=self._create)
-        self.models = SimpleNamespace(retrieve=AsyncMock())
-        self.close = AsyncMock()
-
-    def calls(self, name: str) -> int:
-        return sum(1 for r in self.requests if r["text"]["format"]["name"] == name)
-
-    async def _create(self, **kwargs):
-        self.requests.append(kwargs)
-        if self.delay:
-            await asyncio.sleep(self.delay)
-        if self.error is not None:
-            raise self.error
-        name = kwargs["text"]["format"]["name"]
-        payload = json.loads(kwargs["input"])
-        if name == LOOKUP_SCHEMA_NAME:
-            return _response(ANSWERS[payload["word"]])
-        assert name == EXCERPT_SCHEMA_NAME, name
-        return _response(self.excerpts[payload["word"]])
-
-
-def build_app(session_factory, fake, tmp_path, **overrides):
-    settings = make_settings(
-        bot_token=TOKEN,
-        whitelist_user_ids=str(OWNER),
-        reader_tts_cache_dir=str(tmp_path / "tts"),
-        **overrides,
+    excerpts = excerpts or EXCERPTS
+    return FakeOpenAI(
+        {
+            LOOKUP_SCHEMA_NAME: lambda p: ANSWERS[p["word"]],
+            EXCERPT_SCHEMA_NAME: lambda p: excerpts[p["word"]],
+        },
+        error=error,
     )
-    app = make_app(session_factory, settings, MagicMock())
-    app[LOOKUP_CLIENT] = fake
-    tts = MagicMock()
-    tts.close = AsyncMock()
-    app[TTS_CLIENT] = tts
-    return app
 
 
 @pytest.fixture
@@ -104,12 +61,12 @@ async def book(session_factory):
 
 @pytest.fixture
 def fake():
-    return FakeOpenAI()
+    return cards_openai()
 
 
 @pytest.fixture
 async def client(session_factory, fake, tmp_path):
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         yield client
 
 
@@ -149,8 +106,8 @@ async def test_plus_saves_the_word_to_the_chapter_deck(client, book, fake, sessi
         assert deck.user_id == OWNER
         # Learning makes the cards (sync_user_card_types), as for /add.
         assert await session.scalar(select(func.count()).select_from(Card)) == 0
-    assert fake.calls(LOOKUP_SCHEMA_NAME) == 1
-    assert fake.calls(EXCERPT_SCHEMA_NAME) == 1
+    assert len(fake.calls(LOOKUP_SCHEMA_NAME)) == 1
+    assert len(fake.calls(EXCERPT_SCHEMA_NAME)) == 1
 
 
 async def test_plus_uses_the_cached_lookup(client, book, fake):
@@ -160,7 +117,7 @@ async def test_plus_uses_the_cached_lookup(client, book, fake):
     r = await plus(client, body(chapter_id))
 
     assert r.status == 200
-    assert fake.calls(LOOKUP_SCHEMA_NAME) == 1
+    assert len(fake.calls(LOOKUP_SCHEMA_NAME)) == 1
 
 
 async def test_the_word_comes_from_the_database_not_the_client(client, book, session_factory):
@@ -184,25 +141,28 @@ async def test_a_second_plus_is_a_duplicate_without_another_call(
     assert await r.json() == {"status": "duplicate", "deck": "Kirja - гл.1"}
     assert len(await all_notes(session_factory)) == 1
     # Neither the lookup (cached) nor the excerpt (a duplicate needs none).
-    assert fake.calls(LOOKUP_SCHEMA_NAME) == 1
-    assert fake.calls(EXCERPT_SCHEMA_NAME) == 1
+    assert len(fake.calls(LOOKUP_SCHEMA_NAME)) == 1
+    assert len(fake.calls(EXCERPT_SCHEMA_NAME)) == 1
 
 
 async def test_double_plus_makes_one_card(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI(delay=0.1)
-    app = build_app(session_factory, fake, tmp_path)
+    fake = cards_openai()
+    gate = fake.hold()
+    app = build_app(session_factory, tmp_path, client=fake)
     async with TestClient(TestServer(app)) as client:
-        first, second = await asyncio.gather(
-            plus(client, body(chapter_id)), plus(client, body(chapter_id))
-        )
+        taps = [asyncio.create_task(plus(client, body(chapter_id))) for _ in range(2)]
+        # One ➕ is at the model, the other waits for the word's card lock.
+        await until(lambda: holders(app[CARD_LOCKS]) == 2)
+        gate.set()
+        first, second = await asyncio.gather(*taps)
         statuses = sorted([(await first.json())["status"], (await second.json())["status"]])
 
     assert statuses == ["duplicate", "saved"]
     assert len(await all_notes(session_factory)) == 1
     async with session_factory() as session:
         assert await session.scalar(select(func.count()).select_from(Deck)) == 1
-    assert fake.calls(LOOKUP_SCHEMA_NAME) == 1
+    assert len(fake.calls(LOOKUP_SCHEMA_NAME)) == 1
     assert len(app[CARD_LOCKS]) == 0
     assert len(app[LOOKUP_LOCKS]) == 0
 
@@ -220,8 +180,8 @@ async def test_puhekieli_gets_the_literary_lemma_and_meta(client, book, session_
 
 async def test_a_bad_excerpt_falls_back_to_the_rule(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI(excerpts={"talossa": {"fragment_fi": "Olen talossa", "fragment_ru": "x"}})
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = cards_openai(excerpts={"talossa": {"fragment_fi": "Olen talossa", "fragment_ru": "x"}})
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         assert (await plus(client, body(chapter_id))).status == 200
 
     [note] = await all_notes(session_factory)
@@ -239,21 +199,24 @@ async def test_deleting_the_chapter_deck_during_a_plus_waits_for_it(
     started, release = asyncio.Event(), asyncio.Event()
 
     class HeldExcerpt(FakeOpenAI):
+        def __init__(self):
+            super().__init__(cards_openai().answers)
+
         async def _create(self, **kwargs):
             if kwargs["text"]["format"]["name"] == EXCERPT_SCHEMA_NAME and not started.is_set():
                 started.set()
                 await release.wait()
             return await super()._create(**kwargs)
 
-    async with TestClient(
-        TestServer(build_app(session_factory, HeldExcerpt(), tmp_path))
-    ) as client:
+    app = build_app(session_factory, tmp_path, client=HeldExcerpt())
+    async with TestClient(TestServer(app)) as client:
         plus_task = asyncio.create_task(plus(client, body(chapter_id)))
         await started.wait()
         async with session_factory() as session:
             deck_id = await session.scalar(select(Deck.id).where(Deck.chapter_id == chapter_id))
         delete_task = asyncio.create_task(client.delete(f"/api/decks/{deck_id}", headers=header()))
-        await asyncio.sleep(0.2)
+        # The delete is in and waits for the deck's lock that ➕ holds.
+        await until(lambda: holders(app[DECK_LOCKS]) == 2)
         assert not delete_task.done()
         release.set()
         saved, deleted = await asyncio.gather(plus_task, delete_task)
@@ -321,9 +284,9 @@ async def test_missing_word_is_422(client, book, fake):
 )
 async def test_the_breaker_is_503(session_factory, book, tmp_path, limit, reason):
     _, chapter_id, _ = book
-    fake = FakeOpenAI()
+    fake = cards_openai()
     # The lookup gets through, the excerpt does not.
-    app = build_app(session_factory, fake, tmp_path, **{limit: 1})
+    app = build_app(session_factory, tmp_path, client=fake, **{limit: 1})
     async with TestClient(TestServer(app)) as client:
         r = await plus(client, body(chapter_id))
         assert r.status == 503
@@ -333,8 +296,8 @@ async def test_the_breaker_is_503(session_factory, book, tmp_path, limit, reason
 
 async def test_openai_error_is_502(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI(error=openai.APIConnectionError(request=SimpleNamespace()))
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = cards_openai(error=openai.APIConnectionError(request=SimpleNamespace()))
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         r = await plus(client, body(chapter_id))
         assert r.status == 502
         assert await r.json() == {"reason": "openai"}
@@ -389,8 +352,8 @@ def debug_logs(caplog):
 
 async def test_logs_never_carry_book_text(session_factory, book, tmp_path, debug_logs, monkeypatch):
     _, chapter_id, _ = book
-    fake = FakeOpenAI()
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = cards_openai()
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         assert (await plus(client, body(chapter_id, token=TALOSSA))).status == 200
         assert (await plus(client, body(chapter_id, token=TALOSSA))).status == 200
         assert (await plus(client, body(chapter_id, token=MA))).status == 200
@@ -411,7 +374,7 @@ async def test_logs_never_carry_book_text(session_factory, book, tmp_path, debug
         assert (await plus(client, body(chapter_id, token=TALOSSA))).status == 500
     # An OpenAI error quoting the request.
     fake.error = api_error("Invalid input: 'kaukana' in 'Pavlivka on kaukana.'")
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         async with session_factory() as session:
             await session.execute(Note.__table__.delete())
             await session.commit()

@@ -9,12 +9,13 @@ the tests hold whether or not the project switches foreign keys on."""
 import threading
 
 import pytest
+from conftest import copy_db
 from sqlalchemy import event, func, select
 from test_books import BOOK_TEXT, routed  # noqa: F401 - pytest fixture
 
 from kielikaveri.bot import books as bot_books
 from kielikaveri.db.books import chapter_by_number, delete_unstarted_book, queue_chapter
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus, Deck, User
 from kielikaveri.translate.chapters import decode_text
 
@@ -28,8 +29,8 @@ EN_BOOK_TEXT = "\n\n".join(
 
 
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/hardening.db")
+async def session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "hardening.db"))
 
     @event.listens_for(engine.sync_engine, "connect")
     def _enable_fks(dbapi_connection, _record):
@@ -37,7 +38,6 @@ async def session_factory(tmp_path):
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 
-    await create_all(engine)
     factory = make_session_factory(engine)
     async with factory() as session:
         session.add_all([User(id=OWNER), User(id=STRANGER)])

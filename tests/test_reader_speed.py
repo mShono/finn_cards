@@ -4,7 +4,6 @@ breakdown in event=reader.lookup, and in_deck. OpenAI is a fake."""
 
 # The database fixture comes from test_reader_lookup; tests naming it as a
 # parameter "redefine" the import for ruff.
-# ruff: noqa: F811
 
 import asyncio
 import logging
@@ -13,16 +12,16 @@ import time
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from conftest import log_fields
+from reader_helpers import build_app
 from sqlalchemy import update
 from test_reader import header
-from test_reader_cards import FakeOpenAI, build_app
+from test_reader_cards import cards_openai
 from test_reader_lookup import (
     KAUKANA,
     MA,
     PAVLIVKA,
     TALOSSA,
     make_book,
-    session_factory,  # noqa: F401 - the fixture
 )
 
 from kielikaveri.db.models import BookChapter, ChapterStatus
@@ -45,7 +44,7 @@ async def book(session_factory):
 
 @pytest.fixture
 def fake():
-    return FakeOpenAI()
+    return cards_openai()
 
 
 @pytest.fixture
@@ -55,7 +54,7 @@ def clock():
 
 @pytest.fixture
 async def app(session_factory, fake, tmp_path, clock):
-    app = build_app(session_factory, fake, tmp_path)
+    app = build_app(session_factory, tmp_path, client=fake)
     app[WARMUP] = Warmup(clock)
     return app
 
@@ -120,7 +119,7 @@ async def test_lemma_lists_each_lemma_once(client, book):
 
 async def test_lemma_works_with_the_breaker_open(session_factory, book, fake, tmp_path):
     _, chapter_id, _ = book
-    app = build_app(session_factory, fake, tmp_path, reader_breaker_max_calls=0)
+    app = build_app(session_factory, tmp_path, client=fake, reader_breaker_max_calls=0)
     async with TestClient(TestServer(app)) as client:
         assert (await post(client, "/api/lookup", body(chapter_id))).status == 503
         r = await post(client, "/api/lemma", body(chapter_id))
@@ -237,7 +236,7 @@ async def test_the_chapter_does_not_wait_for_a_slow_warmup(client, app, book, fa
 
 async def test_a_warmup_in_flight_is_cancelled_on_shutdown(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI()
+    fake = cards_openai()
     cancelled = asyncio.Event()
 
     async def slow(model):
@@ -248,7 +247,7 @@ async def test_a_warmup_in_flight_is_cancelled_on_shutdown(session_factory, book
             raise
 
     fake.models.retrieve.side_effect = slow
-    app = build_app(session_factory, fake, tmp_path)
+    app = build_app(session_factory, tmp_path, client=fake)
     app[WARMUP] = Warmup()
     async with TestClient(TestServer(app)) as client:
         await client.get(f"/api/chapters/{chapter_id}", headers=header())

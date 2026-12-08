@@ -4,26 +4,12 @@ decks_core (tests/test_decks_core_words.py)."""
 
 from datetime import UTC, datetime, timedelta
 
-import pytest
-from conftest import add_users
 from sqlalchemy import text
 
 from kielikaveri.db.decks import create_deck, get_or_create_default_deck, list_decks
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import Deck
 
 NOW = datetime(2026, 8, 26, 10, 0, tzinfo=UTC)
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    # The users the tests' rows point at (PRAGMA foreign_keys is on).
-    await add_users(session_factory, 1, 2)
-    yield session_factory
-    await engine.dispose()
 
 
 # --- db.decks ------------------------------------------------------------------------

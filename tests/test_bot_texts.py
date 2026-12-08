@@ -26,14 +26,14 @@ from bot_helpers import (
     tg_text_update,
     tg_user,
 )
-from conftest import add_users
+from conftest import add_users, copy_db
 from sqlalchemy import select
 
 from kielikaveri.bot import texts as bot_texts
 from kielikaveri.bot.add import AddStates
 from kielikaveri.bot.handlers import MAIN_KEYBOARD, SEND_TEXT_HINT
 from kielikaveri.bot.texts import NO_OPENAI_TEXT, SHORT_ENGLISH_TEXT, TRANSLATE_QUESTION
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.folders import BOOKS_NAME, INBOX_NAME
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus, Deck, Folder, Note
 from kielikaveri.ingest import TokenUsage
@@ -146,9 +146,8 @@ class FakeOpenAI:
 
 
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     factory = make_session_factory(engine)
     await add_users(factory, 1)
     yield factory

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from sqlalchemy import func, select
-from test_books import routed, session_factory  # noqa: F401 - pytest fixtures
+from test_books import routed  # noqa: F401 - pytest fixtures
 
 from kielikaveri.db.models import Book, BookChapter
 from kielikaveri.llm.breaker import CallBreaker

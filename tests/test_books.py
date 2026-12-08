@@ -23,7 +23,6 @@ from bot_helpers import (
     tg_callback_update,
     tg_user,
 )
-from conftest import add_users
 from sqlalchemy import func, select
 
 from kielikaveri.bot.add import AddStates
@@ -37,7 +36,6 @@ from kielikaveri.db.books import (
     reset_interrupted,
     store_book,
 )
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus
 from kielikaveri.llm.breaker import CallBreaker
 from kielikaveri.translate import fst_check
@@ -48,17 +46,6 @@ PARAGRAPH = "Он ушёл из дома рано утром, и никто не
 CHAPTERS = [["1", PARAGRAPH, PARAGRAPH], ["2", PARAGRAPH], ["3", PARAGRAPH, PARAGRAPH]]
 BOOK_TEXT = "\n\n".join(["Название"] + [line for chapter in CHAPTERS for line in chapter])
 KNOWN = {"hän", "meni", "talo"}
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    # The users the tests' rows point at (PRAGMA foreign_keys is on).
-    await add_users(session_factory, 1, 2)
-    yield session_factory
-    await engine.dispose()
 
 
 @pytest.fixture(autouse=True)

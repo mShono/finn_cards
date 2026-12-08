@@ -5,19 +5,19 @@ file, and PRAGMA journal_mode=WAL only means something for a file.
 """
 
 import pytest
+from conftest import copy_db
 from sqlalchemy import select, text
 
 from kielikaveri.db.decks import get_or_create_chapter_deck
-from kielikaveri.db.engine import BUSY_TIMEOUT_MS, create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import BUSY_TIMEOUT_MS, make_engine, make_session_factory
 from kielikaveri.db.models import Book, BookChapter, Deck, User
 
 USER_ID = 1
 
 
 @pytest.fixture
-async def engine(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/engine.db")
-    await create_all(engine)
+async def engine(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "engine.db"))
     yield engine
     await engine.dispose()
 

@@ -15,12 +15,10 @@ from unittest.mock import AsyncMock
 
 import openai
 import pytest
-from conftest import add_users
 from sqlalchemy import func, select
 
 from finn_cards.morphology import NOMINAL_FORMS, VERB_FORMS, generate_forms
 from kielikaveri.db.decks import create_deck
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import Card, CardStatus, CardType, Deck, Note, NoteKind, Review
 from kielikaveri.decks_core import (
     DuplicateNoteError,
@@ -41,16 +39,6 @@ from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
 
 OWNER, STRANGER = 1, 2
 NOW = datetime(2026, 8, 27, 10, 0, tzinfo=UTC)
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    await add_users(session_factory, OWNER, STRANGER)
-    yield session_factory
-    await engine.dispose()
 
 
 def make_breaker(max_calls: int = 60) -> CallBreaker:

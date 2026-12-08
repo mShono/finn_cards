@@ -10,7 +10,6 @@ from test_books import (  # noqa: F401 - fixtures are used by name
     _claimed,
     _stored,
     known_words,
-    session_factory,
 )
 
 from kielikaveri.bot.books import failure_reason, send_chapter_event
@@ -86,7 +85,7 @@ def test_failure_reason_tells_the_daily_cap_from_the_rate_limit():
     assert "предохранитель" in rate
 
 
-async def test_daily_cap_fails_the_chapter_with_its_own_reason(session_factory):  # noqa: F811
+async def test_daily_cap_fails_the_chapter_with_its_own_reason(session_factory):
     book_id = await _stored(session_factory)
     chapter_id = await _claimed(session_factory, book_id, 1)
     client = MagicMock()

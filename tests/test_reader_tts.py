@@ -11,27 +11,26 @@ import io
 import wave
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import openai
 import pytest
+import reader_helpers as helpers
 from aiohttp.test_utils import TestClient, TestServer
-from bot_helpers import make_settings
-from test_reader import OWNER, TOKEN, header
+from test_reader import header
 from test_reader_lookup import (  # noqa: F401 - fixtures among them
     BOOK_TEXT_PIECES,
     KAUKANA,
     MA,
     TALOSSA,
-    FakeOpenAI,
     body,
     book,
     debug_logs,
+    lookup_openai,
     make_book,
-    session_factory,
 )
 
-from kielikaveri.reader.app import LOOKUP_CLIENT, TTS_CLIENT, TTS_LOCKS, make_app
+from kielikaveri.reader.app import TTS_LOCKS
 from kielikaveri.reader.speech import (
     INSTRUCTIONS,
     SAMPLE_RATE,
@@ -78,11 +77,10 @@ def wav_samples(audio: bytes) -> array.array:
 class FakeTTS:
     def __init__(
         self,
-        delay: float = 0.0,
         error: Exception | None = None,
         answers: list[bytes] | None = None,
     ):
-        self.delay = delay
+        self.gate: asyncio.Event | None = None
         self.error = error
         # Answers in turn; past the list (or without one), PCM.
         self.answers = list(answers or [])
@@ -90,10 +88,15 @@ class FakeTTS:
         self.audio = SimpleNamespace(speech=SimpleNamespace(create=self._create))
         self.close = AsyncMock()
 
+    def hold(self) -> asyncio.Event:
+        """Calls wait from now on until the Event this returns is set."""
+        self.gate = asyncio.Event()
+        return self.gate
+
     async def _create(self, **kwargs):
         self.calls.append(kwargs)
-        if self.delay:
-            await asyncio.sleep(self.delay)
+        if self.gate is not None:
+            await self.gate.wait()
         if self.error is not None:
             raise self.error
         audio = self.answers.pop(0) if self.answers else PCM
@@ -101,16 +104,15 @@ class FakeTTS:
 
 
 def build_app(session_factory, tts, cache_dir, **overrides):
-    settings = make_settings(
-        bot_token=TOKEN,
-        whitelist_user_ids=str(OWNER),
+    """The reader with `tts` as its speech client and its cache in `cache_dir`."""
+    return helpers.build_app(
+        session_factory,
+        cache_dir,
+        client=lookup_openai(),
+        tts=tts,
         reader_tts_cache_dir=str(cache_dir),
         **overrides,
     )
-    app = make_app(session_factory, settings, MagicMock())
-    app[TTS_CLIENT] = tts
-    app[LOOKUP_CLIENT] = FakeOpenAI()
-    return app
 
 
 @pytest.fixture
@@ -289,12 +291,15 @@ async def test_each_retry_goes_through_the_breaker(session_factory, book, cache_
 
 async def test_double_tap_makes_one_tts_call(session_factory, book, cache_dir):
     _, chapter_id, _ = book
-    tts = FakeTTS(delay=0.2)
+    tts = FakeTTS()
+    gate = tts.hold()
     app = build_app(session_factory, tts, cache_dir)
     async with TestClient(TestServer(app)) as client:
-        first, second = await asyncio.gather(
-            post(client, body(chapter_id)), post(client, body(chapter_id))
-        )
+        taps = [asyncio.create_task(post(client, body(chapter_id))) for _ in range(2)]
+        # One tap is at the model, the other waits for the file's lock.
+        await helpers.until(lambda: len(tts.calls) == 2 or helpers.holders(app[TTS_LOCKS]) == 2)
+        gate.set()
+        first, second = await asyncio.gather(*taps)
         assert await first.read() == await second.read() == WAV
 
     assert len(tts.calls) == 1

@@ -15,21 +15,19 @@ import wave
 from datetime import UTC, datetime
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
 
 import openai
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from bot_helpers import make_settings
 from conftest import log_fields
+from reader_helpers import FakeOpenAI, build_app, holders, until
 from sqlalchemy import func, select
-from test_reader import OWNER, STRANGER, TOKEN, header
+from test_reader import OWNER, STRANGER, header
 from test_reader_lookup import (  # noqa: F401 - fixtures among them
     api_error,
     book,
     debug_logs,
     make_book,
-    session_factory,
 )
 from test_reader_tts import FakeTTS
 
@@ -45,7 +43,7 @@ from kielikaveri.db.models import (
 from kielikaveri.import_cards import load_validator
 from kielikaveri.learn_core import card_view
 from kielikaveri.reader import phrase as phrase_module
-from kielikaveri.reader.app import LOOKUP_CLIENT, TTS_CLIENT, make_app
+from kielikaveri.reader.app import CARD_LOCKS, PHRASE_LOCKS
 from kielikaveri.reader.lookup import MARK_CLOSE, MARK_OPEN
 from kielikaveri.reader.phrase import (
     PHRASE_INSTRUCTIONS,
@@ -148,59 +146,21 @@ TEXT_PIECES = [
 ]
 
 
-def _response(answer: dict | None, text: str | None = None):
-    return SimpleNamespace(
-        output_text=text if text is not None else json.dumps(answer, ensure_ascii=False),
-        output=[],
-        usage=SimpleNamespace(input_tokens=250, output_tokens=30, total_tokens=280),
+def phrase_openai(*, error: Exception | None = None, text=None, answers=None) -> FakeOpenAI:
+    """The phrase call only, answered by the phrase it is sent; any other
+    call is a test failure here (a pattern needs no lemma, forms or excerpt)."""
+    answers = ANSWERS if answers is None else answers
+    return FakeOpenAI(
+        {PHRASE_SCHEMA_NAME: lambda p: answers[p["phrase"]]},
+        error=error,
+        text=text,
+        usage=(250, 30),
     )
-
-
-class FakeOpenAI:
-    """Answers the phrase call by the phrase it is sent; any other call is a
-    test failure here (a pattern needs no lemma, forms or excerpt)."""
-
-    def __init__(self, delay: float = 0.0, error: Exception | None = None, text=None, answers=None):
-        self.answers = ANSWERS if answers is None else answers
-        self.delay = delay
-        self.error = error
-        self.text = text
-        self.requests: list[dict] = []
-        self.responses = SimpleNamespace(create=self._create)
-        self.models = SimpleNamespace(retrieve=AsyncMock())
-        self.close = AsyncMock()
-
-    async def _create(self, **kwargs):
-        self.requests.append(kwargs)
-        if self.delay:
-            await asyncio.sleep(self.delay)
-        if self.error is not None:
-            raise self.error
-        assert kwargs["text"]["format"]["name"] == PHRASE_SCHEMA_NAME
-        if self.text is not None:
-            return _response(None, self.text)
-        return _response(self.answers[json.loads(kwargs["input"])["phrase"]])
-
-
-def build_app(session_factory, fake, tmp_path, tts=None, **overrides):
-    settings = make_settings(
-        bot_token=TOKEN,
-        whitelist_user_ids=str(OWNER),
-        reader_tts_cache_dir=str(tmp_path / "tts"),
-        **overrides,
-    )
-    app = make_app(session_factory, settings, MagicMock())
-    app[LOOKUP_CLIENT] = fake
-    if tts is None:
-        tts = MagicMock()
-        tts.close = AsyncMock()
-    app[TTS_CLIENT] = tts
-    return app
 
 
 @pytest.fixture
 def fake():
-    return FakeOpenAI()
+    return phrase_openai()
 
 
 @pytest.fixture
@@ -210,7 +170,7 @@ def tts():
 
 @pytest.fixture
 async def client(session_factory, fake, tmp_path, tts):
-    app = build_app(session_factory, fake, tmp_path, tts)
+    app = build_app(session_factory, tmp_path, client=fake, tts=tts)
     async with TestClient(TestServer(app)) as client:
         yield client
 
@@ -373,8 +333,8 @@ async def test_free_combination_is_the_chapter_text_whatever_the_model_says(
             words=OON_TALOSSA_WORDS,
         )
     }
-    fake = FakeOpenAI(answers=answers)
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = phrase_openai(answers=answers)
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         body = await (await post(client, "/api/phrase", address(chapter_id))).json()
         assert (await post(client, "/api/phrase/cards", address(chapter_id))).status == 200
     assert body["phrase_fi"] == "oon talossa"
@@ -401,8 +361,8 @@ async def test_words_the_fst_does_not_know_are_flagged_not_refused(client, book)
 async def test_a_four_word_phrase_up_to_the_sentence_end_is_fine(session_factory, book, tmp_path):
     _, chapter_id, _ = book
     idiom = answer(is_idiom=True, phrase_fi="kukaan ei nähdä jotakuta", translation_ru="x")
-    fake = FakeOpenAI(text=json.dumps(idiom))
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = phrase_openai(text=json.dumps(idiom))
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         r = await post(
             client, "/api/phrase", address(chapter_id, {"paragraph": 1, "start": 0, "end": 3})
         )
@@ -440,12 +400,17 @@ async def test_another_range_is_another_call(client, book, fake):
 
 async def test_two_identical_requests_make_one_call(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI(delay=0.2)
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
-        first, second = await asyncio.gather(
-            post(client, "/api/phrase", address(chapter_id)),
-            post(client, "/api/phrase", address(chapter_id)),
-        )
+    fake = phrase_openai()
+    gate = fake.hold()
+    app = build_app(session_factory, tmp_path, client=fake)
+    async with TestClient(TestServer(app)) as client:
+        taps = [
+            asyncio.create_task(post(client, "/api/phrase", address(chapter_id))) for _ in range(2)
+        ]
+        # One request is at the model, the other waits for the phrase's lock.
+        await until(lambda: len(fake.requests) == 2 or holders(app[PHRASE_LOCKS]) == 2)
+        gate.set()
+        first, second = await asyncio.gather(*taps)
         assert first.status == second.status == 200
         assert await first.json() == await second.json()
     assert len(fake.requests) == 1
@@ -537,7 +502,7 @@ async def test_missing_paragraph_or_original_is_422(client, book, fake, paragrap
 
 async def test_without_an_openai_key_it_is_503_no_openai(session_factory, book, tmp_path, fake):
     _, chapter_id, _ = book
-    app = build_app(session_factory, fake, tmp_path, openai_api_key="")
+    app = build_app(session_factory, tmp_path, client=fake, openai_api_key="")
     async with TestClient(TestServer(app)) as client:
         for path in ("/api/phrase", "/api/phrase/cards", "/api/phrase/tts"):
             r = await post(client, path, address(chapter_id))
@@ -551,8 +516,8 @@ async def test_without_an_openai_key_it_is_503_no_openai(session_factory, book, 
 )
 async def test_the_breaker_is_503(session_factory, book, tmp_path, limit, reason):
     _, chapter_id, _ = book
-    fake = FakeOpenAI()
-    app = build_app(session_factory, fake, tmp_path, **{limit: 1})
+    fake = phrase_openai()
+    app = build_app(session_factory, tmp_path, client=fake, **{limit: 1})
     async with TestClient(TestServer(app)) as client:
         assert (await post(client, "/api/phrase", address(chapter_id))).status == 200
         # The one call is spent: the next range is refused before OpenAI.
@@ -568,8 +533,8 @@ async def test_the_breaker_is_503(session_factory, book, tmp_path, limit, reason
 )
 async def test_openai_error_is_502(session_factory, book, tmp_path, error):
     _, chapter_id, _ = book
-    fake = FakeOpenAI(error=error)
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = phrase_openai(error=error)
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         for path in ("/api/phrase", "/api/phrase/cards", "/api/phrase/tts"):
             r = await post(client, path, address(chapter_id))
             assert r.status == 502, path
@@ -591,8 +556,8 @@ async def test_openai_error_is_502(session_factory, book, tmp_path, error):
 )
 async def test_unusable_answer_is_502_and_not_cached(session_factory, book, tmp_path, text):
     _, chapter_id, _ = book
-    fake = FakeOpenAI(text=text)
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = phrase_openai(text=text)
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         r = await post(client, "/api/phrase", address(chapter_id))
         assert r.status == 502
         assert await r.json() == {"reason": "openai"}
@@ -792,8 +757,8 @@ async def test_is_proper_from_the_model_reaches_the_answer(
             ],
         )
     }
-    fake = FakeOpenAI(answers=answers)
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = phrase_openai(answers=answers)
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         r = await post(
             client, "/api/phrase", address(chapter_id, {"paragraph": 3, "start": 0, "end": 1})
         )
@@ -961,8 +926,8 @@ async def test_five_words_are_fine_and_six_are_400(session_factory, book, tmp_pa
         await session.commit()
     five = {"paragraph": 3, "start": 4, "end": 8}
     answers = {"Juokseva poika huusi istuvalle naiselle": answer(translation_ru="x")}
-    fake = FakeOpenAI(answers=answers)
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = phrase_openai(answers=answers)
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         r = await post(client, "/api/phrase", address(chapter_id, five))
         assert r.status == 200
         body = await r.json()
@@ -1113,12 +1078,18 @@ async def test_a_second_plus_is_a_duplicate(client, book, fake, session_factory)
 
 async def test_double_plus_makes_one_note(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    fake = FakeOpenAI(delay=0.2)
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
-        first, second = await asyncio.gather(
-            post(client, "/api/phrase/cards", address(chapter_id)),
-            post(client, "/api/phrase/cards", address(chapter_id)),
-        )
+    fake = phrase_openai()
+    gate = fake.hold()
+    app = build_app(session_factory, tmp_path, client=fake)
+    async with TestClient(TestServer(app)) as client:
+        taps = [
+            asyncio.create_task(post(client, "/api/phrase/cards", address(chapter_id)))
+            for _ in range(2)
+        ]
+        # One ➕ is at the model, the other waits for the phrase's card lock.
+        await until(lambda: holders(app[CARD_LOCKS]) == 2)
+        gate.set()
+        first, second = await asyncio.gather(*taps)
         statuses = sorted([(await first.json())["status"], (await second.json())["status"]])
     assert statuses == ["duplicate", "saved"]
     assert len(await all_notes(session_factory)) == 1
@@ -1305,7 +1276,9 @@ async def test_tts_comes_from_its_cache_the_second_time(client, book, fake, tts)
 async def test_tts_error_is_502(session_factory, book, tmp_path, fake):
     _, chapter_id, _ = book
     tts = FakeTTS(error=openai.APIConnectionError(request=SimpleNamespace()))
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path, tts))) as client:
+    async with TestClient(
+        TestServer(build_app(session_factory, tmp_path, client=fake, tts=tts))
+    ) as client:
         r = await post(client, "/api/phrase/tts", address(chapter_id))
         assert r.status == 502
         assert await r.json() == {"reason": "openai"}
@@ -1316,8 +1289,8 @@ async def test_tts_error_is_502(session_factory, book, tmp_path, fake):
 
 async def test_logs_never_carry_book_text(session_factory, book, tmp_path, debug_logs):
     _, chapter_id, _ = book
-    fake = FakeOpenAI()
-    app = build_app(session_factory, fake, tmp_path, FakeTTS())
+    fake = phrase_openai()
+    app = build_app(session_factory, tmp_path, client=fake, tts=FakeTTS())
     async with TestClient(TestServer(app)) as client:
         for where in (OON_TALOSSA, EI_NAHNYT, ON_KAUKANA):
             assert (await post(client, "/api/phrase", address(chapter_id, where))).status == 200
@@ -1325,8 +1298,8 @@ async def test_logs_never_carry_book_text(session_factory, book, tmp_path, debug
         assert (await post(client, "/api/phrase/cards", address(chapter_id))).ok  # duplicate
         assert (await post(client, "/api/phrase/tts", address(chapter_id))).status == 200
     # An OpenAI error whose message quotes the request.
-    fake = FakeOpenAI(error=api_error("Invalid input: 'oon talossa' in 'Mä oon talossa'"))
-    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+    fake = phrase_openai(error=api_error("Invalid input: 'oon talossa' in 'Mä oon talossa'"))
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
         where = {"paragraph": 1, "start": 0, "end": 1}
         assert (await post(client, "/api/phrase", address(chapter_id, where))).status == 502
 

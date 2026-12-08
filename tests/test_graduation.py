@@ -1,9 +1,10 @@
 from datetime import UTC, datetime
 
 import pytest
+from conftest import copy_db
 from sqlalchemy import select
 
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import Card, CardStatus, CardType, Note, NoteKind, User
 from kielikaveri.srs.graduation import ensure_card_types, sync_user_card_types
 
@@ -11,9 +12,8 @@ NOW = datetime(2026, 8, 24, 10, 0, tzinfo=UTC)
 
 
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     yield make_session_factory(engine)
     await engine.dispose()
 

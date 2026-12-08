@@ -8,13 +8,13 @@ from datetime import UTC, datetime, timedelta
 
 import fsrs
 import pytest
-from conftest import log_fields
+from conftest import copy_db, log_fields
 from sqlalchemy import delete, func, select
 
 from finn_cards.morphology import NOMINAL_FORMS
 from kielikaveri.config import Settings
 from kielikaveri.db.decks import create_deck
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import (
     Card,
     CardState,
@@ -44,9 +44,8 @@ NOW = datetime(2026, 8, 24, 10, 0, tzinfo=UTC)
 
 
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     yield make_session_factory(engine)
     await engine.dispose()
 

@@ -17,7 +17,7 @@ from bot_helpers import (
     tg_callback_update,
     tg_text_update,
 )
-from conftest import add_users
+from conftest import add_users, copy_db
 from sqlalchemy import select
 
 from kielikaveri.bot.add import (
@@ -26,7 +26,7 @@ from kielikaveri.bot.add import (
     AddStates,
 )
 from kielikaveri.bot.handlers import DECKS_ENTRY_TEXT, DELETE_ENTRY_TEXT, SEND_TEXT_HINT
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import Deck, Note
 from kielikaveri.ingest import TokenUsage
 
@@ -34,9 +34,8 @@ READER_URL = "https://reader.example/"
 
 
 @pytest.fixture
-async def routed(tmp_path, monkeypatch):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def routed(db_template, tmp_path, monkeypatch):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     session_factory = make_session_factory(engine)
     # Normally WhitelistMiddleware's job, on the first update - the helpers
     # below insert rows before any update is sent.

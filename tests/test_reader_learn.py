@@ -12,22 +12,18 @@ from unittest.mock import MagicMock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from bot_helpers import make_settings
 from conftest import log_fields
+from reader_helpers import build_app
 from sqlalchemy import delete, func, select, text
-from test_reader import OWNER, STRANGER, TOKEN, header
-from test_reader_lookup import (  # noqa: F401 - fixtures among them
-    FakeOpenAI,
-    book,
-    session_factory,
-)
+from test_reader import OWNER, STRANGER, header
 from test_reader_lookup import body as word_body
+from test_reader_lookup import book, lookup_openai  # noqa: F401 - book is a fixture
 from test_reader_tts import WAV, FakeTTS
 
 from kielikaveri.db.models import Card, CardState, CardType, Deck, Note, NoteKind, Review
 from kielikaveri.grammar import FORM_TASKS
 from kielikaveri.learn_core import EMPTY_DECK_TEXT, EMPTY_TEXT, record_review
-from kielikaveri.reader.app import LEARN_SESSIONS, LOOKUP_CLIENT, TTS_CLIENT, WARMUP, make_app
+from kielikaveri.reader.app import LEARN_SESSIONS, LOOKUP_CLIENT, WARMUP
 from kielikaveri.srs.scheduler import Rating
 
 NOW = datetime.now(UTC)
@@ -51,19 +47,6 @@ FORM = next(iter(FORM_TASKS))
 TASK = FORM_TASKS[FORM]
 
 
-def build_app(session_factory, tts, tmp_path, **overrides):
-    settings = make_settings(
-        bot_token=TOKEN,
-        whitelist_user_ids=f"{OWNER},{STRANGER}",
-        reader_tts_cache_dir=str(tmp_path / "tts_cache"),
-        **overrides,
-    )
-    app = make_app(session_factory, settings, MagicMock())
-    app[TTS_CLIENT] = tts
-    app[LOOKUP_CLIENT] = FakeOpenAI()
-    return app
-
-
 @pytest.fixture
 def tts():
     return FakeTTS()
@@ -74,7 +57,18 @@ async def make_client(session_factory, tts, tmp_path):
     clients = []
 
     async def make(**overrides):
-        client = TestClient(TestServer(build_app(session_factory, tts, tmp_path, **overrides)))
+        client = TestClient(
+            TestServer(
+                build_app(
+                    session_factory,
+                    tmp_path,
+                    client=lookup_openai(),
+                    tts=tts,
+                    whitelist=f"{OWNER},{STRANGER}",
+                    **overrides,
+                )
+            )
+        )
         await client.start_server()
         clients.append(client)
         return client

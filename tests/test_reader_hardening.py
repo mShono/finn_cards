@@ -9,11 +9,12 @@ from unittest.mock import MagicMock
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from bot_helpers import make_settings
+from conftest import copy_db
 from sqlalchemy import select, update
 from test_reader import BOOK_TEXT, FI, OWNER, TOKEN, header, init_data
 
 from kielikaveri.db.books import store_book
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import BookChapter, ChapterStatus, User
 from kielikaveri.reader.app import CONTENT_SECURITY_POLICY, make_app
 from kielikaveri.reader.auth import AuthError, user_id_from_header
@@ -23,9 +24,8 @@ TITLE = "Salainen kirja"
 
 
 @pytest.fixture
-async def factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     yield make_session_factory(engine)
     await engine.dispose()
 

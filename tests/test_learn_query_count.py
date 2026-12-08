@@ -21,10 +21,11 @@ them), so it is the old implementation, not a reimplementation of it.
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from conftest import copy_db
 from sqlalchemy import event, inspect, select
 
 from finn_cards.morphology import NOMINAL_FORMS
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import Card, Deck, Note, NoteKind, Review, User
 from kielikaveri.grammar import FORM_TASKS
 from kielikaveri.srs.curriculum import (
@@ -63,10 +64,9 @@ class StatementCounter:
 
 
 @pytest.fixture
-async def counted(tmp_path):
+async def counted(db_template, tmp_path):
     """A session factory plus a live count of the SQL it causes."""
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     yield make_session_factory(engine), StatementCounter(engine)
     await engine.dispose()
 
@@ -254,9 +254,8 @@ async def per_note_walk(session_factory, note_count: int) -> list[tuple]:
 
 
 @pytest.fixture
-async def plain_session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/reference.db")
-    await create_all(engine)
+async def plain_session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "reference.db"))
     yield make_session_factory(engine)
     await engine.dispose()
 
