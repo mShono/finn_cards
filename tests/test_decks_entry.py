@@ -1,14 +1,11 @@
-"""The bot's way into the reader's decks (plan 2026-11-20-kirjakaveri-reader,
-П6/К3): 🗂 Колоды and /decks hand out a web_app button, a typed /delete points
-at the reader's search, old deck/edit/delete buttons are answered - and /add,
-which stays in the bot, still picks and creates decks as before. All routed
-through bot/main.py's real Dispatcher."""
+"""/add's deck pick and naming meet the menu's entries (plan
+2026-11-20-kirjakaveri-reader, П5, П6/К3): 🗂 Колоды, /decks, /read, /learn and
+the old deck buttons while /add waits - and /add still picks and creates decks
+as before. Only /add is left here: it goes with /add in Т5. The entries
+themselves are in tests/test_app_menu.py. All routed through bot/main.py's
+real Dispatcher."""
 
-import importlib.util
-import subprocess
-import sys
 from unittest.mock import AsyncMock
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from aiogram import Bot
@@ -31,14 +28,11 @@ from kielikaveri.bot.add import NEW_DECK_PROMPT, WORDS_NOT_SAVED_TEXT, AddStates
 from kielikaveri.bot.handlers import (
     DECKS_ENTRY_TEXT,
     DECKS_MOVED_TEXT,
-    DELETE_ENTRY_TEXT,
-    READER_NOT_CONFIGURED_TEXT,
-    help_,
+    LEARN_ENTRY_TEXT,
 )
-from kielikaveri.bot.main import BOT_COMMANDS
 from kielikaveri.db.decks import create_deck
 from kielikaveri.db.engine import make_engine, make_session_factory
-from kielikaveri.db.models import Deck, Note, NoteKind
+from kielikaveri.db.models import Deck, Note
 from kielikaveri.ingest import ResolvedForms, TokenUsage
 
 READER_URL = "https://reader.example/"
@@ -95,6 +89,8 @@ async def routed(db_template, tmp_path, monkeypatch):
         "set_state": set_state,
         "get_state": lambda: dp.storage.get_state(key),
         "get_data": lambda: dp.storage.get_data(key),
+        "storage": dp.storage,
+        "key": key,
     }
     await dp.storage.set_state(key, None)
     await dp.storage.set_data(key, {})
@@ -121,156 +117,7 @@ async def _notes(session_factory) -> list[tuple[str, str]]:
         return sorted(tuple(row) for row in rows)
 
 
-# --- 🗂 Колоды, /decks --------------------------------------------------------------
-
-
-@pytest.mark.parametrize("text", ["🗂 Колоды", "/decks"])
-async def test_decks_entry_replies_with_inline_web_app_button_to_the_decks_screen(routed, text):
-    sent = await routed["send"](text)
-
-    assert [m.text for m in sent] == [DECKS_ENTRY_TEXT]
-    assert web_app_urls(sent[0]) == [READER_URL + "?screen=decks"]
-
-
-@pytest.mark.parametrize("text", ["🗂 Колоды", "/decks", "/delete", "/delete hakea"])
-async def test_decks_and_delete_entries_without_reader_url_say_not_configured(routed, text):
-    sent = await routed["send"](text, reader_url="")
-
-    assert [m.text for m in sent] == [READER_NOT_CONFIGURED_TEXT]
-    assert web_app_urls(sent[0]) == []
-
-
-async def test_decks_entry_creates_no_deck(routed):
-    # The bot's old list created «Общая» - now the reader's GET /api/decks does
-    await routed["send"]("🗂 Колоды")
-
-    async with routed["session_factory"]() as session:
-        assert (await session.scalars(select(Deck))).all() == []
-
-
-def test_decks_and_delete_are_out_of_bot_commands():
-    # П8/8.1: /app took /decks' place in the menu; typed by hand it still works
-    commands = [c.command for c in BOT_COMMANDS]
-
-    assert "decks" not in commands
-    assert "delete" not in commands
-
-
-async def test_help_drops_delete_and_decks():
-    message = AsyncMock()
-
-    await help_(message)
-
-    text = message.answer.await_args.args[0]
-    assert "/delete" not in text
-    assert "/decks" not in text
-
-
-def test_no_decks_or_edit_router_is_in_the_dispatcher():
-    # A fresh process: the shared test Dispatcher can't be rebuilt (aiogram
-    # attaches a router once).
-    script = (
-        "from kielikaveri.bot.main import build_dispatcher\n"
-        "dp = build_dispatcher({1})\n"
-        "names = [r.name for r in dp.sub_routers]\n"
-        "assert 'decks' not in names and 'edit' not in names, names\n"
-    )
-    subprocess.run([sys.executable, "-c", script], check=True)
-
-
-@pytest.mark.parametrize("module", ["kielikaveri.bot.decks", "kielikaveri.bot.edit"])
-def test_the_old_deck_and_edit_modules_are_gone(module):
-    # П6/К4: deleted once the reader's decks were checked on the phone
-    assert importlib.util.find_spec(module) is None
-
-
-def test_add_keeps_no_delete_handlers():
-    from kielikaveri.bot import add
-
-    for name in ("delete_command", "delete_confirm", "delete_cancel"):
-        assert not hasattr(add, name), name
-
-
-# --- /delete ------------------------------------------------------------------------
-
-
-async def test_typed_bare_delete_replies_with_inline_web_app_button_to_the_search(routed):
-    sent = await routed["send"]("/delete")
-
-    assert [m.text for m in sent] == [DELETE_ENTRY_TEXT]
-    assert web_app_urls(sent[0]) == [READER_URL + "?screen=search"]
-
-
-async def test_typed_delete_with_a_word_opens_the_search_with_it(routed):
-    sent = await routed["send"]("/delete hakea")
-
-    assert [m.text for m in sent] == [DELETE_ENTRY_TEXT]
-    assert web_app_urls(sent[0]) == [READER_URL + "?screen=search&q=hakea"]
-
-
-@pytest.mark.parametrize(
-    "text, q",
-    [
-        ("/delete äiti", "äiti"),
-        ("/delete  hyvää päivää ", "hyvää päivää"),
-        ("/delete a&screen=books#x", "a&screen=books#x"),
-    ],
-)
-async def test_typed_delete_url_encodes_the_word(routed, text, q):
-    sent = await routed["send"](text)
-
-    (url,) = web_app_urls(sent[0])
-    parts = urlsplit(url)
-    assert parts.fragment == ""
-    assert parse_qs(parts.query) == {"screen": ["search"], "q": [q]}
-    assert " " not in url and "ä" not in url
-
-
-# --- old buttons in the chat history ------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "data",
-    [
-        "decks:list",
-        "decks:new",
-        "decks:open:d1:0",
-        "noteedit:n1",
-        "noteeditfield:n1:lemma",
-        "noteeditfield:n1:translation_ru",
-        "noteeditcancel",
-        "delnote:n1",
-        "delnote:cancel",
-    ],
-)
-async def test_old_decks_button_is_answered_without_a_message(routed, data):
-    sent = await routed["tap"](data)
-
-    assert [type(m) for m in sent] == [AnswerCallbackQuery]
-    assert sent[0].text == DECKS_MOVED_TEXT
-
-
-async def test_old_delete_button_deletes_nothing(routed):
-    async with routed["session_factory"]() as session:
-        deck = await create_deck(session, 1, "Общая")
-        session.add(
-            Note(
-                id="n1",
-                user_id=1,
-                lemma="hakea",
-                translation_ru="искать",
-                example_fi="Haen töitä.",
-                example_ru="Я ищу работу.",
-                kind=NoteKind.word,
-                deck_id=deck.id,
-                meta={},
-            )
-        )
-        await session.commit()
-
-    await routed["tap"]("delnote:n1")
-
-    assert await _notes(routed["session_factory"]) == [("hakea", "Общая")]
+# --- old deck buttons during a deck pick ------------------------------------------
 
 
 @pytest.mark.parametrize("data", ["noteeditcancel", "decks:list", "delnote:cancel"])
@@ -383,3 +230,28 @@ async def test_decks_entry_during_new_deck_naming_warns_and_drops_it(routed):
     assert await routed["get_state"]() is None
     async with routed["session_factory"]() as session:
         assert (await session.scalars(select(Deck))).all() == []
+
+
+# --- /read and /learn during /add (from tests/test_reader_entry.py) -------------
+
+
+async def test_read_escapes_deck_naming(routed):
+    await routed["storage"].set_state(routed["key"], AddStates.naming_new_deck)
+
+    sent = await routed["send"]("/read")
+
+    assert await routed["storage"].get_state(routed["key"]) is None
+    # Reached its handler, not taken as the new deck's name
+    assert web_app_urls(sent[-1]) == [READER_URL]
+
+
+async def test_learn_entry_during_deck_pick_warns_and_drops_the_words(routed):
+    # PICKER_BREAKERS still lists 📚/learn: the warning must stay true
+    await routed["storage"].set_state(routed["key"], AddStates.choosing_deck)
+    await routed["storage"].set_data(routed["key"], {"batch_id": "b", "candidates": [{}]})
+
+    sent = await routed["send"]("/learn")
+
+    assert [m.text for m in sent] == [WORDS_NOT_SAVED_TEXT, LEARN_ENTRY_TEXT]
+    assert await routed["storage"].get_state(routed["key"]) is None
+    assert await routed["storage"].get_data(routed["key"]) == {}

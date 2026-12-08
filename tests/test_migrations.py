@@ -189,3 +189,117 @@ def test_migrations_stairway(alembic_config, tmp_path):
         command.upgrade(alembic_config, revision)
         assert _schema(url) == upgraded, f"re-upgrade of {revision}"
         previous = upgraded
+
+
+# --- П11: the folders migration keeps every row ---------------------------------------
+
+
+@pytest.mark.slow
+def test_migration_puts_books_into_a_folder_and_back_without_losses(alembic_config, tmp_path):
+    """П11's folders migration (from tests/test_texts.py): upgrade on a DB
+    with books, chapters and a chapter deck puts the books into "📚 Книги";
+    the downgrade keeps them all, a text and a folder deck included."""
+    from sqlalchemy import inspect
+
+    from kielikaveri.db.folders import BOOKS_NAME
+
+    config = alembic_config
+    engine = create_engine(f"sqlite:///{tmp_path}/migrated.db")
+
+    command.upgrade(config, "3f9a6c2e8b15")
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO users (id, created_at) VALUES (1, 0), (2, 0), (3, 0)"))
+        for book, user in [("b1", 1), ("b2", 1), ("b3", 2)]:
+            conn.execute(
+                text(
+                    "INSERT INTO books (id, user_id, title, source_lang, source_hash, "
+                    "front_matter, created_at) VALUES (:id, :u, 'T', 'ru', :id, '[]', 0)"
+                ),
+                {"id": book, "u": user},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO chapters (id, book_id, number, title, source_paragraphs, "
+                    "status) VALUES (:id, :b, 1, '1', '[]', 'done')"
+                ),
+                {"id": "c" + book, "b": book},
+            )
+        conn.execute(
+            text(
+                "INSERT INTO decks (id, user_id, name, created_at, chapter_id) "
+                "VALUES ('d1', 1, 'T - гл.1', 0, 'cb1')"
+            )
+        )
+
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT DISTINCT kind FROM books")).scalars().all() == ["book"]
+        rows = conn.execute(text("SELECT user_id, name, id FROM folders ORDER BY user_id")).all()
+        assert [(u, n) for u, n, _ in rows] == [(1, BOOKS_NAME), (2, BOOKS_NAME)]
+        by_user = {u: i for u, _, i in rows}
+        placed = dict(conn.execute(text("SELECT id, folder_id FROM books")).all())
+        assert placed == {"b1": by_user[1], "b2": by_user[1], "b3": by_user[2]}
+
+    # What T1 adds on top: a Finnish text, a folder deck with a note and a card.
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO books (id, user_id, title, source_lang, source_hash, front_matter, "
+                "created_at, kind, folder_id) VALUES ('t1', 3, 'Teksti', 'fi', 't1', '[]', 0, "
+                "'text', NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO chapters (id, book_id, number, title, source_paragraphs, "
+                "fi_paragraphs, status) VALUES ('ct1', 't1', 1, '', '[]', '[\"Hei.\"]', 'done')"
+            )
+        )
+        conn.execute(
+            text("INSERT INTO decks (id, user_id, name, created_at) VALUES ('fd', 3, 'YKI', 0)")
+        )
+        conn.execute(
+            text(
+                "INSERT INTO folders (id, user_id, name, deck_id, created_at) "
+                "VALUES ('f3', 3, 'YKI', 'fd', 0)"
+            )
+        )
+        conn.execute(text("UPDATE books SET folder_id = 'f3' WHERE id = 't1'"))
+        conn.execute(
+            text(
+                "INSERT INTO notes (id, user_id, lemma, pos, translation_ru, example_fi, "
+                "example_ru, kind, deck_id, meta, created_at) VALUES ('n1', 3, 'hei', NULL, "
+                "'привет', 'Hei.', 'Привет.', 'word', 'fd', '{}', 0)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO cards (id, note_id, user_id, type, status, state, due, reps, "
+                "lapses) VALUES ('k1', 'n1', 3, 'recognition', 'introduced', 'learning', 0, 0, 0)"
+            )
+        )
+
+    command.downgrade(config, "3f9a6c2e8b15")
+    with engine.connect() as conn:
+        assert "folders" not in inspect(conn).get_table_names()
+        columns = {c["name"] for c in inspect(conn).get_columns("books")}
+        assert columns.isdisjoint({"kind", "folder_id"})
+        assert conn.execute(text("SELECT count(*) FROM books")).scalar() == 4
+        assert conn.execute(text("SELECT source_lang FROM books WHERE id = 't1'")).scalar() == "fi"
+        assert conn.execute(text("SELECT count(*) FROM chapters")).scalar() == 4
+        assert conn.execute(text("SELECT chapter_id FROM decks WHERE id = 'd1'")).scalar() == "cb1"
+        assert conn.execute(text("SELECT name FROM decks WHERE id = 'fd'")).scalar() == "YKI"
+        assert conn.execute(text("SELECT deck_id FROM notes WHERE id = 'n1'")).scalar() == "fd"
+        assert conn.execute(text("SELECT note_id FROM cards WHERE id = 'k1'")).scalar() == "n1"
+
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        # The text is a text again, without a folder (the folder list places
+        # it into the inbox); user 3 has no books, so no "📚 Книги".
+        row = conn.execute(text("SELECT kind, folder_id FROM books WHERE id = 't1'")).one()
+        assert tuple(row) == ("text", None)
+        assert conn.execute(text("SELECT count(*) FROM folders WHERE user_id = 3")).scalar() == 0
+        assert conn.execute(text("SELECT DISTINCT kind FROM books WHERE id != 't1'")).scalar() == (
+            "book"
+        )
+    engine.dispose()

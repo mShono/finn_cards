@@ -221,14 +221,8 @@ async def test_old_add_button_only_hints(routed):
     assert replies == [SEND_TEXT_HINT]
 
 
-@pytest.mark.parametrize(
-    "state, data",
-    [
-        (AddStates.naming_new_deck, NAMING_DATA),
-        # A state no router knows (a flow since removed)
-        ("OldStates:waiting", {"note_id": "n1"}),
-    ],
-)
+# A state no router knows: test_app_menu::test_start_and_learn_drop_a_state_no_router_knows
+@pytest.mark.parametrize("state, data", [(AddStates.naming_new_deck, NAMING_DATA)])
 async def test_start_resets_any_state(routed, state, data):
     await routed["set_state"](state, data)
 
@@ -242,26 +236,13 @@ async def test_start_resets_any_state(routed, state, data):
 # --- unknown commands ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("text", ["/foo", "/foo bar", "/cancel", "/Learn"])
-async def test_unknown_command_gets_an_answer(routed, text):
-    assert await routed["send"](text) == [UNKNOWN_COMMAND_TEXT]
-    routed["check"].assert_not_awaited()
-
-
+# Outside any state: test_app_menu::test_unknown_command_gets_an_answer
 async def test_unknown_command_during_input_drops_the_input(routed):
     await routed["set_state"](AddStates.naming_new_deck)
 
     assert await routed["send"]("/foo") == [UNKNOWN_COMMAND_TEXT]
     assert await routed["get_state"]() is None
     assert await _deck_names(routed["session_factory"]) == []
-
-
-@pytest.mark.parametrize("text", ["/help", "/decks"])
-async def test_known_commands_are_not_unknown(routed, text):
-    replies = await routed["send"](text)
-
-    assert replies
-    assert UNKNOWN_COMMAND_TEXT not in replies
 
 
 # --- words not saved yet (UnsavedWordsMiddleware) -----------------------------------
