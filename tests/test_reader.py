@@ -72,20 +72,20 @@ def test_valid_init_data_gives_the_user():
 
 
 @pytest.mark.parametrize(
-    ("value", "reason", "token"),
+    ("make_value", "reason", "token"),
     [
-        (None, "missing", TOKEN),
-        (init_data(), "missing", TOKEN),  # no "tma " scheme
-        ("tma " + init_data(token="999:OTHER"), "bad_signature", TOKEN),
-        ("tma " + init_data().replace("Test", "Evil"), "bad_signature", TOKEN),
-        ("tma " + init_data(signed=False), "bad_signature", TOKEN),
-        ("tma " + init_data(user_id=None), "no_user", TOKEN),
-        ("tma " + init_data(user_id=STRANGER), "not_whitelisted", TOKEN),
-        ("tma " + init_data(auth_date=ahead(-25 * 60)), "expired", TOKEN),
+        (lambda: None, "missing", TOKEN),
+        (lambda: init_data(), "missing", TOKEN),  # no "tma " scheme
+        (lambda: "tma " + init_data(token="999:OTHER"), "bad_signature", TOKEN),
+        (lambda: "tma " + init_data().replace("Test", "Evil"), "bad_signature", TOKEN),
+        (lambda: "tma " + init_data(signed=False), "bad_signature", TOKEN),
+        (lambda: "tma " + init_data(user_id=None), "no_user", TOKEN),
+        (lambda: "tma " + init_data(user_id=STRANGER), "not_whitelisted", TOKEN),
+        (lambda: "tma " + init_data(auth_date=ahead(-25 * 60)), "expired", TOKEN),
         # Beyond any clock skew.
-        ("tma " + init_data(auth_date=ahead(6)), "from_future", TOKEN),
+        (lambda: "tma " + init_data(auth_date=ahead(6)), "from_future", TOKEN),
         # With an empty token the HMAC key is public: such initData is forgeable.
-        ("tma " + init_data(token=""), "no_bot_token", ""),
+        (lambda: "tma " + init_data(token=""), "no_bot_token", ""),
     ],
     ids=[
         "none",
@@ -100,9 +100,11 @@ def test_valid_init_data_gives_the_user():
         "empty-token",
     ],
 )
-def test_refused_init_data(value, reason, token):
+def test_refused_init_data(make_value, reason, token):
+    # Built when the test runs, not at collection: "future" must still be
+    # ahead of the clock after a long run.
     with pytest.raises(AuthError, match=reason):
-        check(value, token)
+        check(make_value(), token)
 
 
 def test_the_readers_breaker_has_its_own_default_limits():
