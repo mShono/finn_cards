@@ -138,7 +138,7 @@ def test_card_lines():
 
 def test_three_tabs_and_screen_parameter():
     switch = _function("switcher")
-    assert 'tab("books", "📖 Книги", showBooks)' in switch
+    assert 'tab("texts", "📄 Тексты", showTexts)' in switch
     assert 'tab("learn", "📚 Учить", showLearn)' in switch
     assert 'tab("decks", "🗂 Колоды", showDeckList)' in switch
     assert 'switcher("decks")' in _function("showDeckList")
@@ -165,7 +165,7 @@ def test_back_button_steps():
     assert "navigate(null)" in _function("showDeckList")
     # 📖 Открыть главу comes back to the deck.
     assert "showChapter(chapterId, back)" in _function("renderDeck")
-    assert "async function showChapter(chapterId, back = showBooks)" in APP_JS
+    assert 'async function showChapter(chapterId, back = null, notice = "")' in APP_JS
 
 
 def test_learn_this_deck():
@@ -488,7 +488,10 @@ def test_word_screen_opens_the_chapter_and_comes_back():
 
 
 def test_learn_tab_leaves_learn_this_deck():
-    assert 'name !== active || (name === "learn" && learn.fromDeck)' in _function("switcher")
+    assert (
+        'name !== active || (name === "learn" && (learn.fromDeck || learn.fromFolder))'
+        in _function("switcher")
+    )
 
 
 def test_deck_search_survives_a_word():

@@ -2,15 +2,38 @@
 2026-11-20-kirjakaveri-reader, "П6", stage К2) by hand, without the bot, the
 database or Telegram: the real static files, under the real CSP, plus fake
 /api/decks* and /api/notes* answers in the contract's shapes, kept in memory.
-The learning tab is tests/learn_stub.py's (its fake Telegram too), the books
-tab is empty, and chapter "ch-1" opens for "📖 Открыть главу".
+The learning tab is tests/learn_stub.py's (its fake Telegram too). П11: the
+texts tab (/api/folders*, /api/texts*), a Finnish text and the book's
+chapter "ch-1", with taps on words (/api/lemma, /api/lookup, /api/cards,
+/api/tts) and phrases in both.
 
     uv run python tests/decks_stub.py [--port 8099] [--llm-delay 1.5]
                                       [--llm-mode ok] [--delete-delay 0.4]
 
-then open http://localhost:8099/?screen=decks (or ?screen=search, or
-?screen=search&q=talo; a phone-sized window in the browser's dev tools shows
-the phone layout).
+then open http://localhost:8099/?screen=texts (or ?screen=decks,
+?screen=search, ?screen=search&q=talo, ?screen=text&id=t-1,
+?screen=texts&folder=f-yki, ?screen=text-edit&id=t-1; a phone-sized window
+in the browser's dev tools shows the phone layout).
+
+Texts (П11, Т1):
+- "📥 Входящие" (first, no rename or delete in its ⋯), "📚 Книги" (the book
+  "Покаянные дни": a tap unfolds "Глава 1"; "Книга в переводе": its chapter
+  is translating, its delete answers 409 translating), "YKI" (empty). The folders'
+  decks are none yet: "📚 Учить колоду папки" is disabled with a hint.
+- "Пособие на жильё от Kela" in "📥 Входящие": a Finnish text. A tap on a
+  word or a dragged phrase shows "перевод предложения: ..." (the stub's
+  translation of the sentence); 📋 copies the Finnish sentence. ➕ makes the
+  folder's deck (named as the folder, seen in 🗂) and puts the card there;
+  the folder's "📚 Учить колоду папки" then works.
+- "➕ Новый текст": waits --llm-delay seconds ("the model" names it by its
+  first words); the same text again answers duplicate (the saved one opens
+  with "Этот текст уже сохранён."); only punctuation is 422 empty, over
+  100 000 characters 422 too_long, a body over 512 KB 413.
+- A text's ⋯: rename (422 bad_name over 128), move to a folder, ✍️ Править
+  текст (GET/PUT paragraphs; the book has no edit: 409 not_text), delete.
+- A folder's ⋯: rename (renames its deck; a taken name is 409
+  duplicate_name), delete (its texts go to "📥 Входящие", the deck stays).
+- GET /stub/undelete brings decks, words, folders and texts back to the seed.
 The fake Telegram's BackButton is a floating "← Back" button and
 tg.showConfirm is the browser's confirm. Every API call is printed.
 
@@ -33,7 +56,8 @@ What to try:
   answers 404 (GET /stub/undelete brings the seed back).
 - Delete every deck: the next list makes "Общая" again, like the bot.
 
-Phrases (П9, П10), in "📖 Книги" -> "Глава 1" (or "📖 Открыть главу"):
+Phrases (П9, П10), in "📄 Тексты" -> "📚 Книги" -> "Покаянные дни" -> "Глава 1"
+(or "📖 Открыть главу"):
 - hold a word 350 ms (the mouse button, or a finger in the dev tools' touch
   mode), then drag over the next words: at most 5, never past the sentence;
   release -> the phrase popup. "piti huolta" and "Pidä kiinni" are idioms
@@ -726,7 +750,498 @@ async def note_tts(request: web.Request) -> web.Response:
     return web.Response(body=_beep_wav(), content_type="audio/wav")
 
 
-# --- the chapter behind "📖 Открыть главу", the phrases, the stub's switches --
+# --- П11 Т1: folders, texts and the book, in the contract's shapes ----------
+
+INBOX_ID = "f-inbox"
+BOOKS_FOLDER_ID = "f-books"
+YKI_ID = "f-yki"
+INBOX_NAME = "📥 Входящие"
+BOOK_ID = "b-1"
+TRANSLATING_BOOK_ID = "b-2"
+TEXT_ID = "t-1"
+TEXT_CHAPTER_ID = "tch-1"
+FOLDER_NAME_MAX = 64
+TEXT_TITLE_MAX = 128
+TEXT_MAX_CHARS = 100_000
+TEXT_MAX_BODY = 512 * 1024
+# The server cuts a long text into chapters of at most this many characters
+# (MAX_CHAPTER_CHARS); a smaller cut here would show "Часть 2" sooner, but
+# the stub keeps the server's number.
+CHAPTER_MAX_CHARS = 30_000
+TITLE_WORDS = 6
+# The seed text and what "the model" says each of its sentences means: the
+# popup's "перевод предложения" (sentence_ru). Any other text gets a stand-in
+# translation per sentence.
+TEXT_PARAGRAPHS = [
+    "Kela maksaa asumistukea, jos tulot ovat pienet. Hakemus tehdään verkossa.",
+    "Hän asuu Helsingissä. Hän on opettaja ja käy töissä joka päivä.",
+    "Talo on vanha, mutta se on kaunis.",
+]
+SENTENCES_RU = {
+    "Kela maksaa asumistukea, jos tulot ovat pienet.": (
+        "Kela платит пособие на жильё, если доходы маленькие."
+    ),
+    "Hakemus tehdään verkossa.": "Заявление подаётся онлайн.",
+    "Hän asuu Helsingissä.": "Она живёт в Хельсинки.",
+    "Hän on opettaja ja käy töissä joka päivä.": "Она учительница и ходит на работу каждый день.",
+    "Talo on vanha, mutta se on kaunis.": "Дом старый, но красивый.",
+}
+TEXT_WORDS = {
+    "kela": ("Kela", "Кела (соцстрахование)", "номинатив"),
+    "maksaa": ("maksaa", "платить", "наст. вр., 3 л. ед. ч."),
+    "asumistukea": ("asumistuki", "пособие на жильё", "партитив"),
+    "jos": ("jos", "если", "союз"),
+    "tulot": ("tulo", "доход", "мн. ч., номинатив"),
+    "ovat": ("olla", "быть", "наст. вр., 3 л. мн. ч."),
+    "pienet": ("pieni", "маленький", "мн. ч., номинатив"),
+    "hakemus": ("hakemus", "заявление", "номинатив"),
+    "tehdään": ("tehdä", "делать", "пассив, наст. вр."),
+    "verkossa": ("verkko", "сеть, интернет", "инессив"),
+    "asuu": ("asua", "жить", "наст. вр., 3 л. ед. ч."),
+    "helsingissä": ("Helsinki", "Хельсинки", "инессив"),
+    "on": ("olla", "быть", "наст. вр., 3 л. ед. ч."),
+    "opettaja": ("opettaja", "учитель", "номинатив"),
+    "ja": ("ja", "и", "союз"),
+    "käy": ("käydä", "ходить", "наст. вр., 3 л. ед. ч."),
+    "töissä": ("työ", "работа", "мн. ч., инессив"),
+    "joka": ("joka", "каждый", "местоимение"),
+    "päivä": ("päivä", "день", "номинатив"),
+    "talo": ("talo", "дом", "номинатив"),
+    "vanha": ("vanha", "старый", "номинатив"),
+    "mutta": ("mutta", "но", "союз"),
+    "se": ("se", "он, она, оно", "номинатив"),
+    "kaunis": ("kaunis", "красивый", "номинатив"),
+}
+
+
+def _paragraphs_of(text: str) -> list[str]:
+    """Paragraphs as the server cuts them: by line, blank lines dropped."""
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _parts(paragraphs: list[str]) -> list[list[str]]:
+    """Chapters of at most CHAPTER_MAX_CHARS characters, by paragraph."""
+    parts: list[list[str]] = [[]]
+    size = 0
+    for paragraph in paragraphs:
+        if parts[-1] and size + len(paragraph) > CHAPTER_MAX_CHARS:
+            parts.append([])
+            size = 0
+        parts[-1].append(paragraph)
+        size += len(paragraph)
+    return parts
+
+
+def _has_words(paragraphs: list[str]) -> bool:
+    return any(split_words(paragraph)[1::2] for paragraph in paragraphs)
+
+
+def _sentences_ru(paragraph: str) -> list[str]:
+    """ "The model's" translation of each sentence of a Finnish paragraph."""
+    out = []
+    for start, end in split_sentences(paragraph):
+        sentence = paragraph[start:end]
+        out.append(SENTENCES_RU.get(sentence, f"(заглушка) перевод предложения «{sentence}»"))
+    return out or [""]
+
+
+@dataclass
+class TextsState:
+    folders: dict[str, dict] = field(default_factory=dict)
+    texts: dict[str, dict] = field(default_factory=dict)
+    ids: count = field(default_factory=lambda: count(1))
+
+    def reset(self) -> None:
+        self.folders = {}
+        self.texts = {}
+        for folder_id, name in (
+            (INBOX_ID, INBOX_NAME),
+            (BOOKS_FOLDER_ID, "📚 Книги"),
+            (YKI_ID, "YKI"),
+        ):
+            self.add_folder(name, folder_id)
+        self.texts[BOOK_ID] = {
+            "id": BOOK_ID,
+            "kind": "book",
+            "title": BOOK_TITLE,
+            "source_lang": "ru",
+            "folder_id": BOOKS_FOLDER_ID,
+            "created_at": "2026-11-20T10:00:00+00:00",
+            "parts": [],
+            "chapter_ids": [CHAPTER_ID],
+            "chapters": [
+                {"id": CHAPTER_ID, "number": 1, "part": None, "title": "Aamu", "status": "done"}
+            ],
+            "hash": None,
+        }
+        # A book whose first chapter is being translated: nothing to open
+        # yet, and its delete answers 409 translating.
+        self.texts[TRANSLATING_BOOK_ID] = {
+            "id": TRANSLATING_BOOK_ID,
+            "kind": "book",
+            "title": "Книга в переводе",
+            "source_lang": "en",
+            "folder_id": BOOKS_FOLDER_ID,
+            "created_at": "2026-12-01T10:00:00+00:00",
+            "parts": [],
+            "chapter_ids": [],
+            "chapters": [
+                {
+                    "id": "ch-b2-1",
+                    "number": 1,
+                    "part": None,
+                    "title": "One",
+                    "status": "translating",
+                },
+                {"id": "ch-b2-2", "number": 2, "part": None, "title": "Two", "status": "pending"},
+            ],
+            "hash": None,
+        }
+        self.add_text(
+            "\n".join(TEXT_PARAGRAPHS),
+            "Пособие на жильё от Kela",
+            INBOX_ID,
+            TEXT_ID,
+            "2026-12-04T10:00:00+00:00",
+        )
+
+    def add_folder(self, name: str, folder_id: str | None = None) -> dict:
+        seq = next(self.ids)
+        folder = {"id": folder_id or f"f{seq}", "name": name, "deck_id": None, "created": seq}
+        self.folders[folder["id"]] = folder
+        return folder
+
+    def add_text(
+        self,
+        text: str,
+        title: str,
+        folder_id: str,
+        text_id: str | None = None,
+        created_at: str | None = None,
+    ) -> dict:
+        seq = next(self.ids)
+        text_id = text_id or f"t{seq}"
+        made = {
+            "id": text_id,
+            "kind": "text",
+            "title": title,
+            "source_lang": "fi",
+            "folder_id": folder_id,
+            "created_at": created_at or _now().isoformat(),
+            "hash": "\n".join(_paragraphs_of(text)),
+        }
+        self.set_paragraphs(made, _paragraphs_of(text))
+        self.texts[text_id] = made
+        return made
+
+    def set_paragraphs(self, text: dict, paragraphs: list[str]) -> None:
+        """Cut into chapters anew; the first chapter keeps its id."""
+        text["parts"] = _parts(paragraphs)
+        first = TEXT_CHAPTER_ID if text["id"] == TEXT_ID else f"{text['id']}-ch1"
+        text["chapter_ids"] = [
+            first if n == 1 else f"{text['id']}-ch{n}" for n in range(1, len(text["parts"]) + 1)
+        ]
+
+    def inbox(self) -> dict:
+        return self.folders[INBOX_ID]
+
+    def text_of_chapter(self, chapter_id: str) -> tuple[dict, int] | None:
+        for text in self.texts.values():
+            if chapter_id in text["chapter_ids"]:
+                return text, text["chapter_ids"].index(chapter_id)
+        return None
+
+
+TEXTS_STATE = web.AppKey("texts_stub_state", TextsState)
+
+
+def _folder_json(request: web.Request, folder: dict) -> dict:
+    state = request.app[TEXTS_STATE]
+    # A deck deleted in 🗂 is no deck of the folder (the server's SET NULL).
+    if folder["deck_id"] not in request.app[DECKS_STATE].decks:
+        folder["deck_id"] = None
+    return {
+        "id": folder["id"],
+        "name": folder["name"],
+        "is_inbox": folder["id"] == INBOX_ID,
+        "texts": sum(1 for text in state.texts.values() if text["folder_id"] == folder["id"]),
+        "deck_id": folder["deck_id"],
+    }
+
+
+def _text_json(text: dict) -> dict:
+    if text["kind"] == "book":
+        chapters = text["chapters"]
+    else:
+        chapters = [
+            {"id": chapter_id, "number": n, "part": None, "title": "", "status": "done"}
+            for n, chapter_id in enumerate(text["chapter_ids"], start=1)
+        ]
+    return {
+        "id": text["id"],
+        "kind": text["kind"],
+        "title": text["title"],
+        "source_lang": text["source_lang"],
+        "folder_id": text["folder_id"],
+        "created_at": text["created_at"],
+        "chapters": chapters,
+    }
+
+
+def _not_found() -> web.HTTPNotFound:
+    return web.HTTPNotFound(text='{"reason": "not_found"}', content_type="application/json")
+
+
+def _folder_or_404(state: TextsState, folder_id: str) -> dict:
+    folder = state.folders.get(folder_id)
+    if folder is None:
+        raise _not_found()
+    return folder
+
+
+def _text_or_404(request: web.Request) -> dict:
+    text = request.app[TEXTS_STATE].texts.get(request.match_info["text_id"])
+    if text is None:
+        raise _not_found()
+    return text
+
+
+def _folder_name(body: dict) -> str | web.Response:
+    name = body.get("name")
+    if not isinstance(name, str):
+        return web.Response(status=400)
+    # Inner runs of spaces folded too, as texts_core.clean_folder_name does.
+    name = " ".join(name.split())
+    if not 1 <= len(name) <= FOLDER_NAME_MAX:
+        return _reason(422, "bad_name")
+    return name
+
+
+def _name_taken(state: TextsState, name: str, but: str | None = None) -> bool:
+    return any(f["name"] == name and f["id"] != but for f in state.folders.values())
+
+
+async def _big_body(request: web.Request) -> dict | web.Response:
+    """A texts body up to TEXT_MAX_BODY (413 above); not JSON - 400."""
+    if (request.content_length or 0) > TEXT_MAX_BODY:
+        return web.Response(status=413)
+    raw = await request.read()
+    if len(raw) > TEXT_MAX_BODY:
+        return web.Response(status=413)
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:
+        return web.Response(status=400)
+    shown = {
+        k: (v[:60] + "…" if isinstance(v, str) and len(v) > 60 else v) for k, v in body.items()
+    }
+    request.app[DECKS_STATE].calls.append((request.method, request.path_qs, body))
+    print(f"{request.method} {request.path_qs} {json.dumps(shown, ensure_ascii=False)}", flush=True)
+    return body if isinstance(body, dict) else web.Response(status=400)
+
+
+async def folders(request: web.Request) -> web.Response:
+    await _log(request)
+    state = request.app[TEXTS_STATE]
+    ordered = sorted(state.folders.values(), key=lambda f: (f["id"] != INBOX_ID, f["created"]))
+    return web.json_response({"folders": [_folder_json(request, f) for f in ordered]})
+
+
+async def create_folder(request: web.Request) -> web.Response:
+    state = request.app[TEXTS_STATE]
+    name = _folder_name(await _log(request))
+    if isinstance(name, web.Response):
+        return name
+    if _name_taken(state, name):
+        return _reason(409, "duplicate_name")
+    return web.json_response({"folder": _folder_json(request, state.add_folder(name))})
+
+
+async def rename_folder(request: web.Request) -> web.Response:
+    state = request.app[TEXTS_STATE]
+    name = _folder_name(await _log(request))
+    if isinstance(name, web.Response):
+        return name
+    folder = _folder_or_404(state, request.match_info["folder_id"])
+    if folder["id"] == INBOX_ID:
+        return _reason(409, "inbox")
+    if _name_taken(state, name, but=folder["id"]):
+        return _reason(409, "duplicate_name")
+    folder["name"] = name
+    # The folder's deck is renamed with it.
+    deck = request.app[DECKS_STATE].decks.get(folder["deck_id"] or "")
+    if deck is not None:
+        deck["name"] = name
+    return web.json_response({"folder": _folder_json(request, folder)})
+
+
+async def delete_folder(request: web.Request) -> web.Response:
+    state = request.app[TEXTS_STATE]
+    await _log(request)
+    folder = _folder_or_404(state, request.match_info["folder_id"])
+    if folder["id"] == INBOX_ID:
+        return _reason(409, "inbox")
+    moved = 0
+    for text in state.texts.values():
+        if text["folder_id"] == folder["id"]:
+            text["folder_id"] = INBOX_ID
+            moved += 1
+    # The deck stays a deck of its own, its cards in it.
+    del state.folders[folder["id"]]
+    return web.json_response({"moved": moved})
+
+
+async def folder_texts(request: web.Request) -> web.Response:
+    state = request.app[TEXTS_STATE]
+    await _log(request)
+    folder = _folder_or_404(state, request.match_info["folder_id"])
+    texts = sorted(
+        (t for t in state.texts.values() if t["folder_id"] == folder["id"]),
+        key=lambda t: t["created_at"],
+        reverse=True,
+    )
+    return web.json_response(
+        {"folder": _folder_json(request, folder), "texts": [_text_json(t) for t in texts]}
+    )
+
+
+def _text_input(paragraphs: list[str]) -> web.Response | None:
+    if not _has_words(paragraphs):
+        return _reason(422, "empty")
+    if sum(len(p) for p in paragraphs) > TEXT_MAX_CHARS:
+        return _reason(422, "too_long")
+    return None
+
+
+async def create_text(request: web.Request) -> web.Response:
+    state = request.app[TEXTS_STATE]
+    body = await _big_body(request)
+    if isinstance(body, web.Response):
+        return body
+    text, folder_id = body.get("text"), body.get("folder_id")
+    if not isinstance(text, str) or not (folder_id is None or isinstance(folder_id, str)):
+        return web.Response(status=400)
+    folder = state.inbox() if folder_id is None else _folder_or_404(state, folder_id)
+    paragraphs = _paragraphs_of(text)
+    if (refused := _text_input(paragraphs)) is not None:
+        return refused
+    same = next((t for t in state.texts.values() if t["hash"] == "\n".join(paragraphs)), None)
+    if same is not None:
+        return web.json_response({"text": _text_json(same), "duplicate": True})
+    # "The model" names the text: the wait the front shows.
+    await asyncio.sleep(request.app[DECKS_STATE].llm_delay)
+    title = " ".join(split_words(paragraphs[0])[1::2][:TITLE_WORDS])
+    made = state.add_text(text, title, folder["id"])
+    return web.json_response({"text": _text_json(made), "duplicate": False})
+
+
+async def get_text(request: web.Request) -> web.Response:
+    await _log(request)
+    return web.json_response({"text": _text_json(_text_or_404(request))})
+
+
+async def update_text(request: web.Request) -> web.Response:
+    state = request.app[TEXTS_STATE]
+    body = await _log(request)
+    title, folder_id = body.get("title"), body.get("folder_id")
+    if title is None and folder_id is None:
+        return web.Response(status=400)
+    if not all(v is None or isinstance(v, str) for v in (title, folder_id)):
+        return web.Response(status=400)
+    if title is not None:
+        title = " ".join(title.split())
+    if title is not None and not 1 <= len(title) <= TEXT_TITLE_MAX:
+        return _reason(422, "bad_name")
+    text = _text_or_404(request)
+    if folder_id is not None:
+        text["folder_id"] = _folder_or_404(state, folder_id)["id"]
+    if title is not None:
+        text["title"] = title
+    return web.json_response({"text": _text_json(text)})
+
+
+async def delete_text(request: web.Request) -> web.Response:
+    state = request.app[TEXTS_STATE]
+    await _log(request)
+    text = _text_or_404(request)
+    # A book with a chapter queued or translating is not deleted.
+    if any(ch["status"] in ("queued", "translating") for ch in text.get("chapters", [])):
+        return _reason(409, "translating")
+    del state.texts[text["id"]]
+    return web.Response(status=204)
+
+
+async def text_paragraphs(request: web.Request) -> web.Response:
+    await _log(request)
+    text = _text_or_404(request)
+    if text["kind"] != "text":
+        return _reason(409, "not_text")
+    paragraphs = [p for part in text["parts"] for p in part]
+    return web.json_response({"id": text["id"], "title": text["title"], "paragraphs": paragraphs})
+
+
+async def save_text_paragraphs(request: web.Request) -> web.Response:
+    state = request.app[TEXTS_STATE]
+    body = await _big_body(request)
+    if isinstance(body, web.Response):
+        return body
+    sent = body.get("paragraphs")
+    if not isinstance(sent, list) or not all(isinstance(p, str) for p in sent):
+        return web.Response(status=400)
+    text = _text_or_404(request)
+    if text["kind"] != "text":
+        return _reason(409, "not_text")
+    paragraphs = _paragraphs_of("\n".join(sent))
+    if (refused := _text_input(paragraphs)) is not None:
+        return refused
+    state.set_paragraphs(text, paragraphs)
+    return web.json_response({"text": _text_json(text)})
+
+
+# --- the chapters: the book's and the texts' ----------------------------------
+
+
+@dataclass(frozen=True)
+class Source:
+    """A chapter's paragraphs, each with its Russian side per sentence (a
+    book: the original; a Finnish text: "the model's" translation), and
+    where its ➕ goes."""
+
+    paragraphs: list[tuple[str, list[str]]]
+    text: dict | None  # the Finnish text, None for the book's chapter
+
+
+def _source(request: web.Request, chapter_id: object) -> Source | None:
+    if chapter_id == CHAPTER_ID:
+        return Source(CHAPTER_TEXT, None)
+    found = (
+        request.app[TEXTS_STATE].text_of_chapter(chapter_id)
+        if isinstance(chapter_id, str)
+        else None
+    )
+    if found is None:
+        return None
+    text, index = found
+    return Source([(p, _sentences_ru(p)) for p in text["parts"][index]], text)
+
+
+def _deck_of(request: web.Request, source: Source, *, create: bool) -> dict | None:
+    """Where ➕ goes: the chapter's deck in the book, the folder's deck in a
+    text (made by the first ➕, named as the folder)."""
+    decks = request.app[DECKS_STATE].decks
+    if source.text is None:
+        return decks[CHAPTER_DECK]
+    folder = request.app[TEXTS_STATE].folders[source.text["folder_id"]]
+    deck = decks.get(folder["deck_id"] or "")
+    if deck is None and create:
+        deck = {
+            "id": f"d-{folder['id']}-{next(request.app[DECKS_STATE].ids)}",
+            "name": folder["name"],
+            "chapter": None,
+        }
+        decks[deck["id"]] = deck
+        folder["deck_id"] = deck["id"]
+    return deck
 
 
 def _chapter_json() -> dict:
@@ -736,139 +1251,230 @@ def _chapter_json() -> dict:
         "part": None,
         "title": "Aamu",
         "book": {
-            "id": "b-1",
+            "id": BOOK_ID,
             "title": BOOK_TITLE,
             "kind": "book",
             "source_lang": "ru",
             "folder_id": BOOKS_FOLDER_ID,
         },
         "paragraphs": [split_words(text) for text, _ in CHAPTER_TEXT],
-        "next": None,
-    }
-
-
-# --- П11 Т1: folders and a Finnish text, in the contract's shapes (the front
-# side, texts-ui, extends this) -----------------------------------------------
-
-INBOX_ID = "f-inbox"
-BOOKS_FOLDER_ID = "f-books"
-YKI_ID = "f-yki"
-TEXT_ID = "t-1"
-TEXT_CHAPTER_ID = "tch-1"
-TEXT_PARAGRAPHS = [
-    "Kela maksaa asumistukea, jos tulot ovat pienet. Hakemus tehdään verkossa.",
-    "Hän asuu Helsingissä. Hän on opettaja ja käy töissä joka päivä.",
-    "Talo on vanha, mutta se on kaunis.",
-]
-
-
-def _texts() -> dict[str, dict]:
-    chapter = {"number": 1, "part": None, "title": "", "status": "done"}
-    return {
-        TEXT_ID: {
-            "id": TEXT_ID,
-            "kind": "text",
-            "title": "Пособие на жильё от Kela",
-            "source_lang": "fi",
-            "folder_id": INBOX_ID,
-            "created_at": "2026-12-04T10:00:00+00:00",
-            "chapters": [{"id": TEXT_CHAPTER_ID, **chapter}],
-        },
-        "b-1": {
-            "id": "b-1",
-            "kind": "book",
-            "title": BOOK_TITLE,
-            "source_lang": "ru",
-            "folder_id": BOOKS_FOLDER_ID,
-            "created_at": "2026-11-20T10:00:00+00:00",
-            "chapters": [{"id": CHAPTER_ID, **chapter, "title": "Aamu"}],
-        },
-    }
-
-
-def _folders() -> list[dict]:
-    texts = _texts().values()
-    return [
-        {
-            "id": folder_id,
-            "name": name,
-            "is_inbox": folder_id == INBOX_ID,
-            "texts": sum(1 for t in texts if t["folder_id"] == folder_id),
-            "deck_id": None,
-        }
-        for folder_id, name in [
-            (INBOX_ID, "📥 Входящие"),
-            (BOOKS_FOLDER_ID, "📚 Книги"),
-            (YKI_ID, "YKI"),
-        ]
-    ]
-
-
-async def folders(request: web.Request) -> web.Response:
-    await _log(request)
-    return web.json_response({"folders": _folders()})
-
-
-async def folder_texts(request: web.Request) -> web.Response:
-    await _log(request)
-    folder = next((f for f in _folders() if f["id"] == request.match_info["folder_id"]), None)
-    if folder is None:
-        return _reason(404, "not_found")
-    texts = [t for t in _texts().values() if t["folder_id"] == folder["id"]]
-    return web.json_response({"folder": folder, "texts": texts})
-
-
-async def get_text(request: web.Request) -> web.Response:
-    await _log(request)
-    text = _texts().get(request.match_info["text_id"])
-    if text is None:
-        return _reason(404, "not_found")
-    return web.json_response({"text": text})
-
-
-def _text_chapter_json() -> dict:
-    return {
-        "id": TEXT_CHAPTER_ID,
-        "number": 1,
-        "part": None,
-        "title": "",
-        "book": {
-            "id": TEXT_ID,
-            "title": _texts()[TEXT_ID]["title"],
-            "kind": "text",
-            "source_lang": "fi",
-            "folder_id": INBOX_ID,
-        },
-        "paragraphs": [split_words(text) for text in TEXT_PARAGRAPHS],
         "prev": None,
         "next": None,
     }
 
 
+def _text_chapter_json(text: dict, index: int) -> dict:
+    def neighbour(n: int) -> dict | None:
+        if not 0 <= n < len(text["chapter_ids"]):
+            return None
+        return {"id": text["chapter_ids"][n], "number": n + 1, "status": "done"}
+
+    return {
+        "id": text["chapter_ids"][index],
+        "number": index + 1,
+        "part": None,
+        "title": "",
+        "book": {
+            "id": text["id"],
+            "title": text["title"],
+            "kind": "text",
+            "source_lang": "fi",
+            "folder_id": text["folder_id"],
+        },
+        "paragraphs": [split_words(p) for p in text["parts"][index]],
+        "prev": neighbour(index - 1),
+        "next": neighbour(index + 1),
+    }
+
+
 async def chapter(request: web.Request) -> web.Response:
     await _log(request)
-    if request.match_info["chapter_id"] == TEXT_CHAPTER_ID:
-        return web.json_response(_text_chapter_json())
-    if request.match_info["chapter_id"] != CHAPTER_ID:
+    chapter_id = request.match_info["chapter_id"]
+    if chapter_id == CHAPTER_ID:
+        return web.json_response(_chapter_json())
+    found = request.app[TEXTS_STATE].text_of_chapter(chapter_id)
+    if found is None:
         return _reason(404, "not_found")
-    return web.json_response(_chapter_json())
+    return web.json_response(_text_chapter_json(*found))
 
 
-def _phrase_range(body: dict) -> tuple[int, int, int, int] | web.Response:
-    """(paragraph, start, end, the sentence's index) of a valid phrase
-    address, else the server's error (reader-phrase-api): 400 with no body
-    for bad types, 404 another chapter, 422 no such paragraph, 400 bad_range
-    unless 2 to 5 words (start, end inclusive) of one sentence."""
+# --- a tapped word: /api/lemma, /api/lookup, /api/cards, /api/tts -------------
+
+
+def _word_address(request: web.Request, body: dict) -> tuple[Source, int, int, str] | web.Response:
+    """(source, paragraph, token, the word) of a valid address, else the
+    server's error: 400 bad types, 404 no such chapter, 422 no such word."""
+    paragraph, token = body.get("paragraph"), body.get("token")
+    if not isinstance(body.get("chapter_id"), str) or not all(
+        isinstance(v, int) and not isinstance(v, bool) for v in (paragraph, token)
+    ):
+        return web.Response(status=400)
+    source = _source(request, body["chapter_id"])
+    if source is None:
+        return _reason(404, "not_found")
+    if not 0 <= paragraph < len(source.paragraphs):
+        return web.Response(status=422)
+    words = split_words(source.paragraphs[paragraph][0])[1::2]
+    if not 0 <= token < len(words):
+        return web.Response(status=422)
+    return source, paragraph, token, words[token]
+
+
+def _word_entry(word: str) -> tuple[str, str, str, str]:
+    """(lemma, pos, translation, form) as "the model" answers."""
+    key = word.casefold()
+    lemma, translation, form = (
+        STUB_WORDS.get(key)
+        or TEXT_WORDS.get(key)
+        or (
+            key,
+            "перевод слова (заглушка)",
+            "",
+        )
+    )
+    pos = (
+        "verb"
+        if "вр." in form or "накл." in form or "пассив" in form
+        else "adv"
+        if form == "наречие"
+        else "noun"
+    )
+    return lemma, pos, translation, form
+
+
+def _sentence_ru(source: Source, paragraph: int, token: int) -> tuple[str, str]:
+    """(the Finnish sentence, its Russian side) of word `token`."""
+    text, ru = source.paragraphs[paragraph]
+    span = sentence_of_word(text, token)
+    spans = split_sentences(text)
+    index = spans.index(span) if span in spans else 0
+    return (text[span[0] : span[1]] if span else text), ru[min(index, len(ru) - 1)]
+
+
+def _word_note(request: web.Request, deck: dict | None, lemma: str, pos: str) -> dict | None:
+    if deck is None:
+        return None
+    return next(
+        (
+            note
+            for note in request.app[DECKS_STATE].notes.values()
+            if note["deck_id"] == deck["id"] and note["lemma"] == lemma and note["pos"] == pos
+        ),
+        None,
+    )
+
+
+async def lemma(request: web.Request) -> web.Response:
+    found = _word_address(request, await _log(request))
+    if isinstance(found, web.Response):
+        return found
+    word = found[3]
+    lemma_, _, _, _ = _word_entry(word)
+    known = word.casefold() not in UNKNOWN_WORDS
+    return web.json_response(
+        {"surface": word, "lemmas": [lemma_] if known else [], "fst_flagged": not known}
+    )
+
+
+async def _llm_refusal(request: web.Request) -> web.Response | None:
+    state = request.app[DECKS_STATE]
+    failure = LLM_MODES[state.llm_mode]
+    if failure == (503, "no_openai"):
+        return _reason(*failure)
+    await asyncio.sleep(state.llm_delay)
+    return _reason(*failure) if failure is not None else None
+
+
+async def lookup(request: web.Request) -> web.Response:
+    found = _word_address(request, await _log(request))
+    if isinstance(found, web.Response):
+        return found
+    if (refused := await _llm_refusal(request)) is not None:
+        return refused
+    source, paragraph, token, word = found
+    lemma_, pos, translation, form = _word_entry(word)
+    known = word.casefold() not in UNKNOWN_WORDS
+    deck = _deck_of(request, source, create=False)
+    return web.json_response(
+        {
+            "surface": word,
+            "lemma": lemma_,
+            "pos": pos,
+            "in_dictionary": known,
+            "fst_flagged": not known,
+            "form_ru": form,
+            "translation_ru": translation,
+            "sentence_ru": _sentence_ru(source, paragraph, token)[1],
+            "puhekieli": None,
+            "cached": False,
+            "in_deck": _word_note(request, deck, lemma_, pos) is not None,
+        }
+    )
+
+
+async def save_word(request: web.Request) -> web.Response:
+    state = request.app[DECKS_STATE]
+    found = _word_address(request, await _log(request))
+    if isinstance(found, web.Response):
+        return found
+    failure = LLM_MODES[state.llm_mode]
+    if failure is not None:
+        return _reason(*failure)
+    source, paragraph, token, word = found
+    lemma_, pos, translation, _ = _word_entry(word)
+    async with state.lock:
+        deck = _deck_of(request, source, create=True)
+        if _word_note(request, deck, lemma_, pos) is not None:
+            return web.json_response({"status": "duplicate", "deck": deck["name"]})
+        example_fi, example_ru = _sentence_ru(source, paragraph, token)
+        state.add_note(
+            _note(
+                lemma_,
+                translation,
+                deck["id"],
+                pos=pos,
+                example_fi=example_fi,
+                example_ru=example_ru,
+            )
+        )
+    return web.json_response({"status": "saved", "deck": deck["name"]})
+
+
+async def word_tts(request: web.Request) -> web.Response:
+    found = _word_address(request, await _log(request))
+    if isinstance(found, web.Response):
+        return found
+    return web.Response(body=_beep_wav(), content_type="audio/wav")
+
+
+# --- phrases (П9, П10), in the book's chapter and in a Finnish text ----------
+
+
+@dataclass(frozen=True)
+class PhraseAt:
+    source: Source
+    paragraph: int
+    start: int
+    end: int
+    sentence: int
+
+
+def _phrase_range(request: web.Request, body: dict) -> PhraseAt | web.Response:
+    """A valid phrase address, else the server's error (reader-phrase-api):
+    400 with no body for bad types, 404 another chapter, 422 no such
+    paragraph, 400 bad_range unless 2 to 5 words (start, end inclusive) of
+    one sentence."""
     paragraph, start, end = body.get("paragraph"), body.get("start"), body.get("end")
     if not isinstance(body.get("chapter_id"), str) or not all(
         isinstance(v, int) and not isinstance(v, bool) for v in (paragraph, start, end)
     ):
         return web.Response(status=400)
-    if body["chapter_id"] != CHAPTER_ID:
+    source = _source(request, body["chapter_id"])
+    if source is None:
         return _reason(404, "not_found")
-    if not 0 <= paragraph < len(CHAPTER_TEXT):
+    if not 0 <= paragraph < len(source.paragraphs):
         return _reason(422, "no_paragraph")
-    text = CHAPTER_TEXT[paragraph][0]
+    text = source.paragraphs[paragraph][0]
     words = split_words(text)[1::2]
     bad = _reason(400, "bad_range")
     if not (0 <= start < end < len(words)):
@@ -878,40 +1484,57 @@ def _phrase_range(body: dict) -> tuple[int, int, int, int] | web.Response:
     sentence = sentence_of_word(text, start)
     if sentence is None or sentence != sentence_of_word(text, end):
         return bad
-    return paragraph, start, end, split_sentences(text).index(sentence)
+    return PhraseAt(source, paragraph, start, end, split_sentences(text).index(sentence))
 
 
-def _phrase_note(state: DecksState, phrase_fi: str) -> dict | None:
+def _phrase_note(request: web.Request, deck: dict | None, phrase_fi: str) -> dict | None:
+    if deck is None:
+        return None
     return next(
         (
             note
-            for note in state.notes.values()
+            for note in request.app[DECKS_STATE].notes.values()
             if note["kind"] == "pattern"
-            and note["deck_id"] == CHAPTER_DECK
+            and note["deck_id"] == deck["id"]
             and note["lemma"] == phrase_fi
         ),
         None,
     )
 
 
-def _surface(paragraph: int, start: int, end: int) -> str:
-    """Words start..end of a paragraph as they stand, the gaps between them
-    (commas too) included."""
-    pieces = split_words(CHAPTER_TEXT[paragraph][0])
+def _surface(at: PhraseAt, start: int, end: int) -> str:
+    """Words start..end of the paragraph as they stand, the gaps between
+    them (commas too) included."""
+    pieces = split_words(at.source.paragraphs[at.paragraph][0])
     return "".join(pieces[2 * start + 1 : 2 * end + 2])
 
 
-def _phrase(paragraph: int, start: int, end: int, sentence: int) -> dict:
+def _words_of(surfaces: list[str]) -> list[dict]:
+    """The breakdown, the text's words known too."""
+    out = []
+    for surface in surfaces:
+        lemma_, _, translation, form = _word_entry(surface)
+        if surface.casefold() not in STUB_WORDS and surface.casefold() not in TEXT_WORDS:
+            lemma_, translation, form = "", "", ""
+        out.append(
+            {"surface": surface, "lemma": lemma_, "form_ru": form, "translation_ru": translation}
+        )
+    return out
+
+
+def _phrase(at: PhraseAt) -> dict:
     """/api/phrase v2 (П10): a set phrase in its dictionary form, a free
     combination as in the text (the first letter lowered when the stub
-    "knows" the word), a breakdown per word, a note and the 💡 pick."""
-    words = split_words(CHAPTER_TEXT[paragraph][0])[1::2][start : end + 1]
-    surface = _surface(paragraph, start, end)
+    "knows" the word), a breakdown per word, a note and the 💡 pick. In a
+    Finnish text sentence_ru is the sentence's translation."""
+    text, ru = at.source.paragraphs[at.paragraph]
+    words = split_words(text)[1::2][at.start : at.end + 1]
+    surface = _surface(at, at.start, at.end)
     known = PHRASES.get(tuple(word.casefold() for word in words), {})
     phrase_fi = known.get("phrase_fi")
     if phrase_fi is None:
         first = words[0]
-        lower = STUB_WORDS.get(first.casefold(), ("",))[0] != ""
+        lower = first.casefold() in STUB_WORDS or first.casefold() in TEXT_WORDS
         phrase_fi = first[0].lower() + surface[1:] if lower and first[0].isupper() else surface
     suggestion = None
     if "suggestion" in known:
@@ -919,56 +1542,51 @@ def _phrase(paragraph: int, start: int, end: int, sentence: int) -> dict:
         suggestion = {
             "start": s_start,
             "end": s_end,
-            "surface": _surface(paragraph, s_start, s_end),
+            "surface": _surface(at, s_start, s_end),
             "phrase_ru": phrase_ru,
         }
-    ru = CHAPTER_TEXT[paragraph][1]
     return {
         "phrase_fi": phrase_fi,
         "surface": surface,
         "translation_ru": known.get("translation_ru", "сочетание без перевода (заглушка)"),
         "is_idiom": known.get("is_idiom", False),
-        "sentence_ru": ru[min(sentence, len(ru) - 1)],
+        "sentence_ru": ru[min(at.sentence, len(ru) - 1)],
         "unknown_words": [word for word in words if word.casefold() in UNKNOWN_WORDS],
-        "words": _words(words),
+        "words": _words_of(words),
         "note_ru": known.get("note_ru", ""),
         "suggestion": suggestion,
     }
 
 
 async def phrase(request: web.Request) -> web.Response:
-    state = request.app[DECKS_STATE]
-    found = _phrase_range(await _log(request))
-    if isinstance(found, web.Response):
-        return found
-    failure = LLM_MODES[state.llm_mode]
-    if failure == (503, "no_openai"):
-        return _reason(*failure)
-    await asyncio.sleep(state.llm_delay)
-    if failure is not None:
-        return _reason(*failure)
-    answer = _phrase(*found)
-    answer["in_deck"] = _phrase_note(state, answer["phrase_fi"]) is not None
+    at = _phrase_range(request, await _log(request))
+    if isinstance(at, web.Response):
+        return at
+    if (refused := await _llm_refusal(request)) is not None:
+        return refused
+    answer = _phrase(at)
+    deck = _deck_of(request, at.source, create=False)
+    answer["in_deck"] = _phrase_note(request, deck, answer["phrase_fi"]) is not None
     return web.json_response(answer)
 
 
 async def phrase_cards(request: web.Request) -> web.Response:
     state = request.app[DECKS_STATE]
-    found = _phrase_range(await _log(request))
-    if isinstance(found, web.Response):
-        return found
-    answer = _phrase(*found)
+    at = _phrase_range(request, await _log(request))
+    if isinstance(at, web.Response):
+        return at
+    answer = _phrase(at)
     async with state.lock:
-        if _phrase_note(state, answer["phrase_fi"]) is not None:
-            return web.json_response({"status": "duplicate", "deck": CHAPTER_NAME})
-        paragraph, _, _, sentence = found
-        text = CHAPTER_TEXT[paragraph][0]
-        start, end = split_sentences(text)[sentence]
+        deck = _deck_of(request, at.source, create=True)
+        if _phrase_note(request, deck, answer["phrase_fi"]) is not None:
+            return web.json_response({"status": "duplicate", "deck": deck["name"]})
+        text = at.source.paragraphs[at.paragraph][0]
+        start, end = split_sentences(text)[at.sentence]
         state.add_note(
             _note(
                 answer["phrase_fi"],
                 answer["translation_ru"],
-                CHAPTER_DECK,
+                deck["id"],
                 kind="pattern",
                 pos=None,
                 example_fi=text[start:end],
@@ -978,13 +1596,13 @@ async def phrase_cards(request: web.Request) -> web.Response:
                 is_idiom=answer["is_idiom"],
             )
         )
-    return web.json_response({"status": "saved", "deck": CHAPTER_NAME})
+    return web.json_response({"status": "saved", "deck": deck["name"]})
 
 
 async def phrase_tts(request: web.Request) -> web.Response:
-    found = _phrase_range(await _log(request))
-    if isinstance(found, web.Response):
-        return found
+    at = _phrase_range(request, await _log(request))
+    if isinstance(at, web.Response):
+        return at
     return web.Response(body=_beep_wav(), content_type="audio/wav")
 
 
@@ -993,12 +1611,15 @@ async def set_llm(request: web.Request) -> web.Response:
     if mode not in LLM_MODES:
         return web.Response(status=404, text=f"modes: {', '.join(LLM_MODES)}\n")
     request.app[DECKS_STATE].llm_mode = mode
-    return web.Response(text=f"the lemma edit and /api/phrase now answer: {mode}\n")
+    return web.Response(
+        text=f"the lemma edit, /api/lookup, /api/cards and /api/phrase now answer: {mode}\n"
+    )
 
 
 async def undelete(request: web.Request) -> web.Response:
     request.app[DECKS_STATE].reset()
-    return web.Response(text="decks and words are back to the seed\n")
+    request.app[TEXTS_STATE].reset()
+    return web.Response(text="decks, words, folders and texts are back to the seed\n")
 
 
 def make_decks_stub_app(
@@ -1008,10 +1629,13 @@ def make_decks_stub_app(
     state = DecksState(llm_delay=llm_delay, llm_mode=llm_mode, delete_delay=delete_delay)
     state.reset()
     app[DECKS_STATE] = state
-    # The books tab lists the chapter: the way in for the phrase drag (П9).
+    texts = TextsState()
+    texts.reset()
+    app[TEXTS_STATE] = texts
+    # The old books tab (/api/books, no longer asked by the front since П11).
     app[BOOKS] = [
         {
-            "id": "b-1",
+            "id": BOOK_ID,
             "title": BOOK_TITLE,
             "chapters": [
                 {"id": CHAPTER_ID, "number": 1, "part": None, "title": "Aamu", "status": "done"}
@@ -1021,9 +1645,21 @@ def make_decks_stub_app(
     app.router.add_get("/stub/llm/{mode}", set_llm)
     app.router.add_get("/stub/undelete", undelete)
     app.router.add_get("/api/chapters/{chapter_id}", chapter)
+    app.router.add_post("/api/lemma", lemma)
+    app.router.add_post("/api/lookup", lookup)
+    app.router.add_post("/api/cards", save_word)
+    app.router.add_post("/api/tts", word_tts)
     app.router.add_get("/api/folders", folders)
+    app.router.add_post("/api/folders", create_folder)
+    app.router.add_patch("/api/folders/{folder_id}", rename_folder)
+    app.router.add_delete("/api/folders/{folder_id}", delete_folder)
     app.router.add_get("/api/folders/{folder_id}/texts", folder_texts)
+    app.router.add_post("/api/texts", create_text)
     app.router.add_get("/api/texts/{text_id}", get_text)
+    app.router.add_patch("/api/texts/{text_id}", update_text)
+    app.router.add_delete("/api/texts/{text_id}", delete_text)
+    app.router.add_get("/api/texts/{text_id}/paragraphs", text_paragraphs)
+    app.router.add_put("/api/texts/{text_id}/paragraphs", save_text_paragraphs)
     app.router.add_get("/api/decks", list_decks)
     app.router.add_post("/api/decks", create_deck)
     app.router.add_patch("/api/decks/{deck_id}", rename_deck)
@@ -1045,14 +1681,19 @@ def make_decks_stub_app(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--port", type=int, default=8099)
-    parser.add_argument("--llm-delay", type=float, default=1.5, help="seconds a lemma edit takes")
+    parser.add_argument(
+        "--llm-delay",
+        type=float,
+        default=1.5,
+        help="seconds a model call takes (lookup, phrase, lemma edit, a new text's title)",
+    )
     parser.add_argument("--llm-mode", choices=sorted(LLM_MODES), default="ok")
     parser.add_argument("--delete-delay", type=float, default=0.4, help="seconds a delete takes")
     args = parser.parse_args()
     app = make_decks_stub_app(
         llm_delay=args.llm_delay, llm_mode=args.llm_mode, delete_delay=args.delete_delay
     )
-    print(f"http://localhost:{args.port}/?screen=decks", flush=True)
+    print(f"http://localhost:{args.port}/?screen=texts", flush=True)
     web.run_app(app, host="127.0.0.1", port=args.port, print=None)
 
 

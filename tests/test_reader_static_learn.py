@@ -128,8 +128,8 @@ def test_screen_learn_query_parameter_and_no_hash_writes():
 
 
 def test_switcher_on_both_root_screens():
-    assert '"📖 Книги"' in APP_JS and '"📚 Учить"' in APP_JS
-    assert 'switcher("books")' in _function("showBooks")
+    assert '"📄 Тексты"' in APP_JS and '"📚 Учить"' in APP_JS
+    assert 'switcher("texts")' in _function("showTexts")
     assert 'switcher("learn")' in _function("showLearn")
 
 

@@ -13,7 +13,7 @@ from kielikaveri.reader.app import STATIC_DIR, make_app
 APP_JS = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
 INDEX_HTML = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
 
-# api("api/books"), api(`api/chapters/${id}`), request("api/tts", { body: ... }),
+# api("api/folders"), api(`api/chapters/${id}`), request("api/tts", { body: ... }),
 # request(`api/notes/${id}`, { method: "DELETE" }), api(..., { method: "PATCH", body })
 CALL_RE = re.compile(
     r"""\b(api|request)\(\s*(["`])(api/[^"`]*)\2\s*"""
@@ -32,6 +32,10 @@ DECKS_PREFIXES = ("/api/decks", "/api/notes/")
 # П9's /api/phrase* come from the server branch (reader-phrase-api),
 # checked against make_app once it is merged (test_reader_static_phrase.py).
 PHRASE_PREFIX = "/api/phrase"
+# П11's /api/folders* and /api/texts* come from the server branch
+# (texts-core), checked against make_app once it is merged
+# (test_reader_static_texts.py).
+TEXTS_PREFIXES = ("/api/folders", "/api/texts")
 
 
 def learn_merged(routes: dict[str, set[str]]) -> bool:
@@ -46,6 +50,10 @@ def phrase_merged(routes: dict[str, set[str]]) -> bool:
     return "/api/phrase" in routes
 
 
+def texts_merged(routes: dict[str, set[str]]) -> bool:
+    return "/api/folders" in routes
+
+
 def unmerged(path: str, routes: dict[str, set[str]]) -> bool:
     """A path whose server branch is not merged yet."""
     if path.startswith(LEARN_PREFIX):
@@ -54,6 +62,8 @@ def unmerged(path: str, routes: dict[str, set[str]]) -> bool:
         return not decks_merged(routes)
     if path.startswith(PHRASE_PREFIX):
         return not phrase_merged(routes)
+    if path.startswith(TEXTS_PREFIXES):
+        return not texts_merged(routes)
     return False
 
 
@@ -115,7 +125,9 @@ def test_existing_paths_match_make_app_routes():
             continue
         assert path in routes, path
         assert methods <= routes[path], (path, methods, routes[path])
-    assert "/api/books" in calls
+    # П11: the texts tab replaced the books list.
+    assert "/api/books" not in calls
+    assert "/api/folders" in calls
     assert "/api/chapters/{}" in calls
 
 
