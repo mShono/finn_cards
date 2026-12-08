@@ -5,7 +5,7 @@ schema name, /add's chat turn a mock."""
 
 import io
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -27,8 +27,10 @@ from bot_helpers import (
 )
 from conftest import add_users, copy_db
 from reader_helpers import FakeOpenAI
-from sqlalchemy import select
+from sqlalchemy import select, update
+from test_instructions import AT_HOME, answer
 
+from kielikaveri.bot import instructions as bot_instructions
 from kielikaveri.bot import texts as bot_texts
 from kielikaveri.bot.add import AddStates
 from kielikaveri.bot.handlers import MAIN_KEYBOARD, SEND_TEXT_HINT
@@ -42,6 +44,14 @@ from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.folders import BOOKS_NAME, INBOX_NAME
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus, Deck, Folder, Note
 from kielikaveri.ingest import TokenUsage
+from kielikaveri.instructions import (
+    APPEND,
+    GRAMMAR,
+    INTENT_SCHEMA_NAME,
+    MOVE,
+    RENAME,
+    TEXT_ACTION,
+)
 from kielikaveri.reader.fi_lookup import FI_LOOKUP_SCHEMA_NAME
 from kielikaveri.reader.fi_phrase import FI_PHRASE_SCHEMA_NAME
 from kielikaveri.texts_core import TITLE_SCHEMA_NAME
@@ -122,12 +132,17 @@ def _with_sentence(payload: dict, answer: dict) -> dict:
     return answer
 
 
+# The instruction's answer: a test sets it before sending Russian.
+INSTRUCTION = {"answer": answer(kind=GRAMMAR, reply_ru="Ответ по грамматике.")}
+
+
 def texts_openai() -> FakeOpenAI:
-    """The fi lookup, the fi phrase and the title; any other call (the
-    lemma or forms settling) fails the test. PHRASE and WORDS are read at
-    call time: a test may patch them."""
+    """The fi lookup, the fi phrase, the title and the instruction; any
+    other call (the lemma or forms settling) fails the test. PHRASE, WORDS
+    and INSTRUCTION are read at call time: a test may patch them."""
     return FakeOpenAI(
         {
+            INTENT_SCHEMA_NAME: lambda p: INSTRUCTION["answer"],
             TITLE_SCHEMA_NAME: lambda p: {"title": LONG_FI_TITLE},
             FI_LOOKUP_SCHEMA_NAME: lambda p: _with_sentence(p, WORDS[p["word"]]),
             FI_PHRASE_SCHEMA_NAME: lambda p: _with_sentence(p, PHRASE),
@@ -144,7 +159,9 @@ async def session_factory(db_template, tmp_path):
     await engine.dispose()
 
 
-def tg_document_update(update_id: int, file_name: str, size: int) -> Update:
+def tg_document_update(
+    update_id: int, file_name: str, size: int, caption: str | None = None
+) -> Update:
     return Update(
         update_id=update_id,
         message=TgMessage(
@@ -159,6 +176,7 @@ def tg_document_update(update_id: int, file_name: str, size: int) -> Update:
                 mime_type="text/plain",
                 file_size=size,
             ),
+            caption=caption,
         ),
     )
 
@@ -167,6 +185,7 @@ def tg_document_update(update_id: int, file_name: str, size: int) -> Update:
 async def routed(session_factory, monkeypatch):
     fake = texts_openai()
     monkeypatch.setattr(bot_texts, "make_client", lambda *a, **k: fake)
+    monkeypatch.setattr(bot_instructions, "make_client", lambda *a, **k: fake)
     check = AsyncMock(return_value=("Ответ по-русски", False, [], TokenUsage(1, 1, 2)))
     monkeypatch.setattr("kielikaveri.bot.add.check_and_suggest", check)
     content = {"bytes": b""}
@@ -200,9 +219,11 @@ async def routed(session_factory, monkeypatch):
     async def tap(data: str) -> list[SendMessage]:
         return await feed(tg_callback_update(len(telegram.sent) + 1, data))
 
-    async def upload(text: str, encoding: str = "utf-8", name: str = "teksti.txt"):
+    async def upload(
+        text: str, encoding: str = "utf-8", name: str = "teksti.txt", caption: str | None = None
+    ):
         content["bytes"] = text.encode(encoding)
-        update = tg_document_update(len(telegram.sent) + 1, name, len(content["bytes"]))
+        update = tg_document_update(len(telegram.sent) + 1, name, len(content["bytes"]), caption)
         return await feed(update)
 
     yield SimpleNamespace(
@@ -496,13 +517,15 @@ async def test_a_phrase_words_plus_keeps_the_lemma_on_its_button(
 @pytest.mark.parametrize(
     "text", [RUSSIAN, "проверь мой финский: Minä asun Helsingissä nyt jo kauan"]
 )
-async def test_russian_goes_to_the_old_chat_and_never_to_texts(routed, session_factory, text):
+async def test_russian_is_an_instruction_never_a_text_nor_add(routed, session_factory, text):
     [reply] = await routed.send(text)
 
-    assert reply.text == "Ответ по-русски"
-    routed.check.assert_awaited_once()
+    assert reply.text == "Ответ по грамматике."
+    [call] = routed.fake.calls(INTENT_SCHEMA_NAME)
+    assert call["input"] == text
+    assert len(routed.fake.requests) == 1
+    routed.check.assert_not_awaited()
     assert await _books(session_factory) == []
-    assert routed.fake.requests == []
 
 
 async def test_finnish_while_add_waits_for_an_answer_goes_to_add(routed, session_factory):
@@ -608,4 +631,171 @@ async def test_the_users_text_never_reaches_the_log(routed, caplog):
     ]
     for line in lines:
         for secret in secrets:
+            assert secret not in line, (secret, line)
+
+
+# --- Russian: instructions (Т4) --------------------------------------------------------
+
+
+@pytest.fixture
+def instruct(monkeypatch):
+    """Sets the model's answer to the next instruction."""
+
+    def set_answer(**fields):
+        monkeypatch.setitem(INSTRUCTION, "answer", answer(**fields))
+
+    return set_answer
+
+
+async def test_how_to_say_answers_with_pluses_into_common(routed, session_factory, monkeypatch):
+    monkeypatch.setitem(INSTRUCTION, "answer", AT_HOME)
+
+    [reply] = await routed.send("как сказать по-фински «я дома»?")
+
+    assert reply.text.startswith("🇫🇮 Olen talossa.\nОбратно: Я в доме.\n• talossa - talo: дом")
+    labels = [b.text for b in _buttons(reply)]
+    assert labels == ["➕ Olen talossa.", "➕ talo", "➕ Mä oon himas."]
+
+    [saved] = await routed.tap(_buttons(reply)[1].callback_data)
+
+    assert saved.text == "➕ «talo» - в колоде «Общая»."
+    assert await _notes(session_factory) == [("talo", "substantiivi", "word", "Общая")]
+
+
+async def test_move_puts_the_latest_text_into_the_folder(routed, session_factory, instruct):
+    await routed.send(LONG_FI)
+    [book] = await _books(session_factory)
+    async with session_factory() as session:
+        session.add(Folder(user_id=1, name="YKI"))
+        await session.commit()
+    instruct(kind=TEXT_ACTION, action=MOVE, folder="yki")
+
+    [reply] = await routed.send("положи в папку yki")
+
+    assert reply.text == f"📁 «{LONG_FI_TITLE}» - в папке «YKI»."
+    assert parse_qs(urlsplit(_buttons(reply)[0].web_app.url).query)["id"] == [book.id]
+    [book] = await _books(session_factory)
+    assert await _folder_name(session_factory, book.folder_id) == "YKI"
+
+
+@pytest.mark.parametrize("yes", [True, False], ids=["create", "decline"])
+async def test_a_missing_folder_is_created_only_on_yes(routed, session_factory, instruct, yes):
+    await routed.send(LONG_FI)
+    instruct(kind=TEXT_ACTION, action=MOVE, folder="Kela")
+
+    [question] = await routed.send("положи в папку Kela")
+    create, decline = _buttons(question)
+    [reply] = await routed.tap((create if yes else decline).callback_data)
+
+    assert question.text == "Папки «Kela» нет. Создать?"
+    [book] = await _books(session_factory)
+    folder = await _folder_name(session_factory, book.folder_id)
+    if yes:
+        assert (reply.text, folder) == (f"📁 «{LONG_FI_TITLE}» - в папке «Kela».", "Kela")
+    else:
+        assert (reply.text, folder) == ("Хорошо, не переношу.", INBOX_NAME)
+    # The button is spent either way.
+    assert await routed.tap(create.callback_data) == []
+
+
+async def test_rename_names_the_latest_text(routed, session_factory, instruct):
+    await routed.send(LONG_FI)
+    instruct(kind=TEXT_ACTION, action=RENAME, title="Погода")
+
+    [reply] = await routed.send("назови Погода")
+
+    assert reply.text == "✏️ Назвала текст «Погода»."
+    [book] = await _books(session_factory)
+    assert book.title == "Погода"
+
+
+async def test_append_joins_the_latest_text_to_the_one_before(routed, session_factory, instruct):
+    await routed.send(LONG_FI)
+    second = "Illalla sataa vettä ja tuulee kovasti meren rannalla."
+    await routed.send(second)
+    instruct(kind=TEXT_ACTION, action=APPEND)
+
+    [reply] = await routed.send("это продолжение")
+
+    [book] = await _books(session_factory)
+    assert reply.text == f"🔗 Дописала к тексту «{book.title}»."
+    async with session_factory() as session:
+        [chapter] = (await session.scalars(select(BookChapter))).all()
+    assert chapter.fi_paragraphs == [*LONG_FI.split("\n"), second]
+
+
+async def test_without_a_recent_text_it_asks_which_of_three(routed, session_factory, instruct):
+    for n in range(4):
+        await routed.send(f"Tämä on minun tekstini numero {n} ja se on pitkä.")
+    async with session_factory() as session:
+        # All stored an hour ago: none is "the last text" any more.
+        old = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=1)
+        await session.execute(update(Book).values(created_at=old))
+        await session.commit()
+    instruct(kind=TEXT_ACTION, action=RENAME, title="Третий")
+
+    [question] = await routed.send("назови Третий")
+
+    assert question.text == "К какому тексту?"
+    picks = _buttons(question)
+    assert len(picks) == 3
+    [reply] = await routed.tap(picks[2].callback_data)
+    assert reply.text == "✏️ Назвала текст «Третий»."
+    assert sorted(b.title for b in await _books(session_factory)).count("Третий") == 1
+
+
+async def test_a_txt_caption_acts_on_that_file(routed, session_factory, instruct):
+    await routed.upload(LONG_FI)
+    await routed.send("Illalla sataa vettä ja tuulee kovasti meren rannalla.")
+    instruct(kind=TEXT_ACTION, action=RENAME, title="Из файла")
+
+    # The same file again: the stored one, not the newest text, is meant.
+    replies = await routed.upload(LONG_FI, caption="назови Из файла")
+
+    assert replies[-1].text == "✏️ Назвала текст «Из файла»."
+    first, newest = sorted(await _books(session_factory), key=lambda b: b.created_at)
+    assert (first.title, newest.title) == ("Из файла", LONG_FI_TITLE)
+
+
+@pytest.mark.parametrize("data", ["instr:pick:000000000000:0", "instr:mk:000000000000"])
+async def test_a_stale_instruction_button_alerts(routed, data):
+    sent_before = len(routed.telegram.sent)
+
+    assert await routed.tap(data) == []
+    [alert] = routed.telegram.sent[sent_before:]
+    assert (alert.text, alert.show_alert) == (bot_texts.STALE_TEXT, True)
+
+
+async def test_without_openai_an_instruction_says_so(routed, session_factory):
+    routed.settings["value"] = make_settings(openai_api_key="", reader_url=READER_URL)
+
+    [reply] = await routed.send(RUSSIAN)
+
+    assert reply.text == "Ответить не могу - не настроен OpenAI."
+    assert routed.fake.requests == []
+
+
+async def test_an_instructions_text_never_reaches_the_log(routed, caplog, monkeypatch):
+    caplog.set_level(logging.DEBUG)
+    await routed.send(LONG_FI)
+    monkeypatch.setitem(INSTRUCTION, "answer", AT_HOME)
+    [reply] = await routed.send("как сказать «я дома»")
+    for button in _buttons(reply):
+        await routed.tap(button.callback_data)
+    monkeypatch.setitem(INSTRUCTION, "answer", answer(kind=TEXT_ACTION, action=MOVE, folder="Kela"))
+    [question] = await routed.send("положи в папку Kela")
+    await routed.tap(_buttons(question)[0].callback_data)
+
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if "event=update_received.detail" not in r.getMessage()
+        and (r.name.startswith(("kielikaveri", "finn_cards")) or r.levelno >= logging.INFO)
+    ]
+    assert any(
+        "event=instructions.text_action action=move_to_folder done=True" in line for line in lines
+    )
+    assert any("event=texts.chat_card status=saved" in line for line in lines)
+    for line in lines:
+        for secret in ("дома", "Kela", "talo", "Olen", "himas", "Обратно", LONG_FI_TITLE):
             assert secret not in line, (secret, line)

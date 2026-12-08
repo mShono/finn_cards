@@ -170,7 +170,7 @@ async def test_add_saves_into_the_picked_deck(routed):
 
 async def test_add_new_deck_creates_it_and_saves_the_words(routed):
     await _two_decks(routed["session_factory"])
-    picker = (await routed["send"]("добавь hakea"))[-1]
+    picker = (await routed["send"]("/add hakea"))[-1]
     (new_deck,) = [d for d in callback_data(picker) if d.startswith("addnewdeck:")]
 
     sent = await routed["tap"](new_deck)
@@ -189,7 +189,7 @@ async def test_add_new_deck_creates_it_and_saves_the_words(routed):
 @pytest.mark.parametrize("text", ["🗂 Колоды", "/decks"])
 async def test_decks_entry_during_deck_pick_keeps_the_pick_working(routed, text):
     book_id = await _two_decks(routed["session_factory"])
-    picker = (await routed["send"]("добавь hakea"))[-1]
+    picker = (await routed["send"]("/add hakea"))[-1]
     data_before = await routed["get_data"]()
 
     sent = await routed["send"](text)
@@ -208,7 +208,7 @@ async def test_decks_entry_during_deck_pick_keeps_the_pick_working(routed, text)
 
 async def test_decks_entry_during_deck_pick_then_new_deck_still_works(routed):
     await _two_decks(routed["session_factory"])
-    picker = (await routed["send"]("добавь hakea"))[-1]
+    picker = (await routed["send"]("/add hakea"))[-1]
     await routed["send"]("🗂 Колоды")
     (new_deck,) = [d for d in callback_data(picker) if d.startswith("addnewdeck:")]
 

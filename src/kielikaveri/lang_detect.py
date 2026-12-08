@@ -140,11 +140,15 @@ def english_markers(found: list[str]) -> int:
     return sum(1 for word in found if word.lower() in ENGLISH_MARKERS)
 
 
+def has_cyrillic(text: str) -> bool:
+    return _CYRILLIC_RE.search(text) is not None
+
+
 def message_lang(text: str) -> str | None:
     """A chat message: "ru" if there is any Cyrillic at all (a Russian
     message is an instruction even when it quotes Finnish: «проверь мой
     финский: …»), "fi", "en" (not Finnish), or None for no words."""
-    if _CYRILLIC_RE.search(text):
+    if has_cyrillic(text):
         return RUSSIAN
     found = words(text)
     if not found:

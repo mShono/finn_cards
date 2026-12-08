@@ -135,9 +135,9 @@ async def test_add_prompt_during_deck_naming_drops_the_naming(routed, text):
     assert replies[-1].startswith("Просто")
     assert await routed["get_state"]() is None
 
-    # The next text goes to the chat, not into a deck name (Russian: the
-    # old chat; Finnish goes to bot/texts.py since П11)
-    await routed["send"]("Как сказать «я учу финский»?")
+    # The next text goes to the chat, not into a deck name (a plain Russian
+    # message is an instruction since Т4: /add is the old chat's way in)
+    await routed["send"]("/add Как сказать «я учу финский»?")
     routed["check"].assert_awaited_once()
     assert await _deck_names(routed["session_factory"]) == []
 
@@ -189,7 +189,7 @@ async def test_navigation_during_question_drops_the_question(routed, text):
     assert await routed["get_state"]() is None
 
     # The next text is a fresh one, not an answer about "kuusi"
-    await routed["send"]("Где живёт Калле?")
+    await routed["send"]("/add Где живёт Калле?")
     routed["check"].assert_awaited_once()
     assert routed["check"].await_args.kwargs["context_text"] is None
 

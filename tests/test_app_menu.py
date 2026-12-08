@@ -1,5 +1,5 @@
 """The bot's menu and its ways into the Mini App (plan 2026-11-20-kirjakaveri-
-reader, П5, П6/К3, П8/8.1, П11): the commands menu is /app, /add, /help; the
+reader, П5, П6/К3, П8/8.1, П11): the commands menu is /app, /add, /help (/help no longer names /add); the
 persistent keyboard is «📱 Приложение» alone; /app and 📱 hand out the Mini
 App's inline web_app button, the old entries (/read, /learn, 📚, /decks, 🗂,
 /delete) a button to their own screen, old inline buttons in the chat history
@@ -203,7 +203,7 @@ async def test_help_describes_the_new_menu():
 
     text = message.answer.await_args.args[0]
     assert "/app" in text
-    assert "/add" in text
+    assert "/add" not in text
     assert ".txt" in text
     for gone in ("/read", "/decks", "/learn", "/delete", "/start"):
         assert gone not in text
@@ -425,11 +425,10 @@ async def test_old_add_button_hints(routed):
     assert [m.text for m in sent] == [SEND_TEXT_HINT]
 
 
-@pytest.mark.parametrize("text", ["/add hakea", "добавь hakea"])
-async def test_add_saves_into_the_picked_deck(routed, text):
+async def test_add_saves_into_the_picked_deck(routed):
     book_id = await _two_decks(routed["session_factory"])
 
-    picker = (await routed["send"](text))[-1]
+    picker = (await routed["send"]("/add hakea"))[-1]
     assert picker.text == "В какую колоду добавить?"
     (pick,) = [d for d in callback_data(picker) if d.endswith(f":{book_id}")]
     assert pick.startswith("adddeck:")
@@ -462,7 +461,7 @@ async def test_add_new_deck_creates_it_and_saves_the_words(routed):
 @pytest.mark.parametrize("text", ["/help", "🗂 Колоды", "/decks"])
 async def test_browsing_during_deck_pick_keeps_the_pick_working(routed, text):
     book_id = await _two_decks(routed["session_factory"])
-    picker = (await routed["send"]("добавь hakea"))[-1]
+    picker = (await routed["send"]("/add hakea"))[-1]
 
     sent = await routed["send"](text)
 
