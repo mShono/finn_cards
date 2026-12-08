@@ -284,7 +284,7 @@ async def delete_note(session: AsyncSession, user_id: int, note_id: str) -> Dele
     deck_name = deck.name if deck else None
 
     # Two requests for one genuine double-tap both pass the None-check
-    # above (neither has committed yet) - same race class as ingest_cache.
+    # above (neither has committed yet) - same race class as two ➕ of one word.
     # There's nothing to claim ahead of the first await here (the note to
     # delete isn't known until session.get() itself returns), so the note
     # DELETE's rowcount is the guard instead: only the invocation that

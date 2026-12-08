@@ -1,8 +1,7 @@
 """A book sent as a .txt document (plan 2026-11-20-kirjakaveri-reader, "П1").
 
-No upload button: the bot notices a .txt outside the free-text input states,
-stores it split into chapters and asks whether to translate it. "Да" queues
-chapter 1 for the background translator (translate/worker.py); later
+No upload button: the bot notices a .txt, stores it split into chapters
+and asks whether to translate it. "Да" queues chapter 1 for the background translator (translate/worker.py); later
 chapters are queued by the reader as the previous one is opened. A failed
 chapter comes back with a retry button.
 
@@ -54,7 +53,6 @@ logger = logging.getLogger(__name__)
 router = Router(name="books")
 
 NOT_TXT_TEXT = "Книги принимаю только в .txt. Другие файлы пока не читаю."
-BUSY_TEXT = "Сейчас жду от тебя ответ на прошлый вопрос. Ответь или нажми /start, потом пришли книгу ещё раз."
 UNDECODABLE_TEXT = "Не смогла прочитать файл как текст. Пришли книгу в .txt (UTF-8 или cp1251)."
 TOO_SHORT_TEXT = "В файле почти нет текста - это точно книга?"
 TOO_MANY_CHAPTERS_TEXT = (
@@ -165,25 +163,16 @@ async def send_chapter_event(bot: Bot, event: ChapterEvent) -> None:
     )
 
 
-# Registered before add.py's catch-all; a document has no text, so the two
-# never compete - the ordering only matters for readability of main.py.
 @router.message(F.document)
 async def book_upload(
     message: Message,
     bot: Bot,
-    raw_state: str | None,
-    input_states: set[str],
     session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
     breaker: CallBreaker,
 ) -> None:
     if not _is_txt(message):
         await message.answer(NOT_TXT_TEXT)
-        return
-    # A pending deck name or card value must not be silently abandoned by a
-    # file - the user decided books are only noticed outside input modes.
-    if raw_state in input_states:
-        await message.answer(BUSY_TEXT)
         return
     stored = await _store_upload(message, bot, session_factory, settings, breaker)
     # A Russian caption is an instruction about this file ("положи в папку

@@ -17,12 +17,12 @@ The language is told without a model (lang_detect.message_lang):
   before this one). It never becomes a text.
 
 A breakdown's ➕ buttons and the English text waiting for its answer are
-kept in this process's memory (PendingStore), not in FSM data: a tap on
-📱 or /start clears the state, and the buttons must outlive that. After a
-restart the buttons say the message is stale.
+kept in this process's memory (PendingStore), by a short key in the
+button's callback_data, so that every message's buttons work on their own.
+After a restart the buttons say the message is stale.
 
-OpenAI: the bot's own client and breaker, as /add's (no daily cap - the
-bot's calls are made by hand). Without a key a breakdown says so; a text is
+OpenAI: the bot's own client and breaker (no daily cap - the bot's calls
+are made by hand). Without a key a breakdown says so; a text is
 still saved, named by its first words.
 
 The user's text is never logged: lines carry counts, ids and outcomes only,
@@ -42,7 +42,6 @@ from datetime import UTC, datetime
 
 import openai
 from aiogram import F, Router
-from aiogram.filters import StateFilter
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from openai import AsyncOpenAI
 from sqlalchemy import func, select
@@ -51,7 +50,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from finn_cards.morphology import pos_set_for_lemma
 from kielikaveri import texts_core
-from kielikaveri.bot.add import AddStates
 from kielikaveri.bot.handlers import SEND_TEXT_HINT, _web_app_markup, with_query_param
 from kielikaveri.cards_save import SaveStatus, Usage
 from kielikaveri.config import Settings
@@ -162,11 +160,9 @@ PENDING = PendingStore()
 # --- the message -----------------------------------------------------------------------
 
 
-# Registered after the core, books and instructions routers, before add.py's:
-# every menu text, command and Russian message is matched above. Not while
-# add.py waits for an answer (a deck's name, a reply to its clarifying
-# question): that goes to it.
-@router.message(F.text & ~F.text.startswith("/"), StateFilter(None, AddStates.choosing_deck))
+# Registered last, after the core, books and instructions routers: every
+# menu text, command and Russian message is matched above.
+@router.message(F.text & ~F.text.startswith("/"))
 async def text_message(
     message: Message,
     session_factory: async_sessionmaker[AsyncSession],

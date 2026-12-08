@@ -29,12 +29,10 @@ from datetime import UTC, datetime
 
 import openai
 from aiogram import F, Router
-from aiogram.filters import StateFilter
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from kielikaveri import instructions, texts_core
-from kielikaveri.bot.add import AddStates
 from kielikaveri.bot.texts import (
     BREAKER_TEXT,
     OPENAI_DOWN_TEXT,
@@ -88,12 +86,7 @@ class _Action:
 # --- the message -----------------------------------------------------------------------
 
 
-# Not while add.py waits for an answer (a deck's name, a reply to its
-# question): that still goes to it, as in bot/texts.py.
-@router.message(
-    F.text & ~F.text.startswith("/") & F.text.func(has_cyrillic),
-    StateFilter(None, AddStates.choosing_deck),
-)
+@router.message(F.text & ~F.text.startswith("/") & F.text.func(has_cyrillic))
 async def instruction_message(
     message: Message,
     session_factory: async_sessionmaker[AsyncSession],

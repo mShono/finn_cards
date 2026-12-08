@@ -25,8 +25,7 @@ from bot_helpers import (
 )
 from sqlalchemy import func, select
 
-from kielikaveri.bot.add import AddStates
-from kielikaveri.bot.books import BUSY_TEXT, NOT_TXT_TEXT, send_chapter_event
+from kielikaveri.bot.books import NOT_TXT_TEXT, send_chapter_event
 from kielikaveri.db.books import (
     chapter_by_number,
     claim_next,
@@ -459,16 +458,6 @@ async def test_other_documents_are_declined(routed, session_factory):
     [reply] = await routed.upload("kirja.epub", "application/epub+zip")
 
     assert reply.text == NOT_TXT_TEXT
-    assert await _only_book(session_factory) is None
-
-
-async def test_txt_during_input_state_is_not_taken(routed, session_factory):
-    await routed.dp.storage.set_state(routed.key, AddStates.naming_new_deck.state)
-
-    [reply] = await routed.upload()
-
-    assert reply.text == BUSY_TEXT
-    assert await routed.dp.storage.get_state(routed.key) == AddStates.naming_new_deck.state
     assert await _only_book(session_factory) is None
 
 

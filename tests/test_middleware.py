@@ -396,9 +396,9 @@ async def test_callback_data_reaches_the_handler_and_the_log_unchanged(caplog, s
     neither of which may read, mutate, or re-encode it along the way."""
     outer = RequestLoggingMiddleware()
     inner = WhitelistMiddleware({1})
-    # Realistic shape: add.py's own callback_data packs batch_id and a uuid4
-    # deck id separated by colons (see bot/add.py's _deck_choice_keyboard).
-    payload = "adddeck:258c89c3f781:eee5797f-9875-4c52-9e01-78da1482b612"
+    # Realistic shape: a short key and an index separated by colons, as
+    # bot/texts.py's ➕ buttons pack them, plus a uuid4.
+    payload = "chatadd:258c89c3f781:eee5797f-9875-4c52-9e01-78da1482b612"
     update = make_callback_update(data=payload)
     received_by_handler: dict[str, str] = {}
 

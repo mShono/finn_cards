@@ -1,7 +1,7 @@
-"""Texts in the bot (plan 2026-11-20-kirjakaveri-reader, "П11", Т2):
-bot/texts.py and the .txt path of bot/books.py, through bot/main.py's real
-Dispatcher. The FST is real; OpenAI is reader_helpers' fake answering by
-schema name, /add's chat turn a mock."""
+"""Texts and instructions in the bot (plan 2026-11-20-kirjakaveri-reader,
+"П11", Т2 and Т4): bot/texts.py, bot/instructions.py and the .txt path of
+bot/books.py, through bot/main.py's real Dispatcher. The FST is real;
+OpenAI is reader_helpers' fake answering by schema name."""
 
 import io
 import logging
@@ -12,7 +12,6 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from aiogram import Bot
-from aiogram.fsm.storage.base import StorageKey
 from aiogram.methods import SendMessage
 from aiogram.types import Chat, Document, InlineKeyboardMarkup, Update
 from aiogram.types import Message as TgMessage
@@ -32,8 +31,7 @@ from test_instructions import AT_HOME, answer
 
 from kielikaveri.bot import instructions as bot_instructions
 from kielikaveri.bot import texts as bot_texts
-from kielikaveri.bot.add import AddStates
-from kielikaveri.bot.handlers import MAIN_KEYBOARD, SEND_TEXT_HINT
+from kielikaveri.bot.handlers import SEND_TEXT_HINT
 from kielikaveri.bot.texts import (
     NO_OPENAI_TEXT,
     NOT_IN_DICTIONARY_HINT,
@@ -43,7 +41,6 @@ from kielikaveri.bot.texts import (
 from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.folders import BOOKS_NAME, INBOX_NAME
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus, Deck, Folder, Note
-from kielikaveri.ingest import TokenUsage
 from kielikaveri.instructions import (
     APPEND,
     GRAMMAR,
@@ -186,8 +183,6 @@ async def routed(session_factory, monkeypatch):
     fake = texts_openai()
     monkeypatch.setattr(bot_texts, "make_client", lambda *a, **k: fake)
     monkeypatch.setattr(bot_instructions, "make_client", lambda *a, **k: fake)
-    check = AsyncMock(return_value=("Ответ по-русски", False, [], TokenUsage(1, 1, 2)))
-    monkeypatch.setattr("kielikaveri.bot.add.check_and_suggest", check)
     content = {"bytes": b""}
     monkeypatch.setattr(
         Bot, "download", AsyncMock(side_effect=lambda *a, **k: io.BytesIO(content["bytes"]))
@@ -195,9 +190,6 @@ async def routed(session_factory, monkeypatch):
     dp = routed_dispatcher()
     telegram = RecordingSession()
     bot = Bot(token="42:TEST", session=telegram)
-    key = StorageKey(bot_id=bot.id, chat_id=1, user_id=1)
-    await dp.storage.set_state(key, None)
-    await dp.storage.set_data(key, {})
     translator = MagicMock()
     settings = {"value": make_settings(reader_url=READER_URL)}
 
@@ -231,19 +223,10 @@ async def routed(session_factory, monkeypatch):
         tap=tap,
         upload=upload,
         fake=fake,
-        check=check,
         translator=translator,
         settings=settings,
         telegram=telegram,
-        set_state=lambda state, data=None: _set_state(dp, key, state, data),
     )
-    await dp.storage.set_state(key, None)
-    await dp.storage.set_data(key, {})
-
-
-async def _set_state(dp, key, state, data):
-    await dp.storage.set_state(key, state)
-    await dp.storage.set_data(key, data or {})
 
 
 async def _books(session_factory) -> list[Book]:
@@ -282,7 +265,6 @@ async def test_long_finnish_message_becomes_a_text_with_its_button(routed, sessi
     # Nothing translated, no lookup: only the title was asked for.
     assert len(routed.fake.calls(TITLE_SCHEMA_NAME)) == 1
     assert len(routed.fake.requests) == 1
-    routed.check.assert_not_awaited()
 
 
 async def test_the_same_text_again_answers_with_the_saved_one(routed, session_factory):
@@ -342,7 +324,6 @@ async def test_one_finnish_word_is_explained_with_a_plus_into_common(routed, ses
     [plus] = _buttons(reply)
     assert plus.text == "➕ talo"
     assert await _books(session_factory) == []
-    routed.check.assert_not_awaited()
 
     [saved] = await routed.tap(plus.callback_data)
     [again] = await routed.tap(plus.callback_data)
@@ -443,7 +424,6 @@ async def test_english_asks_no_stores_nothing_and_yes_makes_a_book_in_books(
     assert chapter.status is ChapterStatus.queued
     routed.translator.wake.assert_called_once()
     assert again == []  # the second tap: an alert, nothing stored twice
-    routed.check.assert_not_awaited()
 
 
 async def test_english_too_many_chapters_is_refused(routed, session_factory, monkeypatch):
@@ -524,16 +504,6 @@ async def test_russian_is_an_instruction_never_a_text_nor_add(routed, session_fa
     [call] = routed.fake.calls(INTENT_SCHEMA_NAME)
     assert call["input"] == text
     assert len(routed.fake.requests) == 1
-    routed.check.assert_not_awaited()
-    assert await _books(session_factory) == []
-
-
-async def test_finnish_while_add_waits_for_an_answer_goes_to_add(routed, session_factory):
-    await routed.set_state(AddStates.awaiting_instruction, {"pending_text": "Haen töitä."})
-
-    await routed.send(LONG_FI)
-
-    routed.check.assert_awaited_once()
     assert await _books(session_factory) == []
 
 
@@ -573,18 +543,6 @@ async def test_a_txt_is_a_text_if_finnish_else_a_book(
     else:
         assert "Перевести на финский?" in reply.text
     routed.translator.wake.assert_not_called()
-
-
-# --- the old button ---------------------------------------------------
-
-
-async def test_the_old_add_button_answers_with_the_hint(routed, session_factory):
-    [reply] = await routed.send("💬 Добавить")
-
-    assert reply.text == SEND_TEXT_HINT
-    assert reply.reply_markup == MAIN_KEYBOARD
-    routed.check.assert_not_awaited()
-    assert await _books(session_factory) == []
 
 
 # --- logs ------------------------------------------------------------------------------

@@ -49,7 +49,6 @@ from kielikaveri.db.models import (
     ChapterStatus,
     Deck,
     Folder,
-    IngestCache,
     LookupCache,
     Note,
     NoteKind,
@@ -439,16 +438,6 @@ def _seed(session: Session) -> None:
     )
     session.add(
         LookupCache(key="k1", chapter_id="c-done", model="m", result={"a": 1}, created_at=T0)
-    )
-    session.add(
-        IngestCache(
-            text_hash="t1",
-            model="m",
-            candidates=[{"lemma": "talo"}],
-            reply_ru="Ок.",
-            needs_clarification=False,
-            created_at=T0,
-        )
     )
     session.flush()
     session.add_all(

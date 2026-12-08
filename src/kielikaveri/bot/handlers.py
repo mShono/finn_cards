@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import logging
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
-from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -17,15 +17,15 @@ from aiogram.types import (
 
 from kielikaveri.config import Settings
 
+logger = logging.getLogger(__name__)
+
 router = Router(name="core")
 
 # Persistent menu (plan 2026-11-20-kirjakaveri-reader, П8/8.1, П11): the app
 # only - "💬 Добавить" went in П11 (Т2): any text sent to the bot is taken as
 # it is (bot/texts.py). Sent with /start and /help; is_persistent keeps it
 # shown - without it Telegram lets the user fold it away and never brings it
-# back. Button labels double as message text the other routers match on
-# directly (see app_entry below, bot/main.py's MENU_TEXTS/PICKER_BREAKERS) -
-# keep them in sync if these change.
+# back. The button's label is the message text app_entry matches on.
 APP_BUTTON_TEXT = "📱 Приложение"
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text=APP_BUTTON_TEXT)]],
@@ -36,7 +36,6 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
 # and "🗂 Колоды" (before П8) are answered as before (learn_entry,
 # decks_entry), "💬 Добавить" (before П11) with a hint (old_add_button).
 OLD_ADD_BUTTON_TEXT = "💬 Добавить"
-OLD_MENU_TEXTS = {"📚 Учить", "🗂 Колоды", OLD_ADD_BUTTON_TEXT}
 
 SEND_TEXT_HINT = (
     "Просто пришли текст на финском - сохраню его в 📄 Тексты, во «📥 Входящие»: "
@@ -47,9 +46,7 @@ SEND_TEXT_HINT = (
 
 
 @router.message(Command("start"))
-async def start(message: Message, state: FSMContext) -> None:
-    # A fresh start - whatever the bot was waiting for is dropped
-    await state.clear()
+async def start(message: Message) -> None:
     await message.answer(
         "Привет! Kielikaveri на связи - бот для практики финского.\n"
         "Кнопка внизу: 📱 Приложение - тексты и книги, учёба, колоды.\n"
@@ -85,9 +82,8 @@ async def help_(message: Message) -> None:
 
 
 # The button left the keyboard in П11; a client that still shows it gets
-# the hint and the new keyboard, which replaces the cached one. State left
-# as is, like decks_entry: a pending input is already dropped by
-# InputEscapeMiddleware (the button is in MENU_TEXTS).
+# the hint and the new keyboard, which replaces the cached one (otherwise
+# its Cyrillic would make it an instruction for the model).
 @router.message(F.text == OLD_ADD_BUTTON_TEXT)
 async def old_add_button(message: Message) -> None:
     await message.answer(SEND_TEXT_HINT, reply_markup=MAIN_KEYBOARD)
@@ -101,6 +97,8 @@ LEARN_MOVED_TEXT = "Учёба теперь в читалке: 📚 Учить"
 DECKS_ENTRY_TEXT = "Колоды теперь в читалке:"
 DELETE_ENTRY_TEXT = "Слова теперь удаляются в читалке: найди слово поиском и нажми 🗑."
 DECKS_MOVED_TEXT = "Колоды теперь в читалке: 🗂 Колоды"
+OLD_PICKER_TEXT = "Эта подборка уже неактуальна - пришли текст ещё раз."
+UNKNOWN_COMMAND_TEXT = "Не знаю такой команды. Список команд - /help"
 
 
 def _web_app_markup(text: str, url: str) -> InlineKeyboardMarkup:
@@ -122,14 +120,11 @@ def with_query_param(url: str, name: str, value: str) -> str:
 
 
 # The Mini App's entry (plan 2026-11-20-kirjakaveri-reader, П8/8.1): books,
-# learning and decks. Like learn_entry it drops whatever the bot waited for -
-# the deck picker's words included (PICKER_BREAKERS warns about those first).
-# No MAIN_KEYBOARD here: a message has one markup, and this one is the inline
+# learning and decks. No MAIN_KEYBOARD here: a message has one markup, and this one is the inline
 # web_app button (a reply-keyboard web_app button would get no initData).
 @router.message(Command("app"))
 @router.message(F.text == APP_BUTTON_TEXT)
-async def app_entry(message: Message, state: FSMContext, settings: Settings) -> None:
-    await state.clear()
+async def app_entry(message: Message, settings: Settings) -> None:
     if not settings.reader_url:
         await message.answer(READER_NOT_CONFIGURED_TEXT)
         return
@@ -155,11 +150,7 @@ async def read(message: Message, settings: Settings) -> None:
 # The bot's own review sessions are gone (У4).
 @router.message(Command("learn"))
 @router.message(F.text == "📚 Учить")
-async def learn_entry(message: Message, state: FSMContext, settings: Settings) -> None:
-    # Whatever the bot waited for is dropped, as the bot's own /learn used
-    # to - the deck picker's words included (PICKER_BREAKERS warns about
-    # those first).
-    await state.clear()
+async def learn_entry(message: Message, settings: Settings) -> None:
     if not settings.reader_url:
         await message.answer(READER_NOT_CONFIGURED_TEXT)
         return
@@ -179,10 +170,6 @@ async def old_learn_button(callback: CallbackQuery) -> None:
 @router.message(Command("decks"))
 @router.message(F.text == "🗂 Колоды")
 async def decks_entry(message: Message, settings: Settings) -> None:
-    # State left as is, unlike learn_entry: an /add deck pick survives a look
-    # at the decks (bot/main.py's PICKER_BREAKERS) - its buttons still work
-    # after. A pending input (a new deck's name) is already dropped by
-    # InputEscapeMiddleware, with UnsavedWordsMiddleware's warning first.
     if not settings.reader_url:
         await message.answer(READER_NOT_CONFIGURED_TEXT)
         return
@@ -208,10 +195,26 @@ async def delete_entry(message: Message, command: CommandObject, settings: Setti
 
 # The old deck screens' buttons (bot/decks.py, bot/edit.py and /delete's
 # list, all gone since П6/К4) in the chat history - answered like
-# old_learn_button. Not the /add picker's adddeck:/addnewdeck:, which
-# bot/add.py still handles.
+# old_learn_button.
 @router.callback_query(F.data.startswith("decks:"))
 @router.callback_query(F.data.startswith("noteedit"))
 @router.callback_query(F.data.startswith("delnote:"))
 async def old_decks_button(callback: CallbackQuery) -> None:
     await callback.answer(DECKS_MOVED_TEXT)
+
+
+# The deck picker of the conversational /add (gone in П11, Т5) in the chat
+# history: its words are not kept anywhere any more.
+@router.callback_query(F.data.startswith("adddeck:"))
+@router.callback_query(F.data.startswith("addnewdeck:"))
+async def old_add_picker_button(callback: CallbackQuery) -> None:
+    await callback.answer(OLD_PICKER_TEXT, show_alert=True)
+
+
+# The last message handler of the core router, and no later router takes a
+# "/...": every known command is matched above, so this is a typo or a
+# removed command (/add since П11, Т5).
+@router.message(F.text.startswith("/"))
+async def unknown_command(message: Message) -> None:
+    logger.debug("event=route.unknown_command")
+    await message.answer(UNKNOWN_COMMAND_TEXT)

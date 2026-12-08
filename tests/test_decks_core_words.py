@@ -1,6 +1,6 @@
 """decks_core: what the bot's old deck screens, ✍️ edit and /delete checked
-through their handlers (bot/decks.py, bot/edit.py, bot/add.py's
-delete_confirm - gone in П6/К4), moved onto the core the reader runs on.
+through their handlers (bot/decks.py, bot/edit.py and /delete's
+confirmation - gone in П6/К4), moved onto the core the reader runs on.
 The deck list and its counters, a deck's pages, a translation and a lemma
 edit (the clash rules, the forms of the new lemma, a failed recompute),
 deleting a word. No aiogram, no HTTP (tests/test_reader_decks.py covers

@@ -14,7 +14,6 @@ from datetime import UTC, datetime
 
 from sqlalchemy import (
     JSON,
-    Boolean,
     Enum,
     ForeignKey,
     Index,
@@ -261,30 +260,6 @@ class Card(Base):
     # hot path - once per user in graduation.cards_by_note (joined to notes)
     # and once per rating in learn_core.record_review's ensure_card_types.
     __table_args__ = (Index("ix_cards_note_id", "note_id"),)
-
-
-class IngestCache(Base):
-    """Cached /add candidate-generation result, keyed by the input text's hash.
-
-    Saves a re-paid LLM call if the same text comes through /add twice - a
-    crashed confirmation flow, a resent paragraph - see plan 3.8/3.11.
-    """
-
-    __tablename__ = "ingest_cache"
-
-    text_hash: Mapped[str] = mapped_column(String, primary_key=True)
-    model: Mapped[str] = mapped_column(String)
-    candidates: Mapped[list] = mapped_column(JSON)
-    # Chat reply text (plan 3.11 v2: conversational /add) - nullable because
-    # rows written before this column existed have none; get_cached_chat()
-    # treats those as a cache miss rather than crashing or returning empty text.
-    reply_ru: Mapped[str | None] = mapped_column(String, nullable=True)
-    # Whether reply_ru is a clarifying question rather than a finished answer
-    # (plan: /add redesign). Nullable for rows written before this column
-    # existed - get_cached_chat() reads NULL as False, matching those rows'
-    # actual behavior (they always acted immediately, never asked back).
-    needs_clarification: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=lambda: datetime.now(UTC))
 
 
 class LookupCache(Base):
