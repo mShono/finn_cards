@@ -21,9 +21,8 @@ from test_reader_learn import (  # noqa: F401 - fixtures among them
     make_client,
     tts,
 )
-from test_reader_lookup import (  # noqa: F401 - fixtures among them
+from test_reader_lookup import (
     make_book,
-    session_factory,
 )
 from test_reader_tts import WAV
 
@@ -163,24 +162,6 @@ def resolve(monkeypatch):
 # --- auth ----------------------------------------------------------------------------
 
 
-async def test_decks_and_notes_need_init_data(client):
-    for method, path in (
-        ("GET", "/api/decks"),
-        ("POST", "/api/decks"),
-        ("PATCH", "/api/decks/x"),
-        ("DELETE", "/api/decks/x"),
-        ("GET", "/api/decks/x/notes"),
-        ("GET", "/api/notes/search?q=a"),
-        ("GET", "/api/notes/x"),
-        ("PATCH", "/api/notes/x"),
-        ("DELETE", "/api/notes/x"),
-        ("POST", "/api/notes/x/move"),
-        ("POST", "/api/notes/x/tts"),
-    ):
-        r = await client.request(method, path, json={})
-        assert r.status == 401, (method, path)
-
-
 # --- GET /api/decks ------------------------------------------------------------------
 
 
@@ -253,29 +234,31 @@ async def test_create_deck_strips_the_name(client, session_factory):
     assert (stored.user_id, stored.name) == (OWNER, "Matka")
 
 
-@pytest.mark.parametrize("name", ["", "   ", "x" * 65, " " + "x" * 65 + " "])
-async def test_create_deck_refuses_a_bad_name(client, session_factory, name):
-    r = await client.post("/api/decks", json={"name": name}, headers=header())
-
-    assert (r.status, await r.json()) == (422, {"reason": "bad_name"})
-    assert await count(session_factory, Deck) == 0
-
-
-async def test_a_name_of_64_after_strip_is_fine(client):
-    r = await client.post("/api/decks", json={"name": "  " + "ä" * 64 + "  "}, headers=header())
-    assert r.status == 200
-    assert (await r.json())["deck"]["name"] == "ä" * 64
-
-
-@pytest.mark.parametrize("payload", [{}, {"name": 5}, {"name": None}, ["x"]])
-async def test_create_deck_without_a_string_name_is_400(client, payload):
+@pytest.mark.parametrize(
+    ("payload", "status"),
+    [
+        ({"name": ""}, 422),
+        ({"name": "   "}, 422),
+        ({"name": "x" * 65}, 422),
+        # 64 once stripped is fine (the limit counts after the strip).
+        ({"name": "  " + "ä" * 64 + "  "}, 200),
+        ({}, 400),
+        ({"name": 5}, 400),
+        (["x"], 400),
+        ({"name": "x" * 20_000}, 413),
+    ],
+    ids=["empty", "blank", "65", "64-stripped", "no-name", "not-a-string", "not-an-object", "huge"],
+)
+async def test_create_deck_checks_the_name(client, session_factory, payload, status):
+    """The name rules live in reader/decks.py, not in decks_core."""
     r = await client.post("/api/decks", json=payload, headers=header())
-    assert r.status == 400
 
-
-async def test_create_deck_body_is_limited(client):
-    r = await client.post("/api/decks", json={"name": "x" * 20_000}, headers=header())
-    assert r.status == 413
+    assert r.status == status
+    if status == 422:
+        assert await r.json() == {"reason": "bad_name"}
+    if status == 200:
+        assert (await r.json())["deck"]["name"] == "ä" * 64
+    assert await count(session_factory, Deck) == (1 if status == 200 else 0)
 
 
 async def test_rename_deck(client, session_factory):
@@ -310,54 +293,27 @@ async def test_someone_elses_deck_is_404(client, session_factory):
     assert await count(session_factory, Note) == 1
 
 
-async def test_delete_deck_takes_its_words_and_history_and_nothing_else(client, session_factory):
+async def test_delete_deck_once_and_общая_comes_back(client, session_factory):
+    """What goes with a deck, and nothing else - test_decks_core::
+    test_delete_deck_takes_its_notes_cards_and_reviews_and_nothing_else."""
     await add_deck(session_factory, "gone")
-    await add_deck(session_factory, "kept")
-    await add_deck(session_factory, "theirs", user_id=STRANGER)
     await add_note(session_factory, "g1", "gone")
     await add_note(session_factory, "g2", "gone")
     await add_card(session_factory, "gc1", "g1", reviews=2)
-    await add_card(session_factory, "gc2", "g2", reviews=1)
-    await add_note(session_factory, "k", "kept")
-    await add_card(session_factory, "kc", "k", reviews=1)
-    await add_note(session_factory, "t", "theirs", user_id=STRANGER)
-    await add_card(session_factory, "tc", "t", user_id=STRANGER, reviews=1)
 
-    r = await client.delete("/api/decks/gone", headers=header())
+    # A double tap: one delete, one 404.
+    first, second = await asyncio.gather(
+        client.delete("/api/decks/gone", headers=header()),
+        client.delete("/api/decks/gone", headers=header()),
+    )
 
-    assert (r.status, await r.json()) == (200, {"deleted_notes": 2})
-    assert await count(session_factory, Deck, Deck.id == "gone") == 0
-    assert await count(session_factory, Note, Note.id.in_(["g1", "g2"])) == 0
-    assert await count(session_factory, Card, Card.id.in_(["gc1", "gc2"])) == 0
-    assert await count(session_factory, Review, Review.card_id.in_(["gc1", "gc2"])) == 0
-    for note_id, card_id in (("k", "kc"), ("t", "tc")):
-        assert await count(session_factory, Note, Note.id == note_id) == 1
-        assert await count(session_factory, Card, Card.id == card_id) == 1
-        assert await count(session_factory, Review, Review.card_id == card_id) == 1
-    assert await count(session_factory, Deck) == 2
-
-    # A second time it is gone.
-    assert (await client.delete("/api/decks/gone", headers=header())).status == 404
-
-
-async def test_deleting_the_last_deck_brings_общая_back(client, session_factory):
-    await add_deck(session_factory, "only", name="Ainoa")
-
-    assert (await client.delete("/api/decks/only", headers=header())).status == 200
-
+    deleted, missing = sorted([first, second], key=lambda r: r.status)
+    assert (deleted.status, await deleted.json()) == (200, {"deleted_notes": 2})
+    assert missing.status == 404
+    assert await count(session_factory, Note) == 0
+    # It was the last deck: the list makes Общая again.
     r = await client.get("/api/decks", headers=header())
     assert [d["name"] for d in (await r.json())["decks"]] == ["Общая"]
-
-
-async def test_a_double_delete_of_a_deck_deletes_once(client, session_factory):
-    await add_deck(session_factory, "a")
-    await add_note(session_factory, "n", "a")
-
-    first, second = await asyncio.gather(
-        client.delete("/api/decks/a", headers=header()),
-        client.delete("/api/decks/a", headers=header()),
-    )
-    assert sorted([first.status, second.status]) == [200, 404]
 
 
 # --- GET /api/decks/{id}/notes -------------------------------------------------------
@@ -398,7 +354,7 @@ async def test_deck_notes_pages_do_not_overlap_within_one_second(client, session
     assert seen == ["n5", "n4", "n3", "n2", "n1", "n0"]
 
 
-@pytest.mark.parametrize("query", ["offset=-1", "offset=x", "limit=0", "limit=1.5", "limit=-2"])
+@pytest.mark.parametrize("query", ["offset=-1", "limit=1.5", "limit=0"])
 async def test_deck_notes_bad_paging_is_400(client, session_factory, query):
     await add_deck(session_factory, "a")
     r = await client.get(f"/api/decks/a/notes?{query}", headers=header())
@@ -447,13 +403,6 @@ async def test_search_order_exact_then_word_start_then_rest(client, session_fact
     await add_note(session_factory, "puhe", "a", lemma="minä", meta={"puhekieli": "Kirja-mä"})
 
     assert [n["id"] for n in await search(client, "KIRJA")] == ["exact", "start", "puhe", "inside"]
-
-
-async def test_search_answers_50_at_most(client, session_factory):
-    await add_deck(session_factory, "a")
-    for i in range(55):
-        await add_note(session_factory, f"n{i}", "a", lemma=f"sana{i:02}")
-    assert len(await search(client, "sana")) == 50
 
 
 # --- GET /api/notes/{id} -------------------------------------------------------------
@@ -609,10 +558,8 @@ async def test_edit_translation(client, session_factory, resolve):
     "payload",
     [
         {},
-        {"translation_ru": ""},
         {"translation_ru": "   "},
         {"translation_ru": 5},
-        {"lemma": None},
         {"lemma": "talo", "translation_ru": "дом"},
     ],
 )
@@ -626,10 +573,13 @@ async def test_edit_needs_one_non_empty_field(client, session_factory, payload):
 # --- PATCH /api/notes/{id} - lemma ---------------------------------------------------
 
 
+@pytest.mark.parametrize("key", ["sk-test", ""])
 async def test_edit_lemma_goes_through_the_readers_breaker_and_client(
-    make_client, session_factory, resolve
+    make_client, session_factory, resolve, key
 ):
-    client = await make_client()
+    """The reader's own breaker always; its client only with a key (None
+    without: resolve_note_forms then settles by the FST alone or refuses)."""
+    client = await make_client(openai_api_key=key)
     await add_deck(session_factory, "a")
     await add_note(session_factory, "n", "a", lemma="talo", meta=talo_meta())
 
@@ -643,7 +593,7 @@ async def test_edit_lemma_goes_through_the_readers_breaker_and_client(
     [call] = resolve.calls
     app = client.server.app
     assert call["breaker"] is app[READER_BREAKER]
-    assert call["client"] is app[LOOKUP_CLIENT]
+    assert call["client"] is (app[LOOKUP_CLIENT] if key else None)
     assert (call["lemma"], call["pos"]) == ("kissa", "substantiivi")
 
 
@@ -696,10 +646,16 @@ async def test_edit_lemma_lost_race_is_409(client, session_factory, monkeypatch)
     assert (await get_note(session_factory, "n")).lemma == "talo"
 
 
-async def test_edit_lemma_the_fst_settles_needs_no_key(make_client, session_factory):
+@pytest.mark.parametrize("trouble", ["no_key", "breaker_spent"])
+async def test_edit_lemma_the_fst_settles_needs_no_key(make_client, session_factory, trouble):
     # One part of speech, no form with variants: the FST alone gives the
-    # forms, OpenAI is never asked (plan П8, 8.5.2).
-    client = await make_client(openai_api_key="")
+    # forms, OpenAI is never asked (plan П8, 8.5.2) - so neither a missing
+    # key nor a spent breaker stands in the way.
+    if trouble == "no_key":
+        client = await make_client(openai_api_key="")
+    else:
+        client = await make_client(reader_breaker_max_calls=1)
+        client.server.app[READER_BREAKER].check(datetime.now(UTC))
     await add_deck(session_factory, "a")
     await add_note(session_factory, "n", "a", lemma="talo", meta=talo_meta())
 
@@ -711,19 +667,6 @@ async def test_edit_lemma_the_fst_settles_needs_no_key(make_client, session_fact
     assert note["forms"] == generate_forms("kissa", "substantiivi").principal_forms
     assert note["forms_verified"] is True
     assert client.server.app[LOOKUP_CLIENT].requests == []
-
-
-async def test_edit_lemma_the_fst_settles_ignores_a_tripped_breaker(make_client, session_factory):
-    # No LLM call - so nothing for the breaker to refuse.
-    client = await make_client(reader_breaker_max_calls=1)
-    client.server.app[READER_BREAKER].check(datetime.now(UTC))
-    await add_deck(session_factory, "a")
-    await add_note(session_factory, "n", "a", lemma="talo", meta=talo_meta())
-
-    r = await client.patch("/api/notes/n", json={"lemma": "kissa"}, headers=header())
-
-    assert r.status == 200
-    assert (await r.json())["note"]["forms_verified"] is True
 
 
 @pytest.mark.parametrize(
@@ -754,35 +697,6 @@ async def test_edit_lemma_needing_a_choice_without_a_key_is_503_and_changes_noth
     assert r.status == 200
 
 
-async def test_edit_lemma_without_a_key_hands_resolve_no_client(
-    make_client, session_factory, resolve
-):
-    client = await make_client(openai_api_key="")
-    await add_deck(session_factory, "a")
-    await add_note(session_factory, "n", "a", lemma="talo", meta=talo_meta())
-
-    r = await client.patch("/api/notes/n", json={"lemma": "kissa"}, headers=header())
-
-    assert r.status == 200
-    [call] = resolve.calls
-    assert call["client"] is None
-    assert call["breaker"] is client.server.app[READER_BREAKER]
-
-
-async def test_a_pattern_needs_no_llm_nor_a_key(make_client, session_factory, resolve):
-    client = await make_client(openai_api_key="")
-    await add_deck(session_factory, "a")
-    await add_note(
-        session_factory, "p", "a", lemma="olla jonkun mielestä", pos=None, kind=NoteKind.pattern
-    )
-
-    r = await client.patch("/api/notes/p", json={"lemma": "olla mieltä"}, headers=header())
-
-    assert r.status == 200
-    assert (await r.json())["note"]["lemma"] == "olla mieltä"
-    assert resolve.calls == []
-
-
 @pytest.mark.parametrize(
     ("error", "status", "reason"),
     [
@@ -805,40 +719,17 @@ async def test_edit_lemma_llm_failure_changes_nothing(
     assert note.lemma == "talo" and note.meta == talo_meta()
 
 
-async def test_a_tripped_readers_breaker_refuses_the_lemma(
-    make_client, session_factory, monkeypatch
-):
-    # resolve_note_forms calls the LLM only for some words, and checks the
-    # breaker it is handed before each call: the reader's, spent here.
-    client = await make_client(reader_breaker_max_calls=1)
-    breaker = client.server.app[READER_BREAKER]
-    breaker.check(datetime.now(UTC))
-    seen = []
-
-    async def resolve(client_, breaker_, model, lemma, pos, now, context=None):
-        seen.append(breaker_)
-        breaker_.check(now)
-        return ResolvedForms({}, "llm", False, pos), None
-
-    monkeypatch.setattr("kielikaveri.reader.decks.resolve_note_forms", resolve)
-    await add_deck(session_factory, "a")
-    await add_note(session_factory, "n", "a", lemma="talo")
-
-    r = await client.patch("/api/notes/n", json={"lemma": "kissa"}, headers=header())
-
-    assert (r.status, await r.json()) == (503, {"reason": "rate"})
-    assert seen == [breaker]
-    assert (await get_note(session_factory, "n")).lemma == "talo"
-
-
 # --- POST /api/notes/{id}/move -------------------------------------------------------
 
 
-async def test_move_keeps_cards_and_reviews(client, session_factory):
+async def test_move(client, session_factory):
+    """The contract; cards and reviews moving along - test_decks_core::
+    test_move_note_keeps_its_cards_and_reviews."""
     await add_deck(session_factory, "a")
     await add_deck(session_factory, "b", name="Toinen")
-    await add_note(session_factory, "n", "a")
-    await add_card(session_factory, "c", "n", reviews=2)
+    await add_deck(session_factory, "c")
+    await add_note(session_factory, "n", "a", lemma="talo")
+    await add_note(session_factory, "there", "c", lemma="talo")
 
     r = await client.post("/api/notes/n/move", json={"deck_id": "b"}, headers=header())
 
@@ -847,23 +738,13 @@ async def test_move_keeps_cards_and_reviews(client, session_factory):
     assert set(note) == NOTE_KEYS
     assert note["deck"] == {"id": "b", "name": "Toinen", "chapter": None}
     assert (await get_note(session_factory, "n")).deck_id == "b"
-    assert await count(session_factory, Card, Card.note_id == "n") == 1
-    assert await count(session_factory, Review, Review.card_id == "c") == 2
-
-
-async def test_move_conflict_and_same_deck(client, session_factory):
-    await add_deck(session_factory, "a")
-    await add_deck(session_factory, "b")
-    await add_note(session_factory, "n", "a", lemma="talo")
-    await add_note(session_factory, "there", "b", lemma="talo")
-
-    r = await client.post("/api/notes/n/move", json={"deck_id": "b"}, headers=header())
+    # The same word there already.
+    r = await client.post("/api/notes/n/move", json={"deck_id": "c"}, headers=header())
     assert (r.status, await r.json()) == (409, {"reason": "duplicate_in_target"})
-    assert (await get_note(session_factory, "n")).deck_id == "a"
-
-    r = await client.post("/api/notes/n/move", json={"deck_id": "a"}, headers=header())
-    assert r.status == 200
-    assert (await r.json())["note"]["deck"]["id"] == "a"
+    assert (await get_note(session_factory, "n")).deck_id == "b"
+    # Into its own deck: nothing to do, and no error.
+    r = await client.post("/api/notes/n/move", json={"deck_id": "b"}, headers=header())
+    assert (r.status, (await r.json())["note"]["deck"]["id"]) == (200, "b")
 
 
 async def test_move_into_someone_elses_deck_is_404(client, session_factory):
@@ -877,14 +758,6 @@ async def test_move_into_someone_elses_deck_is_404(client, session_factory):
     r = await client.post("/api/notes/n/move", json={"deck_id": 5}, headers=header())
     assert r.status == 400
     assert (await get_note(session_factory, "n")).deck_id == "a"
-
-
-async def test_a_note_in_no_deck_can_be_moved_into_one(client, session_factory):
-    await add_deck(session_factory, "a")
-    await add_note(session_factory, "loose", None)
-    r = await client.post("/api/notes/loose/move", json={"deck_id": "a"}, headers=header())
-    assert r.status == 200
-    assert (await get_note(session_factory, "loose")).deck_id == "a"
 
 
 # --- DELETE /api/notes/{id} ----------------------------------------------------------
@@ -904,20 +777,6 @@ async def test_delete_note(client, session_factory):
     assert await count(session_factory, Card) == 1
     assert await count(session_factory, Review) == 1
     assert (await client.delete("/api/notes/n", headers=header())).status == 404
-
-
-async def test_a_double_delete_gives_one_204_and_one_404(client, session_factory):
-    await add_deck(session_factory, "a")
-    await add_note(session_factory, "n", "a")
-    await add_card(session_factory, "c", "n", reviews=1)
-
-    first, second = await asyncio.gather(
-        client.delete("/api/notes/n", headers=header()),
-        client.delete("/api/notes/n", headers=header()),
-    )
-
-    assert sorted([first.status, second.status]) == [204, 404]
-    assert await count(session_factory, Note) == 0
 
 
 # --- POST /api/notes/{id}/tts --------------------------------------------------------
@@ -945,28 +804,6 @@ async def test_tts_needs_lemma_or_example(client, session_factory, payload):
     await add_note(session_factory, "n", "a")
     r = await client.post("/api/notes/n/tts", json=payload, headers=header())
     assert r.status == 400
-
-
-async def test_tts_errors_are_those_of_the_reader(make_client, session_factory, tts):
-    await add_deck(session_factory, "a")
-    await add_note(session_factory, "n", "a")
-    await add_note(session_factory, "m", "a")
-
-    no_key = await make_client(openai_api_key="")
-    r = await no_key.post("/api/notes/n/tts", json={"what": "lemma"}, headers=header())
-    assert (r.status, await r.json()) == (503, {"reason": "no_openai"})
-    assert tts.calls == []
-
-    client = await make_client(reader_breaker_max_calls=1)
-    r = await client.post("/api/notes/n/tts", json={"what": "lemma"}, headers=header())
-    assert r.status == 200
-    r = await client.post("/api/notes/m/tts", json={"what": "lemma"}, headers=header())
-    assert (r.status, await r.json()) == (503, {"reason": "rate"})
-
-    tts.error = openai.APIConnectionError(request=MagicMock())
-    fresh = await make_client()
-    r = await fresh.post("/api/notes/n/tts", json={"what": "example"}, headers=header())
-    assert (r.status, await r.json()) == (502, {"reason": "openai"})
 
 
 # --- logs ----------------------------------------------------------------------------

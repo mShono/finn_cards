@@ -3,6 +3,7 @@
 with the reader's ➕. The FST is real; OpenAI is a fake that must not be
 called for these words."""
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -10,10 +11,11 @@ from types import SimpleNamespace
 import jsonschema
 import openai
 import pytest
-from conftest import add_users
+from conftest import add_users, copy_db
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from kielikaveri import cards_save
 from kielikaveri.cards_save import (
     REASON_BREAKER,
     REASON_INVALID,
@@ -26,9 +28,9 @@ from kielikaveri.cards_save import (
     store_note,
 )
 from kielikaveri.db.decks import create_deck
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import Card, Note
-from kielikaveri.ingest import SURFACE_FIELD, ResolvedForms
+from kielikaveri.ingest import SURFACE_FIELD, ResolvedForms, existing_note_keys
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
 
 USER = 1
@@ -57,9 +59,8 @@ class NoOpenAI:
 
 
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     factory = make_session_factory(engine)
     await add_users(factory, USER)
     yield factory
@@ -303,3 +304,80 @@ async def test_context_overrides_the_example_for_the_lemma(session_factory, deck
     )
 
     assert seen["context"] == "Hän asuu talossa."
+
+
+# --- the same word twice, saved concurrently (two ➕ taps, two devices) -------
+
+
+async def test_two_concurrent_saves_of_one_word_leave_one_note(
+    session_factory, deck_id, monkeypatch
+):
+    """Both saves read the deck's keys (empty) and pass the Python dedup
+    check before either inserts: without uq_notes_user_deck_lemma_pos the
+    deck gets the word twice."""
+    # Hold both saves between their dedup lookup and their INSERT. The
+    # barrier wraps resolve_note_lemma, which settle_lemma looks up at call
+    # time (store_note's resolve_forms default is bound at import); the real
+    # FST still settles the lemma behind it.
+    barrier = asyncio.Barrier(2)
+    real_resolve_note_lemma = cards_save.resolve_note_lemma
+
+    async def resolve_at_the_barrier(*args, **kwargs):
+        await barrier.wait()
+        return await real_resolve_note_lemma(*args, **kwargs)
+
+    monkeypatch.setattr(cards_save, "resolve_note_lemma", resolve_at_the_barrier)
+
+    async def tap():
+        async with session_factory() as session:
+            dedup = DedupState(await existing_note_keys(session, USER, deck_id=deck_id))
+        return await save(session_factory, deck_id, dedup=dedup)
+
+    outcomes = await asyncio.gather(tap(), tap())
+
+    assert sorted(o.status.value for o in outcomes) == ["duplicate", "saved"]
+    assert [n.lemma for n in await notes(session_factory)] == ["talo"]
+
+
+# --- the FST's verdicts at the save itself (the ones /add relies on too) -----
+
+
+async def test_a_word_the_fst_does_not_know_is_saved_flagged(session_factory, deck_id):
+    """A word the FST can't analyze (slang, a loan) is kept under the
+    LLM's lemma, but with in_dictionary False - the reader warns about it."""
+    candidate = {
+        **CANDIDATE,
+        "lemma": "blorptiikka",
+        "example_fi": "Blorptiikka on outo.",
+        SURFACE_FIELD: "blorptiikka",
+    }
+
+    outcome = await save(session_factory, deck_id, candidate)
+
+    assert outcome.status is SaveStatus.saved
+    assert outcome.in_dictionary is False
+    assert [n.lemma for n in await notes(session_factory)] == ["blorptiikka"]
+
+
+TOITA = {
+    **CANDIDATE,
+    "lemma": "töitä",
+    "translation_ru": "работа",
+    "example_fi": "Haen töitä.",
+    "example_ru": "Я ищу работу.",
+    SURFACE_FIELD: "töitä",
+}
+
+
+async def test_an_inflected_form_is_a_duplicate_of_its_fst_lemma(session_factory, deck_id):
+    """ "töitä" from the text dedups against "työ" already in the deck: the
+    check compares the FST's lemma, not the LLM's raw string."""
+    dedup = DedupState(set())
+    first = await save(session_factory, deck_id, TOITA, dedup, client=FormChoiceOpenAI())
+    async with session_factory() as session:
+        dedup = DedupState(await existing_note_keys(session, USER, deck_id=deck_id))
+    second = await save(session_factory, deck_id, TOITA, dedup)
+
+    assert (first.status, first.lemma) == (SaveStatus.saved, "työ")
+    assert (second.status, second.lemma) == (SaveStatus.duplicate, "työ")
+    assert [n.lemma for n in await notes(session_factory)] == ["työ"]

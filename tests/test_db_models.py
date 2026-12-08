@@ -2,15 +2,16 @@ from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
+from conftest import copy_db
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, StatementError
 
-from kielikaveri.db.decks import create_deck
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import (
     Card,
     CardState,
     CardType,
+    Deck,
     Note,
     NoteKind,
     Review,
@@ -20,9 +21,8 @@ from kielikaveri.db.models import (
 
 
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     yield make_session_factory(engine)
     await engine.dispose()
 
@@ -181,128 +181,63 @@ def make_note(note_id: str, user_id: int, lemma: str, pos: str | None, deck_id: 
     )
 
 
-async def _seed_deck(session_factory, user_id: int = 1, name: str = "Общая") -> str:
+DECKS = {"a": (1, "deck-a"), "b": (1, "deck-b"), "c": (2, "deck-c")}
+
+
+async def insert_pair(session_factory, first: tuple, second: tuple) -> None:
+    """Two notes, (user, lemma, pos, deck key or None) each, committed one
+    after the other; the second commit is the one the index may refuse."""
     async with session_factory() as session:
-        session.add(User(id=user_id))
+        session.add_all([User(id=1), User(id=2)])
         await session.flush()
-        deck = await create_deck(session, user_id, name)
+        for user_id, deck_id in DECKS.values():
+            session.add(Deck(id=deck_id, user_id=user_id, name=deck_id))
         await session.commit()
-        return deck.id
-
-
-async def test_same_user_deck_lemma_pos_cannot_be_inserted_twice(session_factory):
-    deck_id = await _seed_deck(session_factory)
-    async with session_factory() as session:
-        session.add(make_note("n1", 1, "hakea", "verbi", deck_id))
-        await session.commit()
-
-    async with session_factory() as session:
-        session.add(make_note("n2", 1, "hakea", "verbi", deck_id))
-        with pytest.raises(IntegrityError) as caught:
+    for note_id, (user_id, lemma, pos, deck) in (("n1", first), ("n2", second)):
+        async with session_factory() as session:
+            session.add(make_note(note_id, user_id, lemma, pos, deck and DECKS[deck][1]))
             await session.commit()
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ((1, "hakea", "verbi", "a"), (1, "hakea", "verbi", "b")),
+        ((1, "hakea", "verbi", "a"), (2, "hakea", "verbi", "c")),
+        # Homonyms across parts of speech stay distinct notes - pos is part
+        # of the key exactly for this (ingest.canonical_key).
+        ((1, "kuusi", "substantiivi", "a"), (1, "kuusi", "numeraali", "a")),
+        ((1, "hakea", "verbi", "a"), (1, "hakea", None, "a")),
+        ((1, "hakea", "verbi", None), (1, "hakea", "verbi", "a")),
+    ],
+    ids=["two-decks", "two-users", "other-pos", "word-and-pattern", "deckless-and-deck"],
+)
+async def test_the_same_lemma_under_another_key_is_allowed(session_factory, first, second):
+    await insert_pair(session_factory, first, second)
+
+    async with session_factory() as session:
+        assert len((await session.scalars(select(Note))).all()) == 2
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        (1, "hakea", "verbi", "a"),
+        # kind="pattern" has no pos, and SQLite counts NULLs as distinct in a
+        # unique index - so the index coalesces NULL, or patterns would be
+        # the one thing free to duplicate.
+        (1, "hakea + partitiivi", None, "a"),
+        # import_cards.py leaves deck_id NULL, as do rows predating decks -
+        # the same COALESCE reason.
+        (1, "hakea", "verbi", None),
+    ],
+    ids=["same-key", "two-patterns-null-pos", "two-deckless"],
+)
+async def test_a_second_note_with_the_same_key_is_refused(session_factory, note):
+    with pytest.raises(IntegrityError) as caught:
+        await insert_pair(session_factory, note, note)
+
     assert is_note_duplicate_error(caught.value)
-
-
-async def test_same_lemma_in_two_decks_is_allowed(session_factory):
-    deck_a = await _seed_deck(session_factory)
-    async with session_factory() as session:
-        deck_b = await create_deck(session, 1, "talkoot")
-        await session.commit()
-        deck_b_id = deck_b.id
-
-    async with session_factory() as session:
-        session.add(make_note("n1", 1, "hakea", "verbi", deck_a))
-        session.add(make_note("n2", 1, "hakea", "verbi", deck_b_id))
-        await session.commit()
-
-    async with session_factory() as session:
-        notes = (await session.scalars(select(Note))).all()
-    assert {n.deck_id for n in notes} == {deck_a, deck_b_id}
-
-
-async def test_same_lemma_for_two_users_is_allowed(session_factory):
-    deck_1 = await _seed_deck(session_factory, user_id=1)
-    deck_2 = await _seed_deck(session_factory, user_id=2, name="Omat")
-
-    async with session_factory() as session:
-        session.add(make_note("n1", 1, "hakea", "verbi", deck_1))
-        session.add(make_note("n2", 2, "hakea", "verbi", deck_2))
-        await session.commit()
-
-    async with session_factory() as session:
-        notes = (await session.scalars(select(Note))).all()
-    assert len(notes) == 2
-
-
-async def test_same_lemma_with_a_different_pos_is_allowed(session_factory):
-    # Homonyms across parts of speech stay distinct notes - pos is part of the
-    # key exactly for this (ingest.canonical_key).
-    deck_id = await _seed_deck(session_factory)
-    async with session_factory() as session:
-        session.add(make_note("n1", 1, "kuusi", "substantiivi", deck_id))
-        session.add(make_note("n2", 1, "kuusi", "numeraali", deck_id))
-        await session.commit()
-
-    async with session_factory() as session:
-        notes = (await session.scalars(select(Note))).all()
-    assert len(notes) == 2
-
-
-async def test_two_patterns_with_null_pos_cannot_duplicate(session_factory):
-    # kind="pattern" has no pos (cards/schema.json requires it only for
-    # kind="word"), and SQLite counts NULLs as distinct in a unique index - so
-    # the index coalesces NULL, or patterns would be the one thing free to
-    # duplicate.
-    deck_id = await _seed_deck(session_factory)
-    async with session_factory() as session:
-        session.add(make_note("n1", 1, "hakea + partitiivi", None, deck_id))
-        await session.commit()
-
-    async with session_factory() as session:
-        session.add(make_note("n2", 1, "hakea + partitiivi", None, deck_id))
-        with pytest.raises(IntegrityError) as caught:
-            await session.commit()
-    assert is_note_duplicate_error(caught.value)
-
-
-async def test_a_word_and_a_pattern_sharing_a_lemma_are_distinct(session_factory):
-    deck_id = await _seed_deck(session_factory)
-    async with session_factory() as session:
-        session.add(make_note("n1", 1, "hakea", "verbi", deck_id))
-        session.add(make_note("n2", 1, "hakea", None, deck_id))
-        await session.commit()
-
-    async with session_factory() as session:
-        notes = (await session.scalars(select(Note))).all()
-    assert len(notes) == 2
-
-
-async def test_notes_without_a_deck_cannot_duplicate(session_factory):
-    # import_cards.py leaves deck_id NULL, as do rows predating decks - the
-    # same COALESCE reason as pos above.
-    async with session_factory() as session:
-        session.add(User(id=1))
-        await session.flush()
-        session.add(make_note("n1", 1, "hakea", "verbi", None))
-        await session.commit()
-
-    async with session_factory() as session:
-        session.add(make_note("n2", 1, "hakea", "verbi", None))
-        with pytest.raises(IntegrityError) as caught:
-            await session.commit()
-    assert is_note_duplicate_error(caught.value)
-
-
-async def test_a_deckless_note_does_not_block_the_same_word_in_a_deck(session_factory):
-    deck_id = await _seed_deck(session_factory)
-    async with session_factory() as session:
-        session.add(make_note("n1", 1, "hakea", "verbi", None))
-        session.add(make_note("n2", 1, "hakea", "verbi", deck_id))
-        await session.commit()
-
-    async with session_factory() as session:
-        notes = (await session.scalars(select(Note))).all()
-    assert len(notes) == 2
 
 
 async def test_is_note_duplicate_error_rejects_an_unrelated_integrity_error(session_factory):

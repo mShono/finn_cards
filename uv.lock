@@ -281,6 +281,12 @@ wheels = [
 ]
 
 [[package]]
+name = "esprima"
+version = "4.0.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/cc/a1/50fccd68a12bcfc27adfc9969c090286670a9109a0259f3f70943390b721/esprima-4.0.1.tar.gz", hash = "sha256:08db1a876d3c2910db9cfaeb83108193af5411fc3a3a66ebefacd390d21323ee", size = 47021, upload-time = "2018-08-24T13:59:11.374Z" }
+
+[[package]]
 name = "finn-cards"
 version = "0.1.0"
 source = { editable = "." }
@@ -299,6 +305,7 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
+    { name = "esprima" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
@@ -310,6 +317,7 @@ requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20" },
     { name = "alembic", specifier = ">=1.13" },
     { name = "charset-normalizer", specifier = ">=3.4" },
+    { name = "esprima", marker = "extra == 'dev'", specifier = ">=4.0.1" },
     { name = "fsrs", specifier = ">=6.3.2" },
     { name = "jsonschema", specifier = ">=4.20" },
     { name = "openai", specifier = ">=3.3.1" },

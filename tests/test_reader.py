@@ -6,20 +6,23 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from datetime import UTC, datetime, timedelta
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlencode
 
+import openai
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from bot_helpers import make_settings
-from conftest import add_users
+from reader_helpers import FakeOpenAI, build_app, stand_in_tts
 from sqlalchemy import update
 
 from kielikaveri.db.books import chapter_by_number, store_book
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
-from kielikaveri.db.models import BookChapter, ChapterStatus
-from kielikaveri.reader.app import make_app
+from kielikaveri.db.models import BookChapter, Card, CardType, ChapterStatus, Deck, Note, NoteKind
+from kielikaveri.llm.breaker import BudgetExceededError, CircuitOpenError
+from kielikaveri.reader.app import READER_BREAKER, WARMUP, make_app
 from kielikaveri.reader.auth import AuthError, user_id_from_header
 from kielikaveri.translate.chapters import split_book
 from kielikaveri.translate.fst_check import split_words, words
@@ -33,17 +36,17 @@ BOOK_TEXT = "\n\n".join(["Название"] + [line for chapter in CHAPTERS for
 FI = ["Hän lähti talosta aikaisin aamulla.", "Kukaan ei nähnyt, minne hän meni."]
 
 
-def init_data(user_id=OWNER, auth_date=None, token=TOKEN) -> str:
-    """initData as Telegram signs it (the algorithm aiogram checks)."""
+def init_data(user_id=OWNER, auth_date=None, token=TOKEN, signed=True) -> str:
+    """initData as Telegram signs it (the algorithm aiogram checks);
+    user_id=None leaves the user out, signed=False the hash."""
     auth_date = auth_date or datetime.now(UTC)
-    fields = {
-        "auth_date": str(int(auth_date.timestamp())),
-        "query_id": "AAH",
-        "user": json.dumps({"id": user_id, "first_name": "Test"}),
-    }
-    check = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
-    secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
-    fields["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    fields = {"auth_date": str(int(auth_date.timestamp())), "query_id": "AAH"}
+    if user_id is not None:
+        fields["user"] = json.dumps({"id": user_id, "first_name": "Test"})
+    if signed:
+        check = "\n".join(f"{k}={v}" for k, v in sorted(fields.items()))
+        secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+        fields["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
     return urlencode(fields)
 
 
@@ -54,28 +57,75 @@ def header(**kwargs) -> dict[str, str]:
 # --- reader/auth.py ---------------------------------------------------------------
 
 
-def check(value, **kwargs):
-    return user_id_from_header(value, TOKEN, {OWNER}, timedelta(hours=24), **kwargs)
+def check(value, token=TOKEN):
+    return user_id_from_header(value, token, {OWNER}, timedelta(hours=24))
+
+
+def ahead(minutes: int) -> datetime:
+    return datetime.now(UTC) + timedelta(minutes=minutes)
 
 
 def test_valid_init_data_gives_the_user():
     assert check("tma " + init_data()) == OWNER
+    # A phone's clock a few minutes ahead is no reason to refuse.
+    assert check("tma " + init_data(auth_date=ahead(4))) == OWNER
 
 
 @pytest.mark.parametrize(
-    ("value", "reason"),
+    ("make_value", "reason", "token"),
     [
-        (None, "missing"),
-        (init_data(), "missing"),  # no "tma " scheme
-        ("tma " + init_data(token="999:OTHER"), "bad_signature"),
-        ("tma " + init_data().replace("Test", "Evil"), "bad_signature"),
-        ("tma " + init_data(user_id=STRANGER), "not_whitelisted"),
-        ("tma " + init_data(auth_date=datetime.now(UTC) - timedelta(hours=25)), "expired"),
+        (lambda: None, "missing", TOKEN),
+        (lambda: init_data(), "missing", TOKEN),  # no "tma " scheme
+        (lambda: "tma " + init_data(token="999:OTHER"), "bad_signature", TOKEN),
+        (lambda: "tma " + init_data().replace("Test", "Evil"), "bad_signature", TOKEN),
+        (lambda: "tma " + init_data(signed=False), "bad_signature", TOKEN),
+        (lambda: "tma " + init_data(user_id=None), "no_user", TOKEN),
+        (lambda: "tma " + init_data(user_id=STRANGER), "not_whitelisted", TOKEN),
+        (lambda: "tma " + init_data(auth_date=ahead(-25 * 60)), "expired", TOKEN),
+        # Beyond any clock skew.
+        (lambda: "tma " + init_data(auth_date=ahead(6)), "from_future", TOKEN),
+        # With an empty token the HMAC key is public: such initData is forgeable.
+        (lambda: "tma " + init_data(token=""), "no_bot_token", ""),
+    ],
+    ids=[
+        "none",
+        "no-scheme",
+        "other-token",
+        "tampered",
+        "no-hash",
+        "no-user",
+        "stranger",
+        "expired",
+        "future",
+        "empty-token",
     ],
 )
-def test_refused_init_data(value, reason):
+def test_refused_init_data(make_value, reason, token):
+    # Built when the test runs, not at collection: "future" must still be
+    # ahead of the clock after a long run.
     with pytest.raises(AuthError, match=reason):
-        check(value)
+        check(make_value(), token)
+
+
+def test_the_readers_breaker_has_its_own_default_limits():
+    """150 OpenAI calls in 10 minutes and 400 a day: the reader's own
+    limits from Settings' defaults (the bot's breaker stops at 60)."""
+    breaker = make_app(MagicMock(), make_settings(bot_token=TOKEN), MagicMock())[READER_BREAKER]
+    start = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
+    for _ in range(150):
+        breaker.check(start)
+    with pytest.raises(CircuitOpenError) as tripped:
+        breaker.check(start)
+    assert not isinstance(tripped.value, BudgetExceededError)
+
+    later = start + timedelta(minutes=10, seconds=1)
+    for _ in range(150):
+        breaker.check(later)
+    latest = later + timedelta(minutes=10, seconds=1)
+    for _ in range(100):
+        breaker.check(latest)
+    with pytest.raises(BudgetExceededError):
+        breaker.check(latest)
 
 
 # --- tokenization -----------------------------------------------------------------
@@ -89,17 +139,6 @@ def test_split_words_puts_exactly_the_fst_words_at_odd_indices():
 
 
 # --- reader/app.py ----------------------------------------------------------------
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    # The users the tests' rows point at (PRAGMA foreign_keys is on).
-    await add_users(session_factory, 1, 2)
-    yield session_factory
-    await engine.dispose()
 
 
 @pytest.fixture
@@ -133,18 +172,19 @@ async def chapter(session_factory, book_id, number) -> BookChapter:
         return await chapter_by_number(session, book_id, number)
 
 
-async def test_static_app_is_served_without_auth(client):
-    response = await client.get("/")
-    assert response.status == 200
-    assert "static/app.js" in await response.text()
-    assert response.headers["Cache-Control"] == "no-cache"
-    assert (await client.get("/static/app.js")).status == 200
-
-
-@pytest.mark.parametrize("path", ["/api/books", "/api/chapters/x"])
-async def test_api_needs_init_data(client, path):
-    assert (await client.get(path)).status == 401
-    assert (await client.get(path, headers=header(user_id=STRANGER))).status == 401
+async def test_every_api_route_needs_init_data(client):
+    """Walks the router: a route added later is checked without being listed."""
+    routes = [
+        (route.method, re.sub(r"\{[^}]+\}", "x", route.resource.canonical))
+        for route in client.server.app.router.routes()
+        if route.resource is not None and route.resource.canonical.startswith("/api/")
+    ]
+    assert len({path for _, path in routes}) >= 25  # the whole API, not a part of it
+    refused = [{}, header(user_id=STRANGER), {"Authorization": "tma hash=forged"}]
+    for method, path in routes:
+        for headers in refused:
+            r = await client.request(method, path, json={}, headers=headers)
+            assert r.status == 401, (method, path, headers)
 
 
 async def test_books_list_chapter_statuses_without_text(client, book_id):
@@ -192,14 +232,8 @@ async def test_opening_a_chapter_returns_words_and_queues_the_next(
     assert (await chapter(session_factory, book_id, 1)).opened_at is not None
     assert (await chapter(session_factory, book_id, 2)).status is ChapterStatus.queued
     translator.wake.assert_called_once()
-
-
-async def test_reopening_does_not_wake_the_translator_again(
-    client, session_factory, book_id, translator
-):
-    first = await chapter(session_factory, book_id, 1)
-    await client.get(f"/api/chapters/{first.id}", headers=header())
-    await client.get(f"/api/chapters/{first.id}", headers=header())
+    # Reopening queues nothing new: the translator is not woken again.
+    assert (await client.get(f"/api/chapters/{first.id}", headers=header())).status == 200
     translator.wake.assert_called_once()
 
 
@@ -236,3 +270,161 @@ async def test_logs_carry_neither_init_data_nor_book_text(client, session_factor
     assert signed["Authorization"].split("hash=")[-1] not in logged
     assert "forged" not in logged
     assert "talosta" not in logged
+
+
+# --- the word and phrase endpoints: one matrix of refusals ----------------------------
+
+# Whatever the endpoint, the chapter check, a missing key, the breaker and an
+# OpenAI failure answer alike: one server per condition, a loop over the
+# endpoints. Each endpoint's own file tests what it does when all goes well.
+
+WORD_PATHS = ("/api/lookup", "/api/lemma", "/api/cards", "/api/tts")
+PHRASE_PATHS = ("/api/phrase", "/api/phrase/cards", "/api/phrase/tts")
+
+
+def word_body(chapter_id) -> dict:
+    return {"chapter_id": chapter_id, "paragraph": 0, "token": 2}  # "talossa"
+
+
+def phrase_body(chapter_id) -> dict:
+    return {"chapter_id": chapter_id, "paragraph": 0, "start": 1, "end": 2}  # "oon talossa"
+
+
+@pytest.fixture
+async def chapters(session_factory):
+    """OWNER's book (chapter 1 translated, 2 not), a stranger's book, and
+    OWNER's word "n" with a card due, for 🔊 in learning and on the word screen."""
+    # Imported here: test_reader_lookup imports this module.
+    from test_reader_lookup import make_book
+
+    _, done, pending = await make_book(session_factory)
+    _, theirs, _ = await make_book(session_factory, user_id=STRANGER, title="Toinen")
+    async with session_factory() as session:
+        session.add(Deck(id="d", user_id=OWNER, name="Общая"))
+        await session.flush()
+        session.add(
+            Note(
+                id="n",
+                user_id=OWNER,
+                deck_id="d",
+                lemma="talo",
+                translation_ru="дом",
+                example_fi="Talo on iso.",
+                example_ru="Дом большой.",
+                kind=NoteKind.word,
+                meta={},
+            )
+        )
+        await session.flush()
+        session.add(
+            Card(
+                id="c",
+                note_id="n",
+                user_id=OWNER,
+                type=CardType.recognition,
+                due=datetime.now(UTC) - timedelta(days=1),
+            )
+        )
+        await session.commit()
+    return SimpleNamespace(done=done, pending=pending, theirs=theirs)
+
+
+def speech_client(error: Exception | None = None):
+    """A TTS client whose every call raises `error` (by default: the test
+    fails if it is called at all)."""
+    tts = stand_in_tts()
+    tts.audio.speech.create = AsyncMock(side_effect=error or AssertionError("unexpected TTS"))
+    return tts
+
+
+async def ask_everything_that_needs_openai(client, chapter_id) -> list[tuple[str, object]]:
+    """(path, response) of every request that calls OpenAI: the word and
+    phrase endpoints but /api/lemma, and the 🔊 of learning and of a word."""
+    start = await client.post(
+        "/api/learn/start", json={"deck_id": None, "side": "fi"}, headers=header()
+    )
+    learn = await start.json()
+    requests = [(path, word_body(chapter_id)) for path in WORD_PATHS if path != "/api/lemma"]
+    requests += [(path, phrase_body(chapter_id)) for path in PHRASE_PATHS]
+    requests += [
+        ("/api/learn/tts", {"session": learn["session"], "card_id": learn["card"]["id"]}),
+        ("/api/notes/n/tts", {"what": "lemma"}),
+    ]
+    return [(path, await client.post(path, json=body, headers=header())) for path, body in requests]
+
+
+async def test_a_chapter_not_yours_or_not_translated_is_refused_everywhere(
+    session_factory, chapters, tmp_path
+):
+    fake, tts = FakeOpenAI({}), speech_client()
+    app = build_app(session_factory, tmp_path, client=fake, tts=tts)
+    async with TestClient(TestServer(app)) as client:
+        for path in WORD_PATHS + PHRASE_PATHS:
+            body = phrase_body if path in PHRASE_PATHS else word_body
+            for chapter_id, status in (
+                (chapters.theirs, 404),
+                ("no-such-chapter", 404),
+                (chapters.pending, 409),
+            ):
+                r = await client.post(path, json=body(chapter_id), headers=header())
+                assert r.status == status, (path, chapter_id)
+    assert fake.requests == []
+    tts.audio.speech.create.assert_not_called()
+
+
+async def test_without_an_openai_key_it_is_503_no_openai_and_learning_works(
+    session_factory, chapters, tmp_path
+):
+    fake, tts = FakeOpenAI({}), speech_client()
+    app = build_app(session_factory, tmp_path, client=fake, tts=tts, openai_api_key="")
+    app[WARMUP].maybe_start = MagicMock()
+    async with TestClient(TestServer(app)) as client:
+        for path, r in await ask_everything_that_needs_openai(client, chapters.done):
+            assert (r.status, await r.json()) == (503, {"reason": "no_openai"}), path
+        # The body is still checked first.
+        r = await client.post("/api/lookup", json={"chapter_id": 1}, headers=header())
+        assert r.status == 400
+        # What needs no OpenAI works: the chapter, the FST's lemma, learning.
+        assert (await client.get(f"/api/chapters/{chapters.done}", headers=header())).status == 200
+        r = await client.post("/api/lemma", json=word_body(chapters.done), headers=header())
+        assert r.status == 200
+        assert (await client.get("/api/learn/decks", headers=header())).status == 200
+        start = await client.post(
+            "/api/learn/start", json={"deck_id": None, "side": "mix"}, headers=header()
+        )
+        learn = await start.json()
+        review = {"session": learn["session"], "card_id": learn["card"]["id"], "rating": 3}
+        assert (await client.post("/api/learn/review", json=review, headers=header())).ok
+        undo = {"session": learn["session"]}
+        assert (await client.post("/api/learn/undo", json=undo, headers=header())).ok
+
+    assert fake.requests == []
+    tts.audio.speech.create.assert_not_called()
+    app[WARMUP].maybe_start.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("limit", "reason"), [("reader_breaker_max_calls", "rate"), ("reader_daily_max_calls", "daily")]
+)
+async def test_a_spent_breaker_is_503_before_any_call(
+    session_factory, chapters, tmp_path, limit, reason
+):
+    fake, tts = FakeOpenAI({}), speech_client()
+    app = build_app(session_factory, tmp_path, client=fake, tts=tts, **{limit: 1})
+    app[READER_BREAKER].check(datetime.now(UTC))  # the one call is spent
+    async with TestClient(TestServer(app)) as client:
+        for path, r in await ask_everything_that_needs_openai(client, chapters.done):
+            assert (r.status, await r.json()) == (503, {"reason": reason}), path
+    assert fake.requests == []
+    tts.audio.speech.create.assert_not_called()
+
+
+async def test_an_openai_failure_is_502(session_factory, chapters, tmp_path):
+    """Any OpenAIError: the handlers catch the base class (connection
+    errors and API status errors alike)."""
+    error = openai.APIConnectionError(request=SimpleNamespace())
+    fake, tts = FakeOpenAI({}, error=error), speech_client(error)
+    app = build_app(session_factory, tmp_path, client=fake, tts=tts)
+    async with TestClient(TestServer(app)) as client:
+        for path, r in await ask_everything_that_needs_openai(client, chapters.done):
+            assert (r.status, await r.json()) == (502, {"reason": "openai"}), path

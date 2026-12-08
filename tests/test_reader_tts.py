@@ -11,27 +11,26 @@ import io
 import wave
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import openai
 import pytest
+import reader_helpers as helpers
 from aiohttp.test_utils import TestClient, TestServer
-from bot_helpers import make_settings
-from test_reader import OWNER, TOKEN, header
+from test_reader import header
 from test_reader_lookup import (  # noqa: F401 - fixtures among them
     BOOK_TEXT_PIECES,
     KAUKANA,
     MA,
     TALOSSA,
-    FakeOpenAI,
     body,
     book,
     debug_logs,
+    lookup_openai,
     make_book,
-    session_factory,
 )
 
-from kielikaveri.reader.app import LOOKUP_CLIENT, TTS_CLIENT, TTS_LOCKS, make_app
+from kielikaveri.reader.app import TTS_LOCKS
 from kielikaveri.reader.speech import (
     INSTRUCTIONS,
     SAMPLE_RATE,
@@ -78,11 +77,10 @@ def wav_samples(audio: bytes) -> array.array:
 class FakeTTS:
     def __init__(
         self,
-        delay: float = 0.0,
         error: Exception | None = None,
         answers: list[bytes] | None = None,
     ):
-        self.delay = delay
+        self.gate: asyncio.Event | None = None
         self.error = error
         # Answers in turn; past the list (or without one), PCM.
         self.answers = list(answers or [])
@@ -90,10 +88,15 @@ class FakeTTS:
         self.audio = SimpleNamespace(speech=SimpleNamespace(create=self._create))
         self.close = AsyncMock()
 
+    def hold(self) -> asyncio.Event:
+        """Calls wait from now on until the Event this returns is set."""
+        self.gate = asyncio.Event()
+        return self.gate
+
     async def _create(self, **kwargs):
         self.calls.append(kwargs)
-        if self.delay:
-            await asyncio.sleep(self.delay)
+        if self.gate is not None:
+            await self.gate.wait()
         if self.error is not None:
             raise self.error
         audio = self.answers.pop(0) if self.answers else PCM
@@ -101,16 +104,15 @@ class FakeTTS:
 
 
 def build_app(session_factory, tts, cache_dir, **overrides):
-    settings = make_settings(
-        bot_token=TOKEN,
-        whitelist_user_ids=str(OWNER),
+    """The reader with `tts` as its speech client and its cache in `cache_dir`."""
+    return helpers.build_app(
+        session_factory,
+        cache_dir,
+        client=lookup_openai(),
+        tts=tts,
         reader_tts_cache_dir=str(cache_dir),
         **overrides,
     )
-    app = make_app(session_factory, settings, MagicMock())
-    app[TTS_CLIENT] = tts
-    app[LOOKUP_CLIENT] = FakeOpenAI()
-    return app
 
 
 @pytest.fixture
@@ -150,7 +152,7 @@ async def test_tts_speaks_the_word_as_the_text_spells_it(client, book, tts, cach
     assert [p.name for p in cache_dir.iterdir()] == [path.name]
 
 
-async def test_second_tts_comes_from_the_disk(client, book, tts):
+async def test_second_tts_comes_from_the_disk(client, book, tts, cache_dir):
     _, chapter_id, _ = book
 
     first = await (await post(client, body(chapter_id))).read()
@@ -158,17 +160,10 @@ async def test_second_tts_comes_from_the_disk(client, book, tts):
 
     assert first == second == WAV
     assert len(tts.calls) == 1
-
-
-async def test_an_existing_file_is_served_without_openai(client, book, tts, cache_dir):
-    _, chapter_id, _ = book
-    cache_dir.mkdir(parents=True)
+    # Whatever file is there is served as it is, OpenAI is not asked.
     cache_path(cache_dir, MODEL, 1.0, "Mä").write_bytes(b"from-disk")
-
-    r = await post(client, body(chapter_id, token=MA))
-
-    assert await r.read() == b"from-disk"
-    assert tts.calls == []
+    assert await (await post(client, body(chapter_id, token=MA))).read() == b"from-disk"
+    assert len(tts.calls) == 1
 
 
 def test_file_name_depends_on_model_speed_and_text(tmp_path):
@@ -289,12 +284,15 @@ async def test_each_retry_goes_through_the_breaker(session_factory, book, cache_
 
 async def test_double_tap_makes_one_tts_call(session_factory, book, cache_dir):
     _, chapter_id, _ = book
-    tts = FakeTTS(delay=0.2)
+    tts = FakeTTS()
+    gate = tts.hold()
     app = build_app(session_factory, tts, cache_dir)
     async with TestClient(TestServer(app)) as client:
-        first, second = await asyncio.gather(
-            post(client, body(chapter_id)), post(client, body(chapter_id))
-        )
+        taps = [asyncio.create_task(post(client, body(chapter_id))) for _ in range(2)]
+        # One tap is at the model, the other waits for the file's lock.
+        await helpers.until(lambda: len(tts.calls) == 2 or helpers.holders(app[TTS_LOCKS]) == 2)
+        gate.set()
+        first, second = await asyncio.gather(*taps)
         assert await first.read() == await second.read() == WAV
 
     assert len(tts.calls) == 1
@@ -311,34 +309,17 @@ async def test_failed_tts_leaves_no_file(session_factory, book, cache_dir):
     assert not cache_dir.exists() or list(cache_dir.iterdir()) == []
 
 
-async def test_tts_checks_like_lookup(client, book, tts, session_factory):
-    _, chapter_id, pending = book
-    _, theirs, _ = await make_book(session_factory, user_id=2, title="Toinen")
-
-    assert (await client.post("/api/tts", json=body(chapter_id))).status == 401
-    assert (await client.post("/api/tts", data=b"nope", headers=header())).status == 400
-    assert (await post(client, body("missing"))).status == 404
-    assert (await post(client, body(theirs))).status == 404
-    assert (await post(client, body(pending))).status == 409
-    assert (await post(client, body(chapter_id, token=99))).status == 422
-    assert tts.calls == []
-
-
-@pytest.mark.parametrize(
-    ("overrides", "reason"),
-    [({"reader_breaker_max_calls": 1}, "rate"), ({"reader_daily_max_calls": 1}, "daily")],
-)
-async def test_tts_breaker_is_503(session_factory, book, cache_dir, overrides, reason):
+async def test_a_cached_tts_does_not_touch_the_breaker(session_factory, book, cache_dir):
+    """A spent breaker refuses only a new clip (all the refusals -
+    tests/test_reader.py)."""
     _, chapter_id, _ = book
     tts = FakeTTS()
-    app = build_app(session_factory, tts, cache_dir, **overrides)
+    app = build_app(session_factory, tts, cache_dir, reader_breaker_max_calls=1)
     async with TestClient(TestServer(app)) as client:
         assert (await post(client, body(chapter_id, token=TALOSSA))).status == 200
-        # A cache hit does not count.
         assert (await post(client, body(chapter_id, token=TALOSSA))).status == 200
         tripped = await post(client, body(chapter_id, token=KAUKANA))
-        assert tripped.status == 503
-        assert await tripped.json() == {"reason": reason}
+        assert (tripped.status, await tripped.json()) == (503, {"reason": "rate"})
     assert len(tts.calls) == 1
 
 

@@ -23,12 +23,13 @@ import pytest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
+from conftest import copy_db
 from sqlalchemy import select, text
 
 from kielikaveri.bot.add import AddStates, add_deck_choice
 from kielikaveri.config import Settings
 from kielikaveri.db.decks import create_deck
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import (
     NOTE_UNIQUE_INDEX,
     Card,
@@ -57,7 +58,7 @@ CANDIDATE = {
 
 
 @pytest.fixture
-async def make_db(tmp_path):
+async def make_db(db_template, tmp_path):
     """Real file-backed SQLite, optionally with the unique index dropped.
 
     A dropped index, not an older alembic revision: the point is to change
@@ -67,8 +68,7 @@ async def make_db(tmp_path):
     engines = []
 
     async def _make(name: str, *, unique_index: bool = True):
-        engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/{name}.db")
-        await create_all(engine)
+        engine = make_engine(copy_db(db_template, tmp_path / f"{name}.db"))
         if not unique_index:
             async with engine.begin() as conn:
                 await conn.execute(text(f"DROP INDEX {NOTE_UNIQUE_INDEX}"))

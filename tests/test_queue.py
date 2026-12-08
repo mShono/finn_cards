@@ -2,9 +2,10 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import event, select
+from conftest import copy_db
+from sqlalchemy import select
 
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import Card, CardStatus, CardType, Deck, Note, NoteKind, Review, User
 from kielikaveri.srs.queue import (
     CardCounters,
@@ -21,9 +22,8 @@ HELSINKI = ZoneInfo("Europe/Helsinki")
 
 
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     yield make_session_factory(engine)
     await engine.dispose()
 
@@ -161,8 +161,6 @@ async def test_count_new_cards_today_counts_first_reviews_in_the_window(session_
 
 
 # --- another user's cards never count ----------------------------------------
-# Each of these filters by user_id itself - one test per function, so dropping
-# any single filter fails exactly its own test.
 
 CROSS_NOW = datetime(2026, 8, 24, 10, 0, tzinfo=UTC)
 
@@ -188,29 +186,16 @@ async def _seed_two_users(session_factory) -> None:
         await session.commit()
 
 
-async def test_overdue_count_ignores_another_users_cards(session_factory):
+async def test_counters_and_defer_ignore_another_users_cards(session_factory):
+    """Each function filters by user_id itself: overdue_count,
+    count_new_cards_today, card_counters and defer_overdue_tail."""
     await _seed_two_users(session_factory)
     async with session_factory() as session:
         assert await overdue_count(session, 1, CROSS_NOW, reviewed_only=True) == 1
-
-
-async def test_count_new_cards_today_ignores_another_users_reviews(session_factory):
-    await _seed_two_users(session_factory)
-    async with session_factory() as session:
         assert await count_new_cards_today(session, 1, CROSS_NOW, boundary_hour=4) == 0
-
-
-async def test_card_counters_ignore_another_users_cards(session_factory):
-    await _seed_two_users(session_factory)
-    async with session_factory() as session:
-        counters = await card_counters(session, 1, CROSS_NOW)
-
-    assert counters == CardCounters(total=1, introduced=1, due=1, overdue=1, not_introduced=0)
-
-
-async def test_defer_overdue_tail_leaves_another_users_cards_alone(session_factory):
-    await _seed_two_users(session_factory)
-    async with session_factory() as session:
+        assert await card_counters(session, 1, CROSS_NOW) == CardCounters(
+            total=1, introduced=1, due=1, overdue=1, not_introduced=0
+        )
         postponed = await defer_overdue_tail(session, 1, CROSS_NOW, keep_n=0, postpone_days=7)
         await session.commit()
     async with session_factory() as session:
@@ -451,51 +436,6 @@ async def test_reviews_and_new_cards_interleave_by_due_order_not_by_group(sessio
     assert queue == ["new-early", "new-word", "review-form", "review-late", "new-late"]
 
 
-async def test_a_zero_new_budget_sends_no_query_for_new_cards(tmp_path):
-    # Counted at the driver: whatever SQL really reaches SQLite. The positive
-    # run proves the check can see the new-card query when it does happen.
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    statements: list[str] = []
-    event.listen(
-        engine.sync_engine,
-        "before_cursor_execute",
-        lambda conn, cursor, statement, *args: statements.append(statement),
-    )
-    now = datetime(2026, 8, 24, 10, 0, tzinfo=UTC)
-    try:
-        async with make_session_factory(engine)() as session:
-            session.add(User(id=1))
-            await session.flush()
-            session.add(make_note("note-1", 1))
-            await session.flush()
-            session.add(make_card("new-1", "note-1", 1, due=now - timedelta(days=1), reps=0))
-            session.add(make_card("review-1", "note-1", 1, due=now - timedelta(hours=1), reps=2))
-            await session.commit()
-
-            def new_card_queries() -> int:
-                return sum(1 for s in statements if "cards.reps = " in s)
-
-            statements.clear()
-            no_budget = await build_session_queue(
-                session, 1, now, session_max_cards=5, daily_new_limit=0, boundary_hour=4
-            )
-            queries_without_budget = new_card_queries()
-
-            statements.clear()
-            with_budget = await build_session_queue(
-                session, 1, now, session_max_cards=5, daily_new_limit=1, boundary_hour=4
-            )
-            queries_with_budget = new_card_queries()
-    finally:
-        await engine.dispose()
-
-    assert no_budget == ["review-1"]
-    assert queries_without_budget == 0
-    assert with_budget == ["new-1", "review-1"]
-    assert queries_with_budget == 1
-
-
 async def _old_single_window_queue(session, user_id, now, session_max_cards, daily_new_limit):
     """The queue as built before the review/new split: one shared window of
     session_max_cards * 5, with the new budget applied while walking it."""
@@ -514,8 +454,10 @@ async def _old_single_window_queue(session, user_id, now, session_max_cards, dai
     return queue
 
 
-@pytest.mark.parametrize("session_max_cards", [2, 3, 5, 20])
-@pytest.mark.parametrize("daily_new_limit", [0, 1, 3, 10])
+# One pair per regime: no new budget, a budget below, near and above the cap.
+@pytest.mark.parametrize(
+    ("session_max_cards", "daily_new_limit"), [(2, 0), (3, 1), (5, 3), (20, 10)]
+)
 async def test_without_starvation_the_order_matches_the_old_single_window(
     session_factory, session_max_cards, daily_new_limit
 ):

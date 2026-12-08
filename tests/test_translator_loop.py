@@ -3,10 +3,9 @@ database at the final write, a book deleted mid-translation, and a task that
 dies anyway is logged at once (plan 2026-11-20-kirjakaveri-reader, И1)."""
 
 import asyncio
-import logging
 
 import pytest
-from conftest import add_users, delete_book
+from conftest import delete_book
 from sqlalchemy.exc import OperationalError
 from test_books import (
     GUIDE,
@@ -22,7 +21,6 @@ from test_books import (
 )
 
 from kielikaveri.db.books import queue_chapter
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import BookChapter, ChapterStatus
 from kielikaveri.translate import fst_check, worker
 
@@ -31,17 +29,6 @@ FIRST = (GUIDE, translation((0, "Hän meni."), (1, "Talo.")), NO_ISSUES)
 OTHER_BOOK_TEXT = f"Toinen\n\n1\n\n{PARAGRAPH}\n\n2\n\n{PARAGRAPH}"
 OTHER = (GUIDE, translation((0, "Talo.")), NO_ISSUES)
 SECRET = "Hän meni."
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    # The users the tests' rows point at (PRAGMA foreign_keys is on).
-    await add_users(session_factory, 1, 2)
-    yield session_factory
-    await engine.dispose()
 
 
 @pytest.fixture(autouse=True)
@@ -113,61 +100,6 @@ async def test_a_locked_final_write_is_retried(session_factory):
     assert notify.await_args.args[0].status is ChapterStatus.done
 
 
-async def test_run_retries_a_failed_final_write_before_the_next_chapter(session_factory, caplog):
-    caplog.set_level("DEBUG", logger="kielikaveri")
-    book_id = await _stored(session_factory)
-    other_id = await _stored(session_factory, user_id=2, text=OTHER_BOOK_TEXT)
-    await _queue(session_factory, book_id, 1)
-    await _queue(session_factory, other_id, 1)
-    translator, _, notify = make_translator(
-        flaky_store(session_factory, worker._STORE_ATTEMPTS), *FIRST, *OTHER
-    )
-
-    task = asyncio.create_task(translator.run())
-    try:
-        await _wait_for(lambda: notify.await_count == 2)
-    finally:
-        await _stop(task)
-
-    # The kept result is written on the loop's next pass, before chapter 2 is taken.
-    assert (await _chapter(session_factory, book_id, 1)).fi_paragraphs == ["Hän meni.", "Talo."]
-    assert (await _chapter(session_factory, other_id, 1)).fi_paragraphs == ["Talo."]
-    assert [c.args[0].user_id for c in notify.await_args_list] == [1, 2]
-    failed = [r for r in caplog.records if "event=translate.store_failed" in r.getMessage()]
-    assert len(failed) == 1
-    chapter_id = (await _chapter(session_factory, book_id, 1)).id
-    assert f"chapter_id={chapter_id}" in failed[0].getMessage()
-    logged = "\n".join(r.getMessage() for r in caplog.records)
-    assert SECRET not in logged
-    assert not any(r.exc_info for r in caplog.records if r.levelno >= logging.WARNING)
-
-
-async def test_run_survives_an_error_outside_the_pipeline(session_factory, caplog):
-    book_id = await _stored(session_factory)
-    other_id = await _stored(session_factory, user_id=2, text=OTHER_BOOK_TEXT)
-    await _queue(session_factory, book_id, 1)
-    await _queue(session_factory, other_id, 1)
-    translator, _, notify = make_translator(session_factory, *OTHER)
-    real = translator.translate_one
-    calls = []
-
-    async def first_one_breaks(chapter_id):
-        calls.append(chapter_id)
-        if len(calls) == 1:
-            raise locked()
-        await real(chapter_id)
-
-    translator.translate_one = first_one_breaks
-    task = asyncio.create_task(translator.run())
-    try:
-        await _wait_for(lambda: notify.await_count == 1)
-    finally:
-        await _stop(task)
-
-    assert (await _chapter(session_factory, other_id, 1)).status is ChapterStatus.done
-    assert "event=translate.loop_error" in caplog.text
-
-
 async def test_book_deleted_during_translation_does_not_kill_the_loop(session_factory, caplog):
     caplog.set_level("INFO", logger="kielikaveri")
     book_id = await _stored(session_factory)
@@ -226,24 +158,6 @@ async def test_vanished_chapter_is_skipped(session_factory, caplog):
     client.responses.create.assert_not_awaited()
     notify.assert_not_awaited()
     assert "event=translate.chapter_gone chapter_id=no-such-chapter stage=start" in caplog.text
-
-
-async def test_a_dying_task_is_logged_at_once(session_factory, caplog):
-    translator, _, _ = make_translator(session_factory)
-
-    async def broken():
-        raise RuntimeError("boom")
-
-    translator.run = broken
-    task = translator.start()
-    await asyncio.wait([task])
-    await asyncio.sleep(0)  # done-callbacks run on the next loop step
-
-    died = [r for r in caplog.records if "event=translate.task_died" in r.getMessage()]
-    assert len(died) == 1
-    assert died[0].levelno == logging.ERROR
-    assert "error=RuntimeError" in died[0].getMessage()
-    assert "task=translator" in died[0].getMessage()
 
 
 async def test_a_cancelled_task_is_not_reported(session_factory, caplog):

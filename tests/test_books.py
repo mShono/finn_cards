@@ -23,7 +23,6 @@ from bot_helpers import (
     tg_callback_update,
     tg_user,
 )
-from conftest import add_users
 from sqlalchemy import func, select
 
 from kielikaveri.bot.add import AddStates
@@ -31,13 +30,11 @@ from kielikaveri.bot.books import BUSY_TEXT, NOT_TXT_TEXT, send_chapter_event
 from kielikaveri.db.books import (
     chapter_by_number,
     claim_next,
-    detect_lang,
     mark_opened,
     queue_chapter,
     reset_interrupted,
     store_book,
 )
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus
 from kielikaveri.llm.breaker import CallBreaker
 from kielikaveri.translate import fst_check
@@ -48,17 +45,6 @@ PARAGRAPH = "Он ушёл из дома рано утром, и никто не
 CHAPTERS = [["1", PARAGRAPH, PARAGRAPH], ["2", PARAGRAPH], ["3", PARAGRAPH, PARAGRAPH]]
 BOOK_TEXT = "\n\n".join(["Название"] + [line for chapter in CHAPTERS for line in chapter])
 KNOWN = {"hän", "meni", "talo"}
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    # The users the tests' rows point at (PRAGMA foreign_keys is on).
-    await add_users(session_factory, 1, 2)
-    yield session_factory
-    await engine.dispose()
 
 
 @pytest.fixture(autouse=True)
@@ -79,11 +65,6 @@ async def _chapter(session_factory, book_id, number) -> BookChapter:
 
 
 # --- db/books.py -----------------------------------------------------------------
-
-
-def test_detect_lang():
-    assert detect_lang(BOOK_TEXT) == "ru"
-    assert detect_lang("He left the house early.") == "en"
 
 
 async def test_store_book_keeps_chapters_pending_and_aligned(session_factory):
@@ -261,30 +242,27 @@ async def test_later_chapter_reuses_the_stored_guide(session_factory):
     assert (await _chapter(session_factory, book_id, 2)).fi_paragraphs == ["Talo."]
 
 
-async def test_refusal_fails_the_chapter_with_its_kind(session_factory):
+@pytest.mark.parametrize(
+    ("answers", "error"),
+    [
+        ((GUIDE, response(text="")), "RefusedError:"),
+        # Not one of the pipeline's own errors: still the chapter's, not the loop's.
+        ((response(text="not json"),), "JSONDecodeError:"),
+    ],
+    ids=["refusal", "unexpected-error"],
+)
+async def test_a_failing_chapter_is_failed_with_its_kind(session_factory, answers, error):
     book_id = await _stored(session_factory)
     chapter_id = await _claimed(session_factory, book_id, 1)
-    translator, _, notify = make_translator(session_factory, GUIDE, response(text=""))
+    translator, _, notify = make_translator(session_factory, *answers)
 
     await translator.translate_one(chapter_id)
 
     chapter = await _chapter(session_factory, book_id, 1)
     assert chapter.status is ChapterStatus.failed
-    assert chapter.error.startswith("RefusedError:")
+    assert chapter.error.startswith(error)
     assert chapter.fi_paragraphs is None
     assert notify.await_args.args[0].status is ChapterStatus.failed
-
-
-async def test_unexpected_error_fails_the_chapter_instead_of_the_loop(session_factory):
-    book_id = await _stored(session_factory)
-    chapter_id = await _claimed(session_factory, book_id, 1)
-    translator, _, _ = make_translator(session_factory, response(text="not json"))
-
-    await translator.translate_one(chapter_id)
-
-    chapter = await _chapter(session_factory, book_id, 1)
-    assert chapter.status is ChapterStatus.failed
-    assert chapter.error.startswith("JSONDecodeError:")
 
 
 async def test_book_text_stays_out_of_worker_logs(session_factory, caplog):
@@ -516,3 +494,99 @@ async def test_retry_requeues_only_a_failed_chapter(routed, session_factory):
     assert "ещё раз" in reply.text
     assert (await _chapter(session_factory, book_id, 1)).status is ChapterStatus.queued
     routed.translator.wake.assert_called_once()
+
+
+# --- П11: the translator never touches a text (from tests/test_texts.py) ---------------
+
+FI_TEXT = "Hän asuu Helsingissä. Hän on opettaja.\n\nTalo on vanha ja kaunis."
+
+
+async def _text_chapters(session_factory, text: str) -> list[str]:
+    """A Finnish text stored by texts_core: its chapters' ids."""
+    from kielikaveri import texts_core
+
+    made, _ = await texts_core.create_text(session_factory, 1, text)
+    return [chapter["id"] for chapter in made["chapters"]]
+
+
+async def _set_status(session, chapter_id: str, status: ChapterStatus) -> None:
+    (await session.get(BookChapter, chapter_id)).status = status
+    await session.flush()
+
+
+async def test_no_way_into_the_queue_takes_a_text(session_factory):
+    # Two chapters, so opening the first one has a next one to queue.
+    paragraph = "Hän asuu Helsingissä ja käy töissä joka päivä. " * 100
+    first, second = await _text_chapters(session_factory, "\n".join([paragraph] * 12))
+    async with session_factory() as session:
+        # Whatever the status says - even one a bug would set.
+        for status in (ChapterStatus.pending, ChapterStatus.failed):
+            await _set_status(session, first, status)
+            assert await queue_chapter(session, first) is False
+        await _set_status(session, first, ChapterStatus.translating)
+        assert await reset_interrupted(session) == 0
+        await _set_status(session, first, ChapterStatus.queued)
+        assert await claim_next(session) is None
+        await _set_status(session, second, ChapterStatus.pending)
+        assert await mark_opened(session, await session.get(BookChapter, first)) is None
+        await session.commit()
+
+
+async def test_the_worker_skips_a_text_it_was_handed(session_factory):
+    [chapter_id] = await _text_chapters(session_factory, FI_TEXT)
+    async with session_factory() as session:
+        # As a bug elsewhere would leave it.
+        await _set_status(session, chapter_id, ChapterStatus.translating)
+        await session.commit()
+    client_factory = MagicMock()
+    notify = AsyncMock()
+    translator = Translator(session_factory, client_factory, "m", make_breaker(), notify)
+
+    await translator.translate_one(chapter_id)
+
+    client_factory.assert_not_called()
+    notify.assert_not_called()
+    chapter = await _chapter_by_id(session_factory, chapter_id)
+    assert chapter.status is ChapterStatus.done
+    assert chapter.fi_paragraphs[0].startswith("Hän asuu")
+
+
+async def _chapter_by_id(session_factory, chapter_id: str) -> BookChapter:
+    async with session_factory() as session:
+        return await session.get(BookChapter, chapter_id)
+
+
+# --- delete_unstarted_book (review М6, from tests/test_upload_hardening.py) ------------
+
+
+@pytest.mark.parametrize("case", ["a_chapter_started", "another_users", "with_a_chapter_deck"])
+async def test_delete_unstarted_book_deletes_only_an_own_unstarted_book(session_factory, case):
+    from kielikaveri.db.books import delete_unstarted_book
+    from kielikaveri.db.models import Deck
+
+    book_id = await _stored(session_factory)
+    async with session_factory() as session:
+        if case == "a_chapter_started":
+            (await chapter_by_number(session, book_id, 3)).status = ChapterStatus.failed
+        deck = Deck(user_id=1, name="Kirja - гл.1")
+        if case == "with_a_chapter_deck":
+            deck.chapter_id = (await chapter_by_number(session, book_id, 1)).id
+        session.add(deck)
+        await session.commit()
+
+    async with session_factory() as session:
+        deleted = await delete_unstarted_book(session, book_id, 2 if case == "another_users" else 1)
+        await session.commit()
+
+    async with session_factory() as session:
+        chapters = await session.scalar(select(func.count()).select_from(BookChapter))
+        book = await session.get(Book, book_id)
+        kept_deck = await session.get(Deck, deck.id)
+    if case == "with_a_chapter_deck":
+        assert deleted is True
+        assert (book, chapters) == (None, 0)
+        # The deck keeps its cards; its chapter link is SET NULL by the FK.
+        assert kept_deck is not None and kept_deck.chapter_id is None
+    else:
+        assert deleted is False
+        assert book is not None and chapters == 3

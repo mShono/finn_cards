@@ -3,7 +3,7 @@
 database or Telegram: the real static files, under the real CSP, plus fake
 /api/learn/* answers in the contract's shapes.
 
-    uv run python tests/learn_stub.py [--port 8099] [--decks 2] [--debt]
+    uv run python scripts/dev/learn_stub.py [--port 8099] [--decks 2] [--debt]
                                       [--empty] [--delay 0.6]
 
 then open http://localhost:8099/?screen=learn (a phone-sized window in the
@@ -14,8 +14,8 @@ seen to send one review. GET /stub/drop forgets the
 session: the next rating answers 409 session_gone. /api/learn/review waits
 --delay seconds, so the in-flight guard has time to matter.
 
-Also used by tests/test_reader_static_learn.py, which keeps it in step with
-the contract.
+No tests run it: when the contract changes, change the stub by hand
+(the real server's contract is checked by tests/test_reader_*.py).
 """
 
 import argparse
@@ -64,7 +64,7 @@ FAKE_TELEGRAM_JS = """\
       ready() {},
       expand() {},
       isVersionAtLeast() { return true; },
-      // The decks' deletes (tests/decks_stub.py): the browser's own dialog.
+      // The decks' deletes (scripts/dev/decks_stub.py): the browser's own dialog.
       showConfirm(message, callback) { callback(window.confirm(message)); },
       // The phrase drag (П9): logged, so the console shows them.
       HapticFeedback: { selectionChanged() { console.log("haptic: selectionChanged"); } },
@@ -232,7 +232,7 @@ class StubState:
 
 
 STATE = web.AppKey("stub_state", StubState)
-# What /api/books lists: empty here, tests/decks_stub.py puts its chapter in.
+# What /api/books lists: empty here, scripts/dev/decks_stub.py puts its chapter in.
 BOOKS = web.AppKey("stub_books", list)
 
 

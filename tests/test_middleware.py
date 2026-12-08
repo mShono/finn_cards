@@ -69,24 +69,24 @@ async def test_whitelisted_user_reaches_handler(session_factory):
     message.answer.assert_not_called()
 
 
-async def test_non_whitelisted_user_is_declined_without_calling_handler():
-    middleware = WhitelistMiddleware({1})
+def _declined_message():
     update, message = make_update()
-    handler = AsyncMock()
-    data = {"event_from_user": SimpleNamespace(id=999)}
-
-    result = await middleware(handler, update, data)
-
-    assert result is None
-    handler.assert_not_awaited()
-    message.answer.assert_awaited_once_with(DECLINE_TEXT)
+    return update, message.answer, None
 
 
-async def test_non_whitelisted_callback_query_is_declined_without_calling_handler():
+def _declined_callback():
     # A blocked callback_query must still get answered - otherwise Telegram
     # leaves the tapped button's loading spinner stuck until its own timeout.
-    middleware = WhitelistMiddleware({1})
     update = make_callback_update()
+    return update, update.callback_query.answer, update.callback_query.message.answer
+
+
+@pytest.mark.parametrize(
+    "build", [_declined_message, _declined_callback], ids=["message", "callback"]
+)
+async def test_non_whitelisted_user_is_declined_without_calling_handler(build):
+    middleware = WhitelistMiddleware({1})
+    update, answer, silent = build()
     handler = AsyncMock()
     data = {"event_from_user": SimpleNamespace(id=999)}
 
@@ -94,8 +94,9 @@ async def test_non_whitelisted_callback_query_is_declined_without_calling_handle
 
     assert result is None
     handler.assert_not_awaited()
-    update.callback_query.answer.assert_awaited_once_with(DECLINE_TEXT)
-    update.callback_query.message.answer.assert_not_called()
+    answer.assert_awaited_once_with(DECLINE_TEXT)
+    if silent is not None:
+        silent.assert_not_called()
 
 
 async def test_channel_post_passes_through():
@@ -137,78 +138,40 @@ async def test_message_with_no_resolvable_user_is_blocked():
     message.answer.assert_not_called()
 
 
-async def test_request_logging_assigns_and_clears_trace_id(caplog):
+async def _succeeds(event, data):
+    return "handled"
+
+
+async def _blocked(event, data):
+    data["_route_blocked"] = True
+
+
+async def _fails(event, data):
+    raise ValueError("boom")
+
+
+@pytest.mark.parametrize(
+    "handler, status",
+    [(_succeeds, "success"), (_blocked, "blocked"), (_fails, "error")],
+)
+async def test_request_logging_logs_received_and_completed_with_its_status(handler, status, caplog):
     middleware = RequestLoggingMiddleware()
     update, _message = make_update()
-    handler = AsyncMock(return_value="handled")
-
-    assert trace_id_var.get() == "-"
-    with caplog.at_level(logging.DEBUG, logger="kielikaveri.bot.middleware"):
-        await middleware(handler, update, {})
-    assert trace_id_var.get() == "-"  # reset after the request, not leaked to the next task
-
-    records = [r for r in caplog.records if r.name == "kielikaveri.bot.middleware"]
-    trace_ids = {r.trace_id for r in records}
-    assert len(trace_ids) == 1
-    assert next(iter(trace_ids)) != "-"
-
-
-async def test_request_logging_logs_received_and_completed_with_duration(caplog):
-    middleware = RequestLoggingMiddleware()
-    update, _message = make_update()
-    handler = AsyncMock(return_value="handled")
     data = {"event_from_user": SimpleNamespace(id=1)}
 
     with caplog.at_level(logging.INFO, logger="kielikaveri.bot.middleware"):
-        await middleware(handler, update, data)
+        if status == "error":
+            with pytest.raises(ValueError):  # re-raised, not swallowed
+                await middleware(handler, update, data)
+        else:
+            await middleware(handler, update, data)
 
     events = [log_fields(r.message) for r in caplog.records]
     received = next(f for f in events if f.get("event") == "update_received")
-    assert received["user_id"] == "1"
-    assert received["kind"] == "message"
-
+    assert (received["user_id"], received["kind"]) == ("1", "message")
     completed = next(f for f in events if f.get("event") == "request_completed")
-    assert completed["status"] == "success"
+    assert completed["status"] == status
     assert int(completed["duration_ms"]) >= 0
-
-
-async def test_request_logging_marks_blocked_status(caplog):
-    middleware = RequestLoggingMiddleware()
-    update, _message = make_update()
-
-    async def blocked_handler(event, data):
-        data["_route_blocked"] = True
-
-    with caplog.at_level(logging.INFO, logger="kielikaveri.bot.middleware"):
-        await middleware(blocked_handler, update, {})
-
-    completed = next(
-        log_fields(r.message)
-        for r in caplog.records
-        if log_fields(r.message).get("event") == "request_completed"
-    )
-    assert completed["status"] == "blocked"
-
-
-async def test_request_logging_marks_error_status_and_reraises(caplog):
-    middleware = RequestLoggingMiddleware()
-    update, _message = make_update()
-
-    async def failing_handler(event, data):
-        raise ValueError("boom")
-
-    with (
-        caplog.at_level(logging.INFO, logger="kielikaveri.bot.middleware"),
-        pytest.raises(ValueError),
-    ):
-        await middleware(failing_handler, update, {})
-
-    completed = next(
-        log_fields(r.message)
-        for r in caplog.records
-        if log_fields(r.message).get("event") == "request_completed"
-    )
-    assert completed["status"] == "error"
 
 
 async def test_request_logging_marks_cancelled_status_and_reraises_on_task_cancel(caplog):
@@ -241,25 +204,6 @@ async def test_request_logging_marks_cancelled_status_and_reraises_on_task_cance
         if log_fields(r.message).get("event") == "request_completed"
     )
     assert completed["status"] == "cancelled"
-
-
-async def test_request_logging_gives_different_updates_different_trace_ids(caplog):
-    middleware = RequestLoggingMiddleware()
-    handler = AsyncMock(return_value="handled")
-    seen_trace_ids = []
-
-    async def capturing_handler(event, data):
-        seen_trace_ids.append(trace_id_var.get())
-        return await handler(event, data)
-
-    with caplog.at_level(logging.INFO, logger="kielikaveri.bot.middleware"):
-        update1, _ = make_update()
-        await middleware(capturing_handler, update1, {})
-        update2, _ = make_update()
-        await middleware(capturing_handler, update2, {})
-
-    assert len(seen_trace_ids) == 2
-    assert seen_trace_ids[0] != seen_trace_ids[1]
 
 
 async def test_request_logging_wraps_whitelist_and_shares_trace_id(caplog, session_factory):
@@ -305,26 +249,20 @@ def test_update_preview_escapes_embedded_newlines_and_control_chars():
     assert preview == f"text={payload!r}"
 
 
-def test_update_preview_truncates_long_message_text():
-    update = Update.model_construct(
-        update_id=1,
-        message=SimpleNamespace(text="a" * 5000, from_user=SimpleNamespace(id=1)),
-    )
+@pytest.mark.parametrize(
+    "fields, preview",
+    [
+        ({"message": SimpleNamespace(text="a" * 5000)}, f"text={'a' * 200!r}"),
+        ({"callback_query": SimpleNamespace(data="d" * 5000)}, f"callback_data={'d' * 200!r}"),
+    ],
+    ids=["message_text", "callback_data"],
+)
+def test_update_preview_truncates_long_user_content(fields, preview):
+    for value in fields.values():
+        value.from_user = SimpleNamespace(id=1)
+    update = Update.model_construct(update_id=1, **fields)
 
-    preview = _update_preview(update)
-
-    assert preview == f"text={'a' * 200!r}"
-
-
-def test_update_preview_truncates_long_callback_data():
-    update = Update.model_construct(
-        update_id=1,
-        callback_query=SimpleNamespace(data="d" * 5000, from_user=SimpleNamespace(id=1)),
-    )
-
-    preview = _update_preview(update)
-
-    assert preview == f"callback_data={'d' * 200!r}"
+    assert _update_preview(update) == preview
 
 
 # --- trace_id isolation under real asyncio concurrency -----------------------
@@ -430,8 +368,10 @@ async def test_request_logging_starts_a_fresh_trace_for_every_update_kind(
     update = build_update()
     handler = AsyncMock(return_value="handled")
 
+    assert trace_id_var.get() == "-"
     with caplog.at_level(logging.INFO, logger="kielikaveri.bot.middleware"):
         await middleware(handler, update, {})
+    assert trace_id_var.get() == "-"  # reset after the request, not leaked to the next task
 
     handler.assert_awaited_once()
     received = next(

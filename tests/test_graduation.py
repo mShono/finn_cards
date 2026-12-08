@@ -1,9 +1,10 @@
 from datetime import UTC, datetime
 
 import pytest
+from conftest import copy_db
 from sqlalchemy import select
 
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import Card, CardStatus, CardType, Note, NoteKind, User
 from kielikaveri.srs.graduation import ensure_card_types, sync_user_card_types
 
@@ -11,9 +12,8 @@ NOW = datetime(2026, 8, 24, 10, 0, tzinfo=UTC)
 
 
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     yield make_session_factory(engine)
     await engine.dispose()
 
@@ -63,24 +63,6 @@ async def test_a_note_with_no_cards_gets_recognition_and_production_at_once(sess
         assert cards[card_type].reps == 0
 
 
-async def test_calling_ensure_card_types_twice_does_not_duplicate_word_cards(session_factory):
-    async with session_factory() as session:
-        session.add(User(id=1))
-        await session.flush()
-        note = make_note("note-1", 1)
-        session.add(note)
-        await session.flush()
-        await ensure_card_types(session, note, NOW)
-        await ensure_card_types(session, note, NOW)
-        await session.commit()
-
-    cards = await _cards_for(session_factory, "note-1")
-    async with session_factory() as session:
-        count = len((await session.scalars(select(Card).where(Card.note_id == "note-1"))).all())
-    assert count == 2
-    assert set(cards) == {CardType.recognition, CardType.production}
-
-
 async def test_production_opens_whatever_recognitions_stability(session_factory):
     # An old word with an unsettled recognition card gets its production
     # card at the next sync (the session start), not when stability grows.
@@ -111,22 +93,29 @@ async def test_production_opens_whatever_recognitions_stability(session_factory)
     assert (rec.stability, rec.reps) == (0.5, 1)
 
 
-async def test_inflection_opens_only_when_forms_are_filled_and_verified(session_factory):
+@pytest.mark.parametrize(
+    ("verified", "forms", "opens"),
+    [
+        (False, {"preesens_1s": "haen"}, False),
+        (True, {}, False),
+        (True, {"preesens_1s": "haen"}, True),
+    ],
+    ids=["filled-unverified", "verified-empty", "filled-and-verified"],
+)
+async def test_inflection_opens_only_when_forms_are_filled_and_verified(
+    session_factory, verified, forms, opens
+):
     async with session_factory() as session:
         session.add(User(id=1))
         await session.flush()
-        note = make_note("note-1", 1, forms_verified=False, principal_forms={"preesens_1s": "haen"})
+        note = make_note("note-1", 1, forms_verified=verified, principal_forms=forms)
         session.add(note)
         await session.flush()
 
         created = await ensure_card_types(session, note, NOW)
-        assert CardType.inflection not in {c.type for c in created}
-
-        note.meta = {**note.meta, "forms_verified": True}
-        created = await ensure_card_types(session, note, NOW)
         await session.commit()
 
-    assert CardType.inflection in {c.type for c in created}
+    assert (CardType.inflection in {c.type for c in created}) is opens
 
 
 async def test_each_principal_form_gets_its_own_card(session_factory):
@@ -168,7 +157,8 @@ async def test_forms_with_no_task_defined_get_no_card(session_factory):
     assert {c.form for c in created if c.type == CardType.inflection} == {"illatiivi"}
 
 
-async def test_inflection_cards_are_not_duplicated_on_repeated_calls(session_factory):
+async def test_repeated_calls_create_no_card_twice(session_factory):
+    """Neither word cards nor inflection cards: the second call returns []."""
     forms = {"genetiivi": "kaupan", "illatiivi": "kauppaan"}
     async with session_factory() as session:
         session.add(User(id=1))
@@ -184,12 +174,15 @@ async def test_inflection_cards_are_not_duplicated_on_repeated_calls(session_fac
 
     assert second_run == []
     async with session_factory() as session:
-        cards = (
-            await session.scalars(
-                select(Card).where(Card.note_id == "note-1", Card.type == CardType.inflection)
-            )
-        ).all()
-    assert sorted(c.form for c in cards) == ["genetiivi", "illatiivi"]
+        cards = (await session.scalars(select(Card).where(Card.note_id == "note-1"))).all()
+    assert sorted((c.type.value, c.form or "") for c in cards) == sorted(
+        [
+            (CardType.recognition.value, ""),
+            (CardType.production.value, ""),
+            (CardType.inflection.value, "genetiivi"),
+            (CardType.inflection.value, "illatiivi"),
+        ]
+    )
 
 
 async def test_a_formless_inflection_card_is_adopted_instead_of_replaced(session_factory):
@@ -235,20 +228,6 @@ async def test_a_formless_inflection_card_is_adopted_instead_of_replaced(session
     assert old.reps == 7 and old.stability == 12.0
 
 
-async def test_inflection_stays_closed_without_principal_forms_even_if_verified(session_factory):
-    async with session_factory() as session:
-        session.add(User(id=1))
-        await session.flush()
-        note = make_note("note-1", 1, forms_verified=True, principal_forms={})
-        session.add(note)
-        await session.flush()
-
-        created = await ensure_card_types(session, note, NOW)
-        await session.commit()
-
-    assert CardType.inflection not in {c.type for c in created}
-
-
 async def test_sync_user_card_types_covers_every_note_for_that_user_only(session_factory):
     async with session_factory() as session:
         session.add(User(id=1))
@@ -266,3 +245,26 @@ async def test_sync_user_card_types_covers_every_note_for_that_user_only(session
     assert {c.note_id for c in created} == {"note-1", "note-2"}
     cards_3 = await _cards_for(session_factory, "note-3")
     assert cards_3 == {}
+
+
+async def test_a_pattern_gets_no_inflection_cards(session_factory):
+    """A phrase from the reader (or an /add construction) has no forms to quiz:
+    recognition and production only, even with verified forms in its meta."""
+    async with session_factory() as session:
+        session.add(User(id=1))
+        await session.flush()
+        note = make_note(
+            "note-1",
+            1,
+            origin="reader_phrase",
+            forms_verified=True,
+            principal_forms={"preesens_1s": "olen", "genetiivi": "talon"},
+        )
+        note.kind = NoteKind.pattern
+        session.add(note)
+        await session.flush()
+
+        created = await ensure_card_types(session, note, NOW)
+        await session.commit()
+
+    assert [c.type for c in created] == [CardType.recognition, CardType.production]

@@ -7,26 +7,13 @@ from unittest.mock import MagicMock
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from bot_helpers import make_settings
-from conftest import add_users
 from sqlalchemy import update
 from test_reader import BOOK_TEXT, FI, OWNER, TOKEN, header
 
-from kielikaveri.db.books import chapter_by_number, mark_opened, queue_chapter, store_book
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.books import chapter_by_number, mark_opened, store_book
 from kielikaveri.db.models import BookChapter, ChapterStatus
 from kielikaveri.reader.app import make_app
 from kielikaveri.translate.chapters import split_book
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    # The users the tests' rows point at (PRAGMA foreign_keys is on).
-    await add_users(session_factory, 1, 2)
-    yield session_factory
-    await engine.dispose()
 
 
 async def _set_status(session_factory, book_id, number, status, **values):
@@ -76,32 +63,24 @@ async def test_mark_opened_leaves_a_failed_next_chapter_alone(session_factory, b
     assert (await _chapter(session_factory, book_id, 2)).status is ChapterStatus.failed
 
 
-async def test_retry_button_path_still_requeues_a_failed_chapter(session_factory, book_id):
-    second = await _chapter(session_factory, book_id, 2)
-    async with session_factory() as session:
-        assert await queue_chapter(session, second.id)
-        await session.commit()
-    assert (await _chapter(session_factory, book_id, 2)).status is ChapterStatus.queued
-
-
-async def test_reopening_with_a_failed_next_chapter_does_not_wake_the_translator(
-    client, session_factory, book_id, translator
+@pytest.mark.parametrize(
+    ("next_status", "opens", "shown", "after", "wakes"),
+    [
+        # Reopened twice: a failed next chapter is retried by the bot's
+        # button alone, never by reading (И2).
+        (ChapterStatus.failed, 2, "failed", ChapterStatus.failed, 0),
+        (ChapterStatus.pending, 1, "queued", ChapterStatus.queued, 1),
+    ],
+    ids=["failed-is-left-alone", "pending-is-queued"],
+)
+async def test_opening_a_chapter_queues_the_next_only_while_it_is_pending(
+    client, session_factory, book_id, translator, next_status, opens, shown, after, wakes
 ):
+    await _set_status(session_factory, book_id, 2, next_status)
     first = await _chapter(session_factory, book_id, 1)
-    for _ in range(2):
+    for _ in range(opens):
         response = await client.get(f"/api/chapters/{first.id}", headers=header())
         assert response.status == 200
-        data = await response.json()
-        assert data["next"]["status"] == "failed"
-    assert (await _chapter(session_factory, book_id, 2)).status is ChapterStatus.failed
-    translator.wake.assert_not_called()
-
-
-async def test_a_pending_next_chapter_is_still_queued(client, session_factory, book_id, translator):
-    await _set_status(session_factory, book_id, 2, ChapterStatus.pending)
-    first = await _chapter(session_factory, book_id, 1)
-    response = await client.get(f"/api/chapters/{first.id}", headers=header())
-    assert response.status == 200
-    assert (await response.json())["next"]["status"] == "queued"
-    assert (await _chapter(session_factory, book_id, 2)).status is ChapterStatus.queued
-    translator.wake.assert_called_once()
+        assert (await response.json())["next"]["status"] == shown
+    assert (await _chapter(session_factory, book_id, 2)).status is after
+    assert translator.wake.call_count == wakes

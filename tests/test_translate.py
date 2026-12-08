@@ -273,3 +273,64 @@ async def test_repair_is_one_call_per_block():
 
     assert result.final == {0: "kotiin", 1: "talo"}
     assert client.responses.create.await_count == 3
+
+
+# --- decode_text and split_book's limits (from test_upload_hardening, test_book_limits) -
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_decode_text_reads_utf16_with_bom(encoding):
+    bom = b"\xff\xfe" if encoding == "utf-16-le" else b"\xfe\xff"
+    raw = bom + "Глава 1\r\nОн ушёл.\r\n".encode(encoding)
+
+    assert decode_text(raw) == "Глава 1\nОн ушёл.\n"
+
+
+def test_decode_text_refuses_truncated_utf16():
+    with pytest.raises(UndecodableError):
+        decode_text(b"\xff\xfe" + "Он ушёл.".encode("utf-16-le") + b"\x00")
+
+
+LIMIT_SENTENCE = "Он ушёл из дома рано утром, и никто не видел, куда он пошёл. "
+
+
+def _limit_paragraph(index: int, size: int = 1000) -> str:
+    # Distinct paragraphs, so a lost or duplicated one shows in the comparison.
+    head = f"Абзац {index}. "
+    return head + (LIMIT_SENTENCE * (size // len(LIMIT_SENTENCE) + 1))[: size - len(head)]
+
+
+def test_huge_chapter_is_split_with_running_numbers_and_no_lost_paragraphs():
+    from kielikaveri.translate.chapters import MAX_CHAPTER_CHARS
+
+    huge = [_limit_paragraph(i) for i in range(70)]  # ~70 000 chars -> 3 pieces
+    text = "\n\n".join(
+        ["Название", "Часть первая", "1", _limit_paragraph(100), "2", *huge, "Часть вторая", "3"]
+        + [_limit_paragraph(101)]
+    )
+
+    book = split_book(text)
+
+    assert [c.number for c in book.chapters] == [1, 2, 3, 4, 5]
+    assert [c.title for c in book.chapters] == ["1", "2 (1/3)", "2 (2/3)", "2 (3/3)", "3"]
+    assert [c.part for c in book.chapters] == ["Часть первая"] * 4 + ["Часть вторая"]
+    pieces = book.chapters[1:4]
+    assert [p for c in pieces for p in c.paragraphs] == huge
+    assert all(c.chars <= MAX_CHAPTER_CHARS for c in book.chapters)
+    # Even pieces, not two full ones and a stub.
+    assert min(c.chars for c in pieces) >= 20_000
+
+
+def test_chapter_at_the_limit_is_kept_and_one_char_over_is_halved():
+    from kielikaveri.translate.chapters import MAX_CHAPTER_CHARS
+
+    at_limit = ["а" * 1000] * (MAX_CHAPTER_CHARS // 1000)
+    over = [*at_limit, "б"]
+    text = "\n\n".join(["1", *at_limit, "2", *over])
+
+    book = split_book(text)
+
+    assert [c.title for c in book.chapters] == ["1", "2 (1/2)", "2 (2/2)"]
+    assert book.chapters[0].paragraphs == at_limit
+    assert [p for c in book.chapters[1:] for p in c.paragraphs] == over
+    assert [c.chars for c in book.chapters[1:]] == [16_000, 14_001]

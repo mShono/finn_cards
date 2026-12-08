@@ -1,10 +1,14 @@
-"""Static checks on the reader's front end (plan 2026-11-20-kirjakaveri-reader,
-"П3"): no HTML injection sinks, nothing inline that the CSP would block, and
-the API paths app.js calls match the routes make_app serves."""
+"""Static checks on the reader's front end (plan 2026-11-20-kirjakaveri-reader):
+nothing in app.js or index.html that injects HTML or runs inline code, every
+API call of app.js is a route of make_app with its method, one fetch with the
+`tma` header, ids in the paths encoded. Behaviour (gestures, screens, texts)
+is checked by hand on the phone, not by string search."""
 
 import re
 from unittest.mock import MagicMock
 
+import esprima
+import pytest
 from bot_helpers import make_settings
 from test_reader import OWNER, TOKEN
 
@@ -19,58 +23,77 @@ CALL_RE = re.compile(
     r"""\b(api|request)\(\s*(["`])(api/[^"`]*)\2\s*"""
     r"""(?:,\s*\{\s*(?:method:\s*"([A-Z]+)"\s*,?\s*)?(body\b)?)?"""
 )
+# Any string or template literal starting with api/, not just api()/request()
+# calls: a path kept in a constant is checked too.
+PATH_RE = re.compile(r"""(["`])(api/[^"`]*)\1""")
 
-# П3's endpoints come from the server branch (reader-lookup), merged
-# separately: their routes are checked against make_app after the merge.
-LOOKUP_PATHS = {"/api/lookup", "/api/tts"}
-# П5's /api/learn/* come from the server branch (learn-api): until it is
-# merged they are not routes of make_app (test_reader_static_learn.py).
-LEARN_PREFIX = "/api/learn/"
-# П6's /api/decks* and /api/notes/* come from the server branch (decks-api),
-# checked against make_app once it is merged (test_reader_static_decks.py).
-DECKS_PREFIXES = ("/api/decks", "/api/notes/")
-# П9's /api/phrase* come from the server branch (reader-phrase-api),
-# checked against make_app once it is merged (test_reader_static_phrase.py).
-PHRASE_PREFIX = "/api/phrase"
-# П11's /api/folders* and /api/texts* come from the server branch
-# (texts-core), checked against make_app once it is merged
-# (test_reader_static_texts.py).
-TEXTS_PREFIXES = ("/api/folders", "/api/texts")
+# Every API call app.js makes: path -> methods. A new, renamed or dropped call
+# (e.g. the old /api/books) fails until this table is changed on purpose.
+EXPECTED_CALLS = {
+    "/api/chapters/{}": {"GET"},
+    "/api/lemma": {"POST"},
+    "/api/lookup": {"POST"},
+    "/api/tts": {"POST"},
+    "/api/cards": {"POST"},
+    "/api/phrase": {"POST"},
+    "/api/phrase/cards": {"POST"},
+    "/api/phrase/tts": {"POST"},
+    "/api/learn/decks": {"GET"},
+    "/api/learn/start": {"POST"},
+    "/api/learn/debt": {"POST"},
+    "/api/learn/review": {"POST"},
+    "/api/learn/undo": {"POST"},
+    "/api/learn/tts": {"POST"},
+    "/api/decks": {"GET", "POST"},
+    "/api/decks/{}": {"PATCH", "DELETE"},
+    "/api/decks/{}/notes": {"GET"},
+    "/api/notes/search": {"GET"},
+    "/api/notes/{}": {"GET", "PATCH", "DELETE"},
+    "/api/notes/{}/move": {"POST"},
+    "/api/notes/{}/tts": {"POST"},
+    "/api/folders": {"GET", "POST"},
+    "/api/folders/{}": {"PATCH", "DELETE"},
+    "/api/folders/{}/texts": {"GET"},
+    "/api/texts": {"POST"},
+    "/api/texts/{}": {"GET", "PATCH", "DELETE"},
+    "/api/texts/{}/paragraphs": {"GET", "PUT"},
+}
 
+# Stub answers live in scripts/dev/*_stub.py, never in the page.
+STUB_MARKERS = ("stub", "mock", "fake", "sana001", "d-general", "c-talo")
 
-def learn_merged(routes: dict[str, set[str]]) -> bool:
-    return "/api/learn/start" in routes
-
-
-def decks_merged(routes: dict[str, set[str]]) -> bool:
-    return "/api/decks" in routes
-
-
-def phrase_merged(routes: dict[str, set[str]]) -> bool:
-    return "/api/phrase" in routes
-
-
-def texts_merged(routes: dict[str, set[str]]) -> bool:
-    return "/api/folders" in routes
-
-
-def unmerged(path: str, routes: dict[str, set[str]]) -> bool:
-    """A path whose server branch is not merged yet."""
-    if path.startswith(LEARN_PREFIX):
-        return not learn_merged(routes)
-    if path.startswith(DECKS_PREFIXES):
-        return not decks_merged(routes)
-    if path.startswith(PHRASE_PREFIX):
-        return not phrase_merged(routes)
-    if path.startswith(TEXTS_PREFIXES):
-        return not texts_merged(routes)
-    return False
+FORBIDDEN = [
+    # app.js: HTML sinks and code from strings (the CSP forbids unsafe-eval).
+    ("app.js", r"innerHTML"),
+    ("app.js", r"outerHTML"),
+    ("app.js", r"insertAdjacentHTML"),
+    ("app.js", r"document\.write"),
+    ("app.js", r"\beval\("),
+    ("app.js", r"new Function"),
+    # No style attribute (the CSP has no unsafe-inline) and no inline handlers:
+    # el() turns onclick into addEventListener.
+    ("app.js", r"""setAttribute\(\s*["']style"""),
+    ("app.js", r"""setAttribute\(\s*["']on"""),
+    ("app.js", r"javascript:"),
+    # Telegram keeps tgWebAppData in the hash: writing it breaks the login.
+    ("app.js", r"location\.hash"),
+    ("app.js", r"pushState|replaceState"),
+    *[("app.js", "(?i)" + re.escape(marker)) for marker in STUB_MARKERS],
+    # index.html: only <script src=...>, nothing inline the CSP would block.
+    ("index.html", r"(?i)<script(?!\s+src=)"),
+    ("index.html", r"(?i)<script\b[^>]*>\s*(?!</script>)\S"),
+    ("index.html", r"(?i)\son[a-z]+\s*="),
+    ("index.html", r"(?i)javascript:"),
+    ("index.html", r"(?i)\bstyle\s*="),
+    ("index.html", r"(?i)<style"),
+]
+SOURCES = {"app.js": APP_JS, "index.html": INDEX_HTML}
 
 
 def _canonical(path: str) -> str:
     # `${encodeURIComponent(id)}` in JS and `{chapter_id}` in aiohttp both
-    # become `{}`.
-    path = re.sub(r"\$\{[^}]*\}", "{}", path)
+    # become `{}`; the query string is not part of the route.
+    path = re.sub(r"\$\{[^}]*\}", "{}", path.split("?", 1)[0])
     return re.sub(r"\{[^}]*\}", "{}", path)
 
 
@@ -79,8 +102,7 @@ def _calls() -> dict[str, set[str]]:
     calls: dict[str, set[str]] = {}
     for _, _, path, method, body in CALL_RE.findall(APP_JS):
         method = method or ("POST" if body else "GET")
-        # The query string is not part of the route.
-        calls.setdefault(_canonical("/" + path.split("?", 1)[0]), set()).add(method)
+        calls.setdefault(_canonical("/" + path), set()).add(method)
     return calls
 
 
@@ -96,45 +118,53 @@ def _routes() -> dict[str, set[str]]:
     return routes
 
 
-def test_app_js_has_no_html_sinks():
-    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
-        assert sink not in APP_JS, sink
+@pytest.mark.parametrize(("source", "pattern"), FORBIDDEN)
+def test_forbidden_patterns(source, pattern):
+    match = re.search(pattern, SOURCES[source])
+    assert not match, f"{source}: {match.group(0)!r}"
 
 
-def test_index_html_has_no_inline_scripts_or_handlers():
-    for tag in re.findall(r"<script\b[^>]*>", INDEX_HTML):
-        assert "src=" in tag, tag
-    assert not re.search(r"<script\b[^>]*>\s*(?!</script>)\S", INDEX_HTML), "inline script body"
-    assert not re.search(r"\son[a-z]+\s*=", INDEX_HTML, re.IGNORECASE), "inline handler"
-    assert "javascript:" not in INDEX_HTML
-
-
-def test_fetch_goes_through_one_helper():
-    # One fetch, the one that sets Authorization: tma <initData>.
-    assert APP_JS.count("fetch(") == 1
-    assert 'Authorization: "tma "' in APP_JS
-
-
-def test_existing_paths_match_make_app_routes():
+def test_api_calls_are_the_table_and_routes_of_make_app():
     calls = _calls()
+    assert calls == EXPECTED_CALLS
     routes = _routes()
     for path, methods in calls.items():
-        if path in LOOKUP_PATHS:
-            continue
-        if unmerged(path, routes):
-            continue
         assert path in routes, path
         assert methods <= routes[path], (path, methods, routes[path])
-    # П11: the texts tab replaced the books list.
-    assert "/api/books" not in calls
-    assert "/api/folders" in calls
-    assert "/api/chapters/{}" in calls
 
 
-def test_lookup_and_tts_are_posts():
-    calls = _calls()
-    for path in LOOKUP_PATHS:
-        assert calls.get(path) == {"POST"}, path
+def test_every_api_literal_is_a_route():
+    routes = _routes()
+    paths = {_canonical("/" + path) for _, path in PATH_RE.findall(APP_JS)}
+    assert paths, "no api/ literals found: the regex is stale"
+    assert paths <= routes.keys(), paths - routes.keys()
+
+
+def test_one_fetch_with_tma_auth():
+    # Every request goes through the one fetch that sends Authorization: tma <initData>.
+    assert APP_JS.count("fetch(") == 1
+    assert 'Authorization: "tma "' in APP_JS
+    assert "XMLHttpRequest" not in APP_JS and "sendBeacon" not in APP_JS
+
+
+def test_template_ids_are_encoded():
+    """Every ${...} in an `api/...` path goes through encodeURIComponent; the
+    query may also carry the pager's own numbers."""
+    templates = re.findall(r"`(api/[^`]*)`", APP_JS)
+    assert templates
+    for template in templates:
+        path, _, query = template.partition("?")
+        for value in re.findall(r"\$\{([^}]*)\}", path):
+            assert value.startswith("encodeURIComponent("), (template, value)
+        for value in re.findall(r"\$\{([^}]*)\}", query):
+            assert value.startswith("encodeURIComponent(") or value in (
+                "NOTES_PAGE",
+                "pager.loaded",
+            ), (template, value)
+
+
+def test_page_links_the_icon():
+    assert '<link rel="icon" href="static/favicon.svg"' in INDEX_HTML
 
 
 def test_audio_is_unlocked_inside_the_tap():
@@ -150,3 +180,10 @@ def test_audio_is_unlocked_inside_the_tap():
     body = APP_JS.split("function playSound", 1)[1].split("\n}\n", 1)[0]
     assert "unlockAudio()" in body
     assert "await" not in body
+
+
+def test_app_js_parses():
+    """A syntax error in app.js leaves the whole reader blank: no browser runs
+    in the tests, so at least the parser does. esprima knows ES2017 only (no
+    ?., ??, #private): if app.js needs them, decide on node, do not rewrite."""
+    esprima.parseScript(APP_JS)

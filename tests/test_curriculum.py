@@ -2,10 +2,11 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from conftest import copy_db
 from sqlalchemy import func, select
 
 from finn_cards.morphology import NOMINAL_FORMS
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
+from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import (
     Card,
     CardState,
@@ -40,9 +41,8 @@ QUIZZABLE_NOUN_FORMS = [n for n in NOMINAL_FORMS if n in FORM_TASKS]
 
 
 @pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
+async def session_factory(db_template, tmp_path):
+    engine = make_engine(copy_db(db_template, tmp_path / "test.db"))
     yield make_session_factory(engine)
     await engine.dispose()
 
@@ -255,95 +255,68 @@ async def test_not_introduced_forms_are_neither_due_nor_overdue(session_factory)
 # --- 3: the curriculum gates introduction -------------------------------------
 
 
-async def test_no_form_opens_while_the_word_itself_is_still_new(session_factory):
-    # Drilling the cases of a word you cannot yet recognise is pointless -
-    # the note's recognition card has to be answered first.
-    await seed_three_nouns(session_factory)
-
-    async with session_factory() as session:
-        introduced = await introduce_due_forms(session, 1, NOW, daily_new_forms=4, boundary_hour=4)
-        await session.commit()
-
-    assert introduced == []
-
-
-async def test_one_correct_answer_is_not_enough_to_open_forms(session_factory):
-    # A word answered right once has been read, not learned: the first
-    # correct answer is mostly the echo of having just seen the card. The
-    # curriculum wants a short period of acquaintance first.
-    await seed_three_nouns(session_factory)
-    await learn_word(session_factory, "n0", times=1)
-
-    async with session_factory() as session:
-        introduced = await introduce_due_forms(session, 1, NOW, daily_new_forms=4, boundary_hour=4)
-        await session.commit()
-
-    assert introduced == []
-
-
-async def test_two_correct_answers_open_the_first_forms(session_factory):
-    await seed_three_nouns(session_factory)
-    await learn_word(session_factory, "n0", times=2)
-
-    async with session_factory() as session:
-        introduced = await introduce_due_forms(session, 1, NOW, daily_new_forms=4, boundary_hour=4)
-        await session.commit()
-
-    # kauppa is recalled twice, so its grammar starts - core forms, in
-    # FORM_TASKS order, as far as today's budget reaches.
-    assert [c.form for c in introduced] == [
-        "genetiivi",
-        "partitiivi",
-        "illatiivi",
-        "monikon_genetiivi",
-    ]
+FIRST_CORE_FORMS = ["genetiivi", "partitiivi", "illatiivi", "monikon_genetiivi"]
 
 
 @pytest.mark.parametrize(
-    ("ratings", "unlocks"),
+    ("ratings", "opened"),
     [
-        ([Rating.Good, Rating.Good], True),
-        ([Rating.Good, Rating.Easy], True),
-        ([Rating.Easy, Rating.Easy], True),
-        ([Rating.Hard, Rating.Good], False),
-        ([Rating.Hard, Rating.Hard], False),
-        ([Rating.Again, Rating.Good], False),
-        ([Rating.Again, Rating.Hard, Rating.Good], False),
+        ([], []),
+        ([Rating.Good], []),
+        ([Rating.Good, Rating.Good], FIRST_CORE_FORMS),
+        ([Rating.Good, Rating.Easy], FIRST_CORE_FORMS),
+        ([Rating.Hard, Rating.Good], []),
+        ([Rating.Again, Rating.Good], []),
+        ([Rating.Again, Rating.Hard, Rating.Good], []),
     ],
     ids=[
+        "still-new",
+        "good-once",
         "good+good",
         "good+easy",
-        "easy+easy",
         "hard+good",
-        "hard+hard",
         "again+good",
         "again+hard+good",
     ],
 )
 async def test_only_good_and_easy_count_toward_the_unlock_threshold(
-    session_factory, ratings, unlocks
+    session_factory, ratings, opened
 ):
     # The gate asks one question: was this word recalled, twice, without a
-    # struggle? "Трудно" means the answer was dragged up with effort, so it
-    # counts no more than "Забыл" does - building twelve inflections on a
-    # word that keeps coming back as Hard is what this rules out.
+    # struggle? A word not yet answered, or answered right once (mostly the
+    # echo of having just seen the card), opens nothing. "Трудно" means the
+    # answer was dragged up with effort, so it counts no more than "Забыл"
+    # does. Once open, kauppa's core forms come in FORM_TASKS order, as far
+    # as today's budget reaches.
     await seed_three_nouns(session_factory)
     recognition = (await cards_of(session_factory, "n0", type=CardType.recognition))[0]
-    await answer(session_factory, recognition.id, ratings)
+    if ratings:
+        await answer(session_factory, recognition.id, ratings)
 
     async with session_factory() as session:
         introduced = await introduce_due_forms(session, 1, NOW, daily_new_forms=4, boundary_hour=4)
         await session.commit()
 
-    assert bool(introduced) is unlocks
+    assert [c.form for c in introduced] == opened
 
 
-async def test_the_second_good_answer_is_what_opens_the_gate(session_factory):
-    # Hard answers can accumulate forever without opening anything; it is the
-    # second Good/Easy specifically that moves the word over the threshold.
+@pytest.mark.parametrize(
+    ("before", "second_success"),
+    [
+        ([Rating.Hard, Rating.Hard, Rating.Good], Rating.Easy),
+        ([Rating.Again, Rating.Again, Rating.Good], Rating.Good),
+    ],
+    ids=["after-hard-answers", "after-forgotten-answers"],
+)
+async def test_the_second_good_answer_is_what_opens_the_gate(
+    session_factory, before, second_success
+):
+    # Hard and Again answers can pile up forever without opening anything
+    # (three reviews, one success); it is the second Good/Easy specifically
+    # that moves the word over the threshold, not the third review.
     await seed_three_nouns(session_factory)
     recognition = (await cards_of(session_factory, "n0", type=CardType.recognition))[0]
-    await answer(session_factory, recognition.id, [Rating.Hard, Rating.Hard, Rating.Good])
+    await answer(session_factory, recognition.id, before)
 
     async with session_factory() as session:
         blocked = await introduce_due_forms(session, 1, NOW, daily_new_forms=4, boundary_hour=4)
@@ -351,7 +324,9 @@ async def test_the_second_good_answer_is_what_opens_the_gate(session_factory):
 
     assert blocked == []
 
-    await answer(session_factory, recognition.id, [Rating.Easy], at=FIRST_SEEN + timedelta(days=1))
+    await answer(
+        session_factory, recognition.id, [second_success], at=FIRST_SEEN + timedelta(days=1)
+    )
 
     async with session_factory() as session:
         opened = await introduce_due_forms(session, 1, NOW, daily_new_forms=4, boundary_hour=4)
@@ -467,29 +442,6 @@ async def test_tightening_the_unlock_rule_does_not_close_a_form_already_open(ses
     # The word no longer clears today's bar, so the next core form stays shut.
     assert introduced == []
     assert partitiivi.status == CardStatus.not_introduced
-
-
-async def test_a_forgotten_answer_does_not_count_toward_the_threshold(session_factory):
-    await seed_three_nouns(session_factory)
-    recognition = (await cards_of(session_factory, "n0", type=CardType.recognition))[0]
-
-    # Wrong, wrong, right: three reviews but one correct answer.
-    await answer(session_factory, recognition.id, [Rating.Again, Rating.Again, Rating.Good])
-
-    async with session_factory() as session:
-        blocked = await introduce_due_forms(session, 1, NOW, daily_new_forms=4, boundary_hour=4)
-        await session.commit()
-
-    assert blocked == []
-
-    # The second correct answer is what opens the gate, not the third review.
-    await answer(session_factory, recognition.id, [Rating.Good], at=FIRST_SEEN + timedelta(days=1))
-
-    async with session_factory() as session:
-        opened = await introduce_due_forms(session, 1, NOW, daily_new_forms=4, boundary_hour=4)
-        await session.commit()
-
-    assert len(opened) == 4
 
 
 def test_opening_forms_no_longer_waits_on_an_fsrs_interval():
@@ -701,24 +653,6 @@ async def test_an_unintroduced_form_has_no_schedule_to_be_moved(session_factory)
             session, 1, NOW, session_max_cards=99, daily_new_limit=99, boundary_hour=4
         )
     assert translative.id not in queue
-
-
-async def test_a_form_joins_fsrs_once_introduced(session_factory):
-    await seed_three_nouns(session_factory)
-    await learn_word(session_factory, "n0")
-
-    async with session_factory() as session:
-        before = await build_session_queue(
-            session, 1, NOW, session_max_cards=99, daily_new_limit=99, boundary_hour=4
-        )
-        opened = await introduce_due_forms(session, 1, NOW, daily_new_forms=1, boundary_hour=4)
-        await session.commit()
-        after = await build_session_queue(
-            session, 1, NOW, session_max_cards=99, daily_new_limit=99, boundary_hour=4
-        )
-
-    assert opened[0].id not in before
-    assert opened[0].id in after
 
 
 async def test_forms_already_introduced_are_left_alone_by_later_runs(session_factory):

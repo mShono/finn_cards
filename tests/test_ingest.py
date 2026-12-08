@@ -5,9 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from conftest import add_users, log_fields
+from conftest import log_fields
 
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import Note, NoteKind
 from kielikaveri.ingest import (
     LLMNeededError,
@@ -34,17 +33,6 @@ from kielikaveri.ingest import (
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
 
 NOW = datetime(2026, 8, 25, 10, 0, tzinfo=UTC)
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    # The users the tests' rows point at (PRAGMA foreign_keys is on).
-    await add_users(session_factory, 1, 2)
-    yield session_factory
-    await engine.dispose()
 
 
 def make_breaker() -> CallBreaker:
@@ -606,256 +594,94 @@ async def test_resolve_note_pos_does_not_fall_back_to_a_pick_when_the_breaker_is
 # Real FST, only the OpenAI client is faked - see the resolve_note_pos section.
 
 
-async def test_resolve_note_lemma_replaces_a_made_up_lemma_with_the_fsts():
-    # The live case: the LLM read "riensi" and answered "riensiä", which is
-    # not a Finnish word. The FST can't analyze that, but it can analyze
-    # "riensi" - one lemma, so nothing to ask.
+@pytest.mark.parametrize(
+    ("lemma", "pos", "surface", "context", "expected"),
+    [
+        # The live case: the LLM read "riensi" and answered "riensiä", which
+        # is not a Finnish word. The FST can't analyze that, but it can
+        # analyze "riensi" - one lemma, so nothing to ask.
+        ("riensiä", "verbi", "riensi", "Hän riensi.", "rientää"),
+        ("hakea", "verbi", "haen", "Haen töitä.", "hakea"),
+        # canonical_key()'s behaviour is kept: "töitä" is a form the FST knows.
+        ("töitä", "substantiivi", None, None, "työ"),
+        # A sentence-initial word the LLM copied with its capital: the FST's
+        # own (lowercase) spelling of that very lemma, not the first lemma on
+        # its list.
+        (
+            "Seurojentalo",
+            "substantiivi",
+            "Seurojentalo",
+            "Seurojentalo on kylän keskellä.",
+            "seurojentalo",
+        ),
+        # The LLM capitalized the lemma, the text didn't: the FST gives no
+        # proper noun reading for "kesällä", so that settles it.
+        ("Kesä", "substantiivi", "kesällä", "Satoi paljon kesällä.", "kesä"),
+        ("Lahti", "substantiivi", "Lahdessa", "Asun Lahdessa.", "Lahti"),
+        # A mid-sentence capital is followed over a lowercase LLM lemma.
+        ("lahti", "substantiivi", "Lahdessa", "Asun Lahdessa.", "Lahti"),
+        # The surface's other capitalized lemmas are junk splits (Helsing,
+        # Turu, Turunen, Po, Porissa) - the LLM's own lemma, confirmed by the
+        # FST, is the answer.
+        ("Helsinki", "substantiivi", "Helsingissä", "Asun Helsingissä.", "Helsinki"),
+        ("Turku", "substantiivi", "Turussa", "Asun Turussa.", "Turku"),
+        ("Pori", "substantiivi", "Porissa", "Asun Porissa.", "Pori"),
+        # "tulin" is a form of tulla (verb, listed first) and tuli (noun); the
+        # LLM's pos says which reading this is.
+        ("tulin", "substantiivi", None, None, "tuli"),
+        # "tuli" is a form of "tulla" (verb) and the lemma "tuli" (noun). The
+        # LLM's pos describes this very reading.
+        ("tuleta", "verbi", "tuli", "Hän tuli.", "tulla"),
+        # "tuli"/"koski"/"tuuli" are lemmas (nouns) and verb forms. The
+        # sentence and the LLM's pos say the verb - the FST's verb lemma, not
+        # the noun with a "he came home" example (resolve_note_pos would then
+        # have flipped the pos to match the wrong lemma).
+        ("tuli", "verbi", "tuli", "Hän tuli kotiin.", "tulla"),
+        ("koski", "verbi", "koski", "Hän koski seinää.", "koskea"),
+        ("tuuli", "verbi", "tuuli", "Eilen tuuli kovaa.", "tuulla"),
+        # "Usko" matches usko and Usko up to case - both nouns. Neither may
+        # end up as the answer (or as the whole enum) for a verb: uskoa is the
+        # FST's verb lemma of the text's word.
+        ("Usko", "verbi", "Usko", "Usko minua!", "uskoa"),
+        # No reading of "tuli" is an adjective - the pos is the mistake, and
+        # resolve_note_pos() corrects it later; the lemma stays.
+        ("tuli", "adjektiivi", None, None, "tuli"),
+        # A pattern is a construction, not a lemma.
+        ("hakea + partitiivi", None, None, None, "hakea + partitiivi"),
+    ],
+)
+async def test_resolve_note_lemma_settles_without_the_llm(lemma, pos, surface, context, expected):
     client = MagicMock()
     client.responses.create = AsyncMock()
 
     resolved, usage = await resolve_note_lemma(
-        client, make_breaker(), "gpt-5.6-terra", "riensiä", "verbi", "riensi", "Hän riensi.", NOW
+        client, make_breaker(), "gpt-5.6-terra", lemma, pos, surface, context, NOW
     )
 
-    assert resolved == ResolvedLemma("rientää", in_dictionary=True)
+    assert resolved == ResolvedLemma(expected, in_dictionary=True)
     assert usage is None
     client.responses.create.assert_not_called()
 
 
-async def test_resolve_note_lemma_leaves_a_known_lemma_alone():
-    client = MagicMock()
-    client.responses.create = AsyncMock()
-
-    resolved, _usage = await resolve_note_lemma(
-        client, make_breaker(), "gpt-5.6-terra", "hakea", "verbi", "haen", "Haen töitä.", NOW
-    )
-
-    assert resolved == ResolvedLemma("hakea", in_dictionary=True)
-    client.responses.create.assert_not_called()
-
-
-async def test_resolve_note_lemma_still_lemmatizes_an_inflected_llm_lemma():
-    # canonical_key()'s behaviour is kept: "töitä" is a form the FST knows.
-    resolved, _usage = await resolve_note_lemma(
-        MagicMock(), make_breaker(), "gpt-5.6-terra", "töitä", "substantiivi", None, None, NOW
-    )
-
-    assert resolved == ResolvedLemma("työ", in_dictionary=True)
-
-
-async def test_resolve_note_lemma_matches_a_capitalized_llm_lemma_case_insensitively():
-    # A sentence-initial word the LLM copied with its capital: the FST's own
-    # (lowercase) spelling of that very lemma, not the first lemma on its list.
-    client = MagicMock()
-    client.responses.create = AsyncMock()
-
-    resolved, _usage = await resolve_note_lemma(
-        client,
-        make_breaker(),
-        "gpt-5.6-terra",
-        "Seurojentalo",
-        "substantiivi",
-        "Seurojentalo",
-        "Seurojentalo on kylän keskellä.",
-        NOW,
-    )
-
-    assert resolved == ResolvedLemma("seurojentalo", in_dictionary=True)
-    client.responses.create.assert_not_called()
-
-
-async def test_resolve_note_lemma_asks_about_a_sentence_initial_capital():
-    # "Kesä" is both the common noun and a proper noun to the FST, and a
-    # capital at the start of a sentence says nothing - the LLM picks, from
-    # exactly those two. Taking the proper noun silently here would key the
-    # card apart from an existing "kesä" (the seurojentalo duplicate again).
-    client = MagicMock()
-    client.responses.create = AsyncMock(return_value=fake_response({"lemma": "kesä"}))
-
-    resolved, usage = await resolve_note_lemma(
-        client,
-        make_breaker(),
-        "gpt-5.6-terra",
-        "Kesä",
-        "substantiivi",
-        "Kesä",
-        "Kesä on lyhyt.",
-        NOW,
-    )
-
-    schema = client.responses.create.call_args.kwargs["text"]["format"]["schema"]
-    assert schema["properties"]["lemma"]["enum"] == ["Kesä", "kesä"]
-    assert resolved == ResolvedLemma("kesä", in_dictionary=True)
-    assert usage is not None
-
-
-async def test_resolve_note_lemma_takes_the_common_word_for_a_lowercase_surface():
-    # The LLM capitalized the lemma, the text didn't: the FST gives no proper
-    # noun reading for "kesällä", so that settles it without a call.
-    client = MagicMock()
-    client.responses.create = AsyncMock()
-
-    resolved, _usage = await resolve_note_lemma(
-        client,
-        make_breaker(),
-        "gpt-5.6-terra",
-        "Kesä",
-        "substantiivi",
-        "kesällä",
-        "Satoi paljon kesällä.",
-        NOW,
-    )
-
-    assert resolved == ResolvedLemma("kesä", in_dictionary=True)
-    client.responses.create.assert_not_called()
-
-
-async def test_resolve_note_lemma_takes_the_proper_noun_for_a_mid_sentence_capital():
-    client = MagicMock()
-    client.responses.create = AsyncMock()
-
-    resolved, _usage = await resolve_note_lemma(
-        client,
-        make_breaker(),
-        "gpt-5.6-terra",
-        "Lahti",
-        "substantiivi",
-        "Lahdessa",
-        "Asun Lahdessa.",
-        NOW,
-    )
-
-    assert resolved == ResolvedLemma("Lahti", in_dictionary=True)
-    client.responses.create.assert_not_called()
-
-
-async def test_resolve_note_lemma_does_not_take_the_fsts_first_lemma_of_an_inflected_llm_lemma():
-    # "tulin" is a form of tulla (verb, listed first) and tuli (noun); the
-    # LLM's pos says which reading this is.
-    client = MagicMock()
-    client.responses.create = AsyncMock()
-
-    resolved, _usage = await resolve_note_lemma(
-        client, make_breaker(), "gpt-5.6-terra", "tulin", "substantiivi", None, None, NOW
-    )
-
-    assert resolved == ResolvedLemma("tuli", in_dictionary=True)
-    client.responses.create.assert_not_called()
-
-
-async def test_resolve_note_lemma_asks_about_an_inflected_llm_lemma_from_the_surface():
-    # "tulet" is a form of tulla, tuli and tule. pos rules out the verb; the
-    # two nouns are left to the sentence - the LLM only picks among them.
-    client = MagicMock()
-    client.responses.create = AsyncMock(return_value=fake_response({"lemma": "tuli"}))
-
-    resolved, _usage = await resolve_note_lemma(
-        client,
-        make_breaker(),
-        "gpt-5.6-terra",
-        "tulet",
-        "substantiivi",
-        "tulet",
-        "Kaikki tulet sammuivat.",
-        NOW,
-    )
-
-    schema = client.responses.create.call_args.kwargs["text"]["format"]["schema"]
-    assert schema["properties"]["lemma"]["enum"] == ["tule", "tuli"]
-    assert resolved == ResolvedLemma("tuli", in_dictionary=True)
-
-
-async def test_resolve_note_lemma_does_not_keep_another_words_lemma_for_a_verb_form():
-    # "tuli" is a lemma (the noun "fire") and a form of tulla. The sentence
-    # and the LLM's pos say the verb - the FST's verb lemma, not the noun
-    # with a "he came home" example (resolve_note_pos would then have
-    # flipped the pos to match the wrong lemma).
-    client = MagicMock()
-    client.responses.create = AsyncMock()
-
-    for lemma, surface, context, expected in [
-        ("tuli", "tuli", "Hän tuli kotiin.", "tulla"),
-        ("koski", "koski", "Hän koski seinää.", "koskea"),
-        ("tuuli", "tuuli", "Eilen tuuli kovaa.", "tuulla"),
-    ]:
-        resolved, _usage = await resolve_note_lemma(
-            client, make_breaker(), "gpt-5.6-terra", lemma, "verbi", surface, context, NOW
-        )
-        assert resolved == ResolvedLemma(expected, in_dictionary=True), lemma
-
-    client.responses.create.assert_not_called()
-
-
-async def test_resolve_note_lemma_finds_the_verb_when_no_case_match_is_one():
-    # "Usko" matches usko and Usko up to case - both nouns. Neither may end
-    # up as the answer (or as the whole enum) for a verb: uskoa is the FST's
-    # verb lemma of the text's word.
-    client = MagicMock()
-    client.responses.create = AsyncMock()
-
-    resolved, _usage = await resolve_note_lemma(
-        client, make_breaker(), "gpt-5.6-terra", "Usko", "verbi", "Usko", "Usko minua!", NOW
-    )
-
-    assert resolved == ResolvedLemma("uskoa", in_dictionary=True)
-    client.responses.create.assert_not_called()
-
-
-async def test_resolve_note_lemma_keeps_a_real_lemma_when_only_the_pos_is_wrong():
-    # No reading of "tuli" is an adjective - the pos is the mistake, and
-    # resolve_note_pos() corrects it later; the lemma stays.
-    client = MagicMock()
-    client.responses.create = AsyncMock()
-
-    resolved, _usage = await resolve_note_lemma(
-        client, make_breaker(), "gpt-5.6-terra", "tuli", "adjektiivi", None, None, NOW
-    )
-
-    assert resolved == ResolvedLemma("tuli", in_dictionary=True)
-    client.responses.create.assert_not_called()
-
-
-async def test_resolve_note_lemma_follows_a_mid_sentence_capital_over_a_lowercase_lemma():
-    client = MagicMock()
-    client.responses.create = AsyncMock()
-
-    resolved, _usage = await resolve_note_lemma(
-        client,
-        make_breaker(),
-        "gpt-5.6-terra",
-        "lahti",
-        "substantiivi",
-        "Lahdessa",
-        "Asun Lahdessa.",
-        NOW,
-    )
-
-    assert resolved == ResolvedLemma("Lahti", in_dictionary=True)
-    client.responses.create.assert_not_called()
-
-
 @pytest.mark.parametrize(
-    ("lemma", "surface", "context", "expected"),
+    ("lemma", "surface"),
     [
-        ("Helsinki", "Helsingissä", "Asun Helsingissä.", "Helsinki"),
-        ("Turku", "Turussa", "Asun Turussa.", "Turku"),
-        ("Pori", "Porissa", "Asun Porissa.", "Pori"),
+        # Could be slang, a loan or a rare word - saved as is, never rejected.
+        ("xyzquu", "xyzquu"),
+        # Candidates cached or parked in FSM state before surface_fi existed.
+        ("riensiä", None),
     ],
 )
-async def test_resolve_note_lemma_keeps_a_proper_noun_lemma_for_a_mid_sentence_capital(
-    lemma, surface, context, expected
-):
-    # The surface's other capitalized lemmas are junk splits (Helsing, Turu,
-    # Turunen, Po, Porissa) - the LLM's own lemma, already confirmed by the
-    # FST, is the answer without a call.
+async def test_resolve_note_lemma_flags_a_word_the_fst_does_not_know(lemma, surface):
     client = MagicMock()
     client.responses.create = AsyncMock()
 
-    resolved, _usage = await resolve_note_lemma(
-        client, make_breaker(), "gpt-5.6-terra", lemma, "substantiivi", surface, context, NOW
+    resolved, usage = await resolve_note_lemma(
+        client, make_breaker(), "gpt-5.6-terra", lemma, "verbi", surface, None, NOW
     )
 
-    assert resolved == ResolvedLemma(expected, in_dictionary=True)
+    assert resolved == ResolvedLemma(lemma, in_dictionary=False)
+    assert usage is None
     client.responses.create.assert_not_called()
 
 
@@ -866,28 +692,6 @@ def test_of_pos_admits_a_lemma_without_a_known_pos_only_as_a_last_resort(monkeyp
     assert _of_pos(["Seura", "talo", "juosta"], "substantiivi") == ["talo"]
     assert _of_pos(["Seura", "juosta"], "substantiivi") == ["Seura"]
     assert _of_pos(["juosta"], "substantiivi") == []
-
-
-async def test_resolve_note_lemma_asks_when_a_capital_may_start_a_line():
-    # Not a sentence start by punctuation, but not evidence of a proper noun
-    # either - asked, not silently taken as the proper noun.
-    client = MagicMock()
-    client.responses.create = AsyncMock(return_value=fake_response({"lemma": "kesä"}))
-
-    resolved, _usage = await resolve_note_lemma(
-        client,
-        make_breaker(),
-        "gpt-5.6-terra",
-        "Kesä",
-        "substantiivi",
-        "Kesä",
-        "Vuodenajat\n- Kesä\n- Talvi",
-        NOW,
-    )
-
-    schema = client.responses.create.call_args.kwargs["text"]["format"]["schema"]
-    assert schema["properties"]["lemma"]["enum"] == ["Kesä", "kesä"]
-    assert resolved == ResolvedLemma("kesä", in_dictionary=True)
 
 
 @pytest.mark.parametrize(
@@ -919,67 +723,41 @@ def test_capitalized_mid_sentence(surface, context, expected):
     assert _capitalized_mid_sentence(surface, context) is expected
 
 
-async def test_resolve_note_lemma_flags_a_word_the_fst_does_not_know_at_all():
-    # Could be slang, a loan or a rare word - saved as is, never rejected.
+@pytest.mark.parametrize(
+    ("lemma", "surface", "context", "enum", "answer"),
+    [
+        # "Kesä" is both the common noun and a proper noun to the FST, and a
+        # capital at the start of a sentence says nothing - the LLM picks,
+        # from exactly those two. Taking the proper noun silently here would
+        # key the card apart from an existing "kesä" (the seurojentalo
+        # duplicate again).
+        ("Kesä", "Kesä", "Kesä on lyhyt.", ["Kesä", "kesä"], "kesä"),
+        # Not a sentence start by punctuation, but not evidence of a proper
+        # noun either - asked, not silently taken as the proper noun.
+        ("Kesä", "Kesä", "Vuodenajat\n- Kesä\n- Talvi", ["Kesä", "kesä"], "kesä"),
+        # "tulet" is a form of tulla, tuli and tule. pos rules out the verb;
+        # the two nouns are left to the sentence.
+        ("tulet", "tulet", "Kaikki tulet sammuivat.", ["tule", "tuli"], "tuli"),
+        # "kuusi" is a form of both "kuu" and "kuusi", both nouns - pos can't
+        # decide, only the sentence can.
+        ("kuusie", "kuusi", "Pihalla kasvaa kuusi.", ["kuu", "kuusi"], "kuusi"),
+    ],
+)
+async def test_resolve_note_lemma_asks_the_llm_with_an_enum_built_from_the_fst(
+    lemma, surface, context, enum, answer
+):
     client = MagicMock()
-    client.responses.create = AsyncMock()
+    client.responses.create = AsyncMock(return_value=fake_response({"lemma": answer}))
 
     resolved, usage = await resolve_note_lemma(
-        client, make_breaker(), "gpt-5.6-terra", "xyzquu", "substantiivi", "xyzquu", None, NOW
-    )
-
-    assert resolved == ResolvedLemma("xyzquu", in_dictionary=False)
-    assert usage is None
-    client.responses.create.assert_not_called()
-
-
-async def test_resolve_note_lemma_flags_an_unknown_lemma_without_a_surface_form():
-    # Candidates cached or parked in FSM state before surface_fi existed.
-    resolved, _usage = await resolve_note_lemma(
-        MagicMock(), make_breaker(), "gpt-5.6-terra", "riensiä", "verbi", None, None, NOW
-    )
-
-    assert resolved == ResolvedLemma("riensiä", in_dictionary=False)
-
-
-async def test_resolve_note_lemma_narrows_several_lemmas_by_the_llm_pos():
-    # "tuli" is a form of "tulla" (verb) and the lemma "tuli" (noun). The
-    # LLM's pos describes this very reading, so it settles it without a call.
-    client = MagicMock()
-    client.responses.create = AsyncMock()
-
-    resolved, usage = await resolve_note_lemma(
-        client, make_breaker(), "gpt-5.6-terra", "tuleta", "verbi", "tuli", "Hän tuli.", NOW
-    )
-
-    assert resolved == ResolvedLemma("tulla", in_dictionary=True)
-    assert usage is None
-    client.responses.create.assert_not_called()
-
-
-async def test_resolve_note_lemma_asks_the_llm_with_an_enum_built_from_the_fst():
-    # "kuusi" is a form of both "kuu" and "kuusi", both nouns - pos can't
-    # decide, only the sentence can.
-    client = MagicMock()
-    client.responses.create = AsyncMock(return_value=fake_response({"lemma": "kuusi"}))
-
-    resolved, usage = await resolve_note_lemma(
-        client,
-        make_breaker(),
-        "gpt-5.6-terra",
-        "kuusie",
-        "substantiivi",
-        "kuusi",
-        "Pihalla kasvaa kuusi.",
-        NOW,
+        client, make_breaker(), "gpt-5.6-terra", lemma, "substantiivi", surface, context, NOW
     )
 
     kwargs = client.responses.create.call_args.kwargs
-    schema = kwargs["text"]["format"]["schema"]
-    assert schema["properties"]["lemma"]["enum"] == ["kuu", "kuusi"]
+    assert kwargs["text"]["format"]["schema"]["properties"]["lemma"]["enum"] == enum
     assert kwargs["text"]["format"]["strict"] is True
-    assert "Pihalla kasvaa kuusi." in kwargs["input"]
-    assert resolved == ResolvedLemma("kuusi", in_dictionary=True)
+    assert json.loads(kwargs["input"])["example_fi"] == context
+    assert resolved == ResolvedLemma(answer, in_dictionary=True)
     assert usage is not None
 
 
@@ -1005,14 +783,6 @@ async def test_resolve_note_lemma_does_not_fall_back_to_a_pick_when_the_breaker_
         )
 
     client.responses.create.assert_not_called()
-
-
-async def test_resolve_note_lemma_leaves_a_pattern_alone():
-    resolved, _usage = await resolve_note_lemma(
-        MagicMock(), make_breaker(), "gpt-5.6-terra", "hakea + partitiivi", None, None, None, NOW
-    )
-
-    assert resolved == ResolvedLemma("hakea + partitiivi", in_dictionary=True)
 
 
 # --- resolve_note_forms: pos correction ------------------------------------------

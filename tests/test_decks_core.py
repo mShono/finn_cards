@@ -5,11 +5,9 @@ aiogram, no HTTP (tests/test_reader_decks.py covers /api on top of it)."""
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from conftest import add_users
 from sqlalchemy import func, select
 
 from kielikaveri.db.books import chapter_by_number, store_book
-from kielikaveri.db.engine import create_all, make_engine, make_session_factory
 from kielikaveri.db.models import Card, CardStatus, CardType, Deck, Note, NoteKind, Review
 from kielikaveri.decks_core import (
     DuplicateNoteError,
@@ -26,16 +24,6 @@ from kielikaveri.translate.chapters import split_book
 OWNER, STRANGER = 1, 2
 NOW = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
 BOOK_TEXT = "Kirja\n\n1\n\nТекст.\n\n2\n\nТекст."
-
-
-@pytest.fixture
-async def session_factory(tmp_path):
-    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
-    await create_all(engine)
-    session_factory = make_session_factory(engine)
-    await add_users(session_factory, OWNER, STRANGER)
-    yield session_factory
-    await engine.dispose()
 
 
 async def add_deck(session_factory, deck_id, user_id=OWNER, chapter_id=None) -> str:

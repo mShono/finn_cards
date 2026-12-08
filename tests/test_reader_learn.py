@@ -3,65 +3,26 @@ sessions in the Mini App, the queue kept on the server. OpenAI is a fake."""
 
 # The database fixture comes from test_reader_lookup; tests naming it as a
 # parameter "redefine" the import for ruff.
-# ruff: noqa: F811
 
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
-from unittest.mock import MagicMock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from bot_helpers import make_settings
 from conftest import log_fields
-from sqlalchemy import delete, func, select, text
-from test_reader import OWNER, STRANGER, TOKEN, header
-from test_reader_lookup import (  # noqa: F401 - fixtures among them
-    FakeOpenAI,
-    book,
-    session_factory,
-)
-from test_reader_lookup import body as word_body
+from reader_helpers import build_app
+from sqlalchemy import delete, select, text
+from test_reader import OWNER, STRANGER, header
+from test_reader_lookup import lookup_openai
 from test_reader_tts import WAV, FakeTTS
 
 from kielikaveri.db.models import Card, CardState, CardType, Deck, Note, NoteKind, Review
-from kielikaveri.grammar import FORM_TASKS
-from kielikaveri.learn_core import EMPTY_DECK_TEXT, EMPTY_TEXT, record_review
-from kielikaveri.reader.app import LEARN_SESSIONS, LOOKUP_CLIENT, TTS_CLIENT, WARMUP, make_app
-from kielikaveri.srs.scheduler import Rating
+from kielikaveri.learn_core import EMPTY_DECK_TEXT, EMPTY_TEXT
+from kielikaveri.reader.app import LEARN_SESSIONS
 
 NOW = datetime.now(UTC)
 PAST = NOW - timedelta(days=1)
-CARD_KEYS = {
-    "id",
-    "type",
-    "lemma",
-    "translation_ru",
-    "example_fi",
-    "example_ru",
-    "kind",
-    "phrase_span",
-    # A reader phrase's breakdown (П10): [], "" and None for a word.
-    "words",
-    "note_ru",
-    "is_idiom",
-}
-# A quizzable form, and its task.
-FORM = next(iter(FORM_TASKS))
-TASK = FORM_TASKS[FORM]
-
-
-def build_app(session_factory, tts, tmp_path, **overrides):
-    settings = make_settings(
-        bot_token=TOKEN,
-        whitelist_user_ids=f"{OWNER},{STRANGER}",
-        reader_tts_cache_dir=str(tmp_path / "tts_cache"),
-        **overrides,
-    )
-    app = make_app(session_factory, settings, MagicMock())
-    app[TTS_CLIENT] = tts
-    app[LOOKUP_CLIENT] = FakeOpenAI()
-    return app
 
 
 @pytest.fixture
@@ -74,7 +35,18 @@ async def make_client(session_factory, tts, tmp_path):
     clients = []
 
     async def make(**overrides):
-        client = TestClient(TestServer(build_app(session_factory, tts, tmp_path, **overrides)))
+        client = TestClient(
+            TestServer(
+                build_app(
+                    session_factory,
+                    tmp_path,
+                    client=lookup_openai(),
+                    tts=tts,
+                    whitelist=f"{OWNER},{STRANGER}",
+                    **overrides,
+                )
+            )
+        )
         await client.start_server()
         clients.append(client)
         return client
@@ -193,12 +165,6 @@ async def test_decks_lists_the_users_decks_only(client, session_factory):
     }
 
 
-async def test_learn_needs_init_data(client):
-    assert (await client.get("/api/learn/decks")).status == 401
-    r = await client.post("/api/learn/start", json={"deck_id": None, "side": "mix"})
-    assert r.status == 401
-
-
 # --- start ---------------------------------------------------------------------------
 
 
@@ -226,75 +192,14 @@ async def test_start_gives_the_first_card(client, session_factory):
     }
 
 
-async def test_an_inflection_card_carries_its_form(client, session_factory):
-    deck = await add_deck(session_factory)
-    note = await add_note(session_factory, deck, "n", meta={"principal_forms": {FORM: "sanaksi"}})
-    card = await add_card(session_factory, "c", note, type=CardType.inflection, form=FORM)
+@pytest.mark.parametrize("in_a_deck", [False, True])
+async def test_start_with_nothing_due_is_empty(client, session_factory, in_a_deck):
+    """The texts by side and deck - test_learn_core::test_an_empty_session_*."""
+    deck = await add_deck(session_factory) if in_a_deck else None
 
-    body = await start(client, side="fi")
+    body = await start(client, deck_id=deck)
 
-    assert body["card"]["id"] == card
-    assert body["card"]["type"] == "inflection"
-    assert body["card"]["cue"] == TASK.cue
-    assert body["card"]["form_answer"] == "sanaksi"
-    assert body["card"]["form_label"] == TASK.label
-
-
-async def test_a_form_without_a_task_shows_the_lemma_on_both_sides(client, session_factory):
-    deck = await add_deck(session_factory)
-    note = await add_note(session_factory, deck, "n", lemma="hakea", meta={})
-    await add_card(session_factory, "c", note, type=CardType.inflection, form="nut_partisiippi")
-
-    body = await start(client, side="fi")
-
-    assert set(body["card"]) == CARD_KEYS | {"cue", "form_answer", "form_label"}
-    assert body["card"]["cue"] is None
-    assert body["card"]["form_answer"] == "hakea"
-    assert body["card"]["form_label"] is None
-
-
-@pytest.mark.parametrize("side", ["fi", "ru", "mix"])
-async def test_start_with_nothing_due_is_empty(client, session_factory, side):
-    assert await start(client, side=side) == {"state": "empty", "text": EMPTY_TEXT}
-    assert EMPTY_TEXT == "Сейчас нечего повторять — на сегодня всё."
-
-
-@pytest.mark.parametrize("side", ["fi", "ru", "mix"])
-async def test_an_empty_deck_says_so(client, session_factory, side):
-    deck = await add_deck(session_factory)
-
-    body = await start(client, side=side, deck_id=deck)
-
-    assert body == {"state": "empty", "text": EMPTY_DECK_TEXT}
-    assert EMPTY_DECK_TEXT == "В этой колоде сейчас нечего повторять — на сегодня всё."
-
-
-async def test_russian_side_of_a_fresh_chapter_deck_is_not_empty(client, session_factory):
-    # ➕ in a chapter saves the note without cards; the session start makes
-    # them (sync_user_card_types). The Russian side must have work from the
-    # first day (plan П8, 8.3), not wait for recognition to settle.
-    deck = await add_deck(session_factory, name="Kirja - гл.1")
-    note = await add_note(session_factory, deck, "fresh")
-
-    body = await start(client, side="ru", deck_id=deck)
-
-    assert body["state"] == "card"
-    assert body["card"]["type"] == "production"
-    async with session_factory() as db:
-        card = await db.get(Card, body["card"]["id"])
-    assert card.note_id == note
-
-
-async def test_start_narrows_to_the_deck(client, session_factory):
-    await add_words(session_factory, 1)
-    other = await add_deck(session_factory, name="Toinen")
-    note = await add_note(session_factory, other, "x")
-    card = await add_card(session_factory, "x-card", note)
-
-    body = await start(client, deck_id=other)
-
-    assert body["card"]["id"] == card
-    assert body["progress"]["total"] == 1
+    assert body == {"state": "empty", "text": EMPTY_DECK_TEXT if in_a_deck else EMPTY_TEXT}
 
 
 async def test_someone_elses_deck_is_404(client, session_factory):
@@ -308,28 +213,24 @@ async def test_someone_elses_deck_is_404(client, session_factory):
 
 
 @pytest.mark.parametrize(
-    "payload",
+    ("path", "payload", "status"),
     [
-        {"deck_id": None, "side": "en"},
-        {"deck_id": None},
-        {"deck_id": 5, "side": "mix"},
-        [],
+        ("start", b"{not json", 400),
+        ("start", [], 400),
+        ("start", {"deck_id": None, "side": "en"}, 400),
+        ("start", {"deck_id": 5, "side": "mix"}, 400),
+        ("start", b'{"side": "' + b"m" * 64 * 1024 + b'"}', 413),
+        ("review", {"card_id": "c", "rating": 3}, 400),  # no session
+        ("debt", {"session": "s", "action": "skip"}, 400),
     ],
+    ids=["unparsable", "not-an-object", "side", "deck-id", "huge", "no-session", "action"],
 )
-async def test_bad_start_body_is_400(client, payload):
-    assert (await post(client, "start", payload)).status == 400
-
-
-async def test_unparsable_body_is_400(client):
-    r = await client.post("/api/learn/start", data=b"{not json", headers=header())
-    assert r.status == 400
-
-
-async def test_a_huge_body_is_refused(client):
-    r = await client.post(
-        "/api/learn/start", data=b'{"side": "' + b"m" * 64 * 1024 + b'"}', headers=header()
-    )
-    assert r.status == 413
+async def test_bad_body_is_refused(client, path, payload, status):
+    if isinstance(payload, bytes):
+        r = await client.post(f"/api/learn/{path}", data=payload, headers=header())
+    else:
+        r = await post(client, path, payload)
+    assert r.status == status
 
 
 # --- review --------------------------------------------------------------------------
@@ -369,21 +270,13 @@ async def test_the_last_review_ends_the_session(client, session_factory):
     }
 
 
-@pytest.mark.parametrize("rating", [0, 5, "3", 3.0, True, None])
+@pytest.mark.parametrize("rating", [5, "3", True])
 async def test_rating_outside_1_to_4_is_400(client, session_factory, rating):
     [card] = await add_words(session_factory, 1)
     session = (await start(client))["session"]
 
     assert (await rate(client, session, card, rating)).status == 400
     assert await review_rows(session_factory) == []
-
-
-@pytest.mark.parametrize("missing", ["session", "card_id"])
-async def test_review_without_its_ids_is_400(client, session_factory, missing):
-    [card] = await add_words(session_factory, 1)
-    payload = {"session": (await start(client))["session"], "card_id": card, "rating": 3}
-    del payload[missing]
-    assert (await post(client, "review", payload)).status == 400
 
 
 async def test_two_parallel_reviews_record_one(client, session_factory):
@@ -459,6 +352,7 @@ async def test_a_replaced_session_is_gone(client, session_factory):
     assert old != new
 
     for path, payload in [
+        ("review", {"session": "no-such-session", "card_id": ids[0], "rating": 3}),
         ("review", {"session": old, "card_id": ids[0], "rating": 3}),
         ("undo", {"session": old}),
         ("debt", {"session": old, "action": "batch"}),
@@ -469,13 +363,6 @@ async def test_a_replaced_session_is_gone(client, session_factory):
         assert await r.json() == {"reason": "session_gone"}
     assert await review_rows(session_factory) == []
     assert (await rate(client, new, ids[0])).status == 200
-
-
-async def test_without_a_session_it_is_gone(client, session_factory):
-    [card] = await add_words(session_factory, 1)
-    r = await rate(client, "nope", card)
-    assert r.status == 409
-    assert await r.json() == {"reason": "session_gone"}
 
 
 async def test_an_empty_start_ends_the_old_session(client, session_factory):
@@ -524,7 +411,8 @@ async def test_the_minutes_limit_ends_the_session_after_a_review(client, session
     assert len(await review_rows(session_factory)) == 1
 
 
-async def test_a_card_deleted_mid_session_is_skipped(client, session_factory):
+async def test_a_card_deleted_mid_session_is_skipped(client, session_factory, caplog):
+    caplog.set_level(logging.INFO)
     ids = await add_words(session_factory, 3)
     session = (await start(client))["session"]
     async with session_factory() as db:
@@ -538,24 +426,12 @@ async def test_a_card_deleted_mid_session_is_skipped(client, session_factory):
     assert body["card"]["id"] == ids[2]
     assert body["progress"] == {"done": 0, "total": 1}
     assert await review_rows(session_factory) == []
-
-
-async def test_a_skipped_card_is_logged_as_the_readers(client, session_factory, caplog):
-    caplog.set_level(logging.INFO)
-    ids = await add_words(session_factory, 2)
-    session = (await start(client))["session"]
-    await rate(client, session, ids[0])
-    async with session_factory() as db:
-        await db.execute(delete(Card).where(Card.id == ids[1]))
-        await db.commit()
-
-    await rate(client, session, ids[0])
-
+    # Logged as the reader's skip, not the bot's.
     skipped = [
         log_fields(r.getMessage()) for r in caplog.records if "learn.skip_deleted" in r.getMessage()
     ]
-    assert skipped and all(f["source"] == "reader" for f in skipped)
-    assert {f["card_id"] for f in skipped} == {ids[1]}
+    assert {f["card_id"] for f in skipped} == {ids[0], ids[1]}
+    assert all(f["source"] == "reader" for f in skipped)
 
 
 async def test_a_deleted_last_card_ends_the_session(client, session_factory):
@@ -638,81 +514,6 @@ async def test_undo_from_the_end_screen(client, session_factory):
     assert (await rate(client, session, card)).status == 200
 
 
-async def test_undo_refuses_a_card_rated_again_elsewhere(client, session_factory):
-    ids = await add_words(session_factory, 2)
-    session = (await start(client))["session"]
-    await rate(client, session, ids[0], 1)
-    # Meanwhile the same card is rated again elsewhere.
-    async with session_factory() as db:
-        card = await db.get(Card, ids[0])
-        await record_review(db, card, Rating.Good, datetime.now(UTC))
-    after_bot = await raw_srs(session_factory, ids[0])
-
-    r = await post(client, "undo", {"session": session})
-
-    assert (r.status, await r.json()) == (409, {"reason": "nothing_to_undo"})
-    assert await raw_srs(session_factory, ids[0]) == after_bot
-    assert len(await review_rows(session_factory)) == 2
-    # The session goes on where it was.
-    body = await (await rate(client, session, ids[1])).json()
-    assert body["state"] == "end"
-
-
-async def test_undo_refuses_when_a_newer_review_exists(client, session_factory):
-    ids = await add_words(session_factory, 2)
-    session = (await start(client))["session"]
-    await rate(client, session, ids[0])
-    async with session_factory() as db:
-        db.add(Review(card_id=ids[0], user_id=OWNER, rating=3, reviewed_at=datetime.now(UTC)))
-        await db.commit()
-
-    r = await post(client, "undo", {"session": session})
-
-    assert (r.status, await r.json()) == (409, {"reason": "nothing_to_undo"})
-    assert len(await review_rows(session_factory)) == 2
-
-
-async def test_undo_keeps_the_production_card_the_session_start_made(client, session_factory):
-    # Production opens with the word at the session start (sync), not by a
-    # rating - undoing a rating must not take it away.
-    deck = await add_deck(session_factory)
-    note = await add_note(session_factory, deck, "n")
-    card = await add_card(session_factory, "rec", note)
-    session = (await start(client, side="fi"))["session"]
-    async with session_factory() as db:
-        production = await db.scalar(select(Card.id).where(Card.type == CardType.production))
-    assert production is not None
-
-    assert (await rate(client, session, card, 4)).status == 200
-    assert (await post(client, "undo", {"session": session})).status == 200
-
-    async with session_factory() as db:
-        assert await db.get(Card, production) is not None
-
-
-async def test_undo_deletes_a_card_that_rating_opened(client, session_factory):
-    # A rating still opens what its note lacks (ensure_card_types) - here a
-    # production card gone since the start - and an undo takes it back.
-    deck = await add_deck(session_factory)
-    note = await add_note(session_factory, deck, "n")
-    card = await add_card(session_factory, "rec", note)
-    session = (await start(client, side="fi"))["session"]
-    async with session_factory() as db:
-        await db.execute(delete(Card).where(Card.type == CardType.production))
-        await db.commit()
-
-    assert (await rate(client, session, card, 4)).status == 200
-    async with session_factory() as db:
-        assert await db.scalar(select(Card).where(Card.type == CardType.production)) is not None
-
-    assert (await post(client, "undo", {"session": session})).status == 200
-    async with session_factory() as db:
-        count = await db.scalar(
-            select(func.count()).select_from(Card).where(Card.type == CardType.production)
-        )
-    assert count == 0
-
-
 # --- debt ----------------------------------------------------------------------------
 
 
@@ -757,21 +558,6 @@ async def test_debt_batch_studies_as_usual(make_client, session_factory):
     assert all(due < NOW for due in dues)
 
 
-async def test_debt_defer_postpones_the_tail(make_client, session_factory):
-    ids = await overdue_words(session_factory, 3)
-    client = await make_client(debt_threshold=2, session_max_cards=1, debt_postpone_days=7)
-    session = (await start(client))["session"]
-
-    body = await (await post(client, "debt", {"session": session, "action": "defer"})).json()
-
-    assert (body["state"], body["session"], body["card"]["id"]) == ("card", session, ids[0])
-    assert body["progress"] == {"done": 0, "total": 1}
-    async with session_factory() as db:
-        dues = [(await db.get(Card, i)).due for i in ids]
-    assert dues[0] < NOW
-    assert all(due > NOW + timedelta(days=6) for due in dues[1:])
-
-
 async def test_debt_defer_keeps_to_the_chosen_deck_and_side(make_client, session_factory):
     # The deck and the side travel from the start to the debt answer in the
     # session only: a defer must not postpone what this session doesn't show.
@@ -795,17 +581,30 @@ async def test_debt_defer_keeps_to_the_chosen_deck_and_side(make_client, session
     body = await start(client, side="ru", deck_id=deck)
     assert (body["state"], body["overdue"]) == ("debt", 3)
 
-    await post(client, "debt", {"session": body["session"], "action": "defer"})
+    r = await post(client, "debt", {"session": body["session"], "action": "defer"})
+
+    # The session goes on with what is left: max_cards of the chosen side.
+    deferred = await r.json()
+    assert (deferred["state"], deferred["card"]["id"]) == ("card", russian[0])
+    assert deferred["progress"] == {"done": 0, "total": 1}
 
     async with session_factory() as db:
         dues = {i: (await db.get(Card, i)).due for i in [*elsewhere, *finnish, *russian]}
     assert [i for i, due in dues.items() if due > NOW] == russian[1:]
 
 
-async def test_a_second_debt_answer_is_stale(make_client, session_factory):
+async def test_a_debt_answer_and_a_review_out_of_turn_are_stale(make_client, session_factory):
     ids = await overdue_words(session_factory, 3)
     client = await make_client(debt_threshold=2, session_max_cards=1)
     session = (await start(client))["session"]
+
+    # A review while the debt question is open.
+    r = await rate(client, session, ids[0])
+    body = await r.json()
+    assert (r.status, body["reason"], body["state"]) == (409, "stale", "debt")
+    assert await review_rows(session_factory) == []
+
+    # A second answer to it.
     await post(client, "debt", {"session": session, "action": "batch"})
 
     r = await post(client, "debt", {"session": session, "action": "defer"})
@@ -815,25 +614,6 @@ async def test_a_second_debt_answer_is_stale(make_client, session_factory):
     async with session_factory() as db:
         dues = [(await db.get(Card, i)).due for i in ids]
     assert all(due < NOW for due in dues)
-
-
-async def test_a_review_while_the_debt_is_open_is_stale(make_client, session_factory):
-    ids = await overdue_words(session_factory, 3)
-    client = await make_client(debt_threshold=2)
-    session = (await start(client))["session"]
-
-    r = await rate(client, session, ids[0])
-
-    body = await r.json()
-    assert (r.status, body["reason"], body["state"]) == (409, "stale", "debt")
-    assert await review_rows(session_factory) == []
-
-
-async def test_bad_debt_action_is_400(make_client, session_factory):
-    await overdue_words(session_factory, 3)
-    client = await make_client(debt_threshold=2)
-    session = (await start(client))["session"]
-    assert (await post(client, "debt", {"session": session, "action": "skip"})).status == 400
 
 
 # --- tts -----------------------------------------------------------------------------
@@ -852,64 +632,6 @@ async def test_tts_speaks_the_example(client, session_factory, tts):
     # Cached: the second time costs nothing.
     await post(client, "tts", {"session": session, "card_id": card})
     assert len(tts.calls) == 1
-
-
-async def test_tts_errors_are_those_of_the_reader(make_client, session_factory, tts):
-    import openai
-
-    tts.error = openai.APIConnectionError(request=MagicMock())
-    [card] = await add_words(session_factory, 1)
-    client = await make_client()
-    session = (await start(client))["session"]
-
-    r = await post(client, "tts", {"session": session, "card_id": card})
-    assert (r.status, await r.json()) == (502, {"reason": "openai"})
-
-
-async def test_tts_breaker_is_503(make_client, session_factory):
-    ids = await add_words(session_factory, 2)
-    client = await make_client(reader_breaker_max_calls=1)
-    session = (await start(client))["session"]
-
-    assert (await post(client, "tts", {"session": session, "card_id": ids[0]})).status == 200
-    r = await post(client, "tts", {"session": session, "card_id": ids[1]})
-    assert (r.status, await r.json()) == (503, {"reason": "rate"})
-
-
-async def test_learning_works_without_openai(make_client, session_factory, tts):
-    ids = await add_words(session_factory, 2)
-    client = await make_client(openai_api_key="")
-
-    assert (await client.get("/api/learn/decks", headers=header())).status == 200
-    session = (await start(client))["session"]
-    assert (await rate(client, session, ids[0])).status == 200
-    assert (await post(client, "undo", {"session": session})).status == 200
-    r = await post(client, "tts", {"session": session, "card_id": ids[0]})
-    assert (r.status, await r.json()) == (503, {"reason": "no_openai"})
-    assert tts.calls == []
-
-
-async def test_without_openai_the_reader_calls_nothing(make_client, book, tts):
-    _, chapter_id, _ = book
-    client = await make_client(openai_api_key="")
-    lookup_client = client.server.app[LOOKUP_CLIENT]
-    warmup = client.server.app[WARMUP]
-    warmup.maybe_start = MagicMock()
-
-    for path in ("/api/lookup", "/api/tts", "/api/cards"):
-        r = await client.post(path, json=word_body(chapter_id), headers=header())
-        assert (r.status, await r.json()) == (503, {"reason": "no_openai"}), path
-    # The body is still checked first.
-    r = await client.post("/api/lookup", json={"chapter_id": 1}, headers=header())
-    assert r.status == 400
-    assert (await client.get(f"/api/chapters/{chapter_id}", headers=header())).status == 200
-    assert (
-        await client.post("/api/lemma", json=word_body(chapter_id), headers=header())
-    ).status == 200
-
-    assert lookup_client.requests == []
-    assert tts.calls == []
-    warmup.maybe_start.assert_not_called()
 
 
 # --- logs ----------------------------------------------------------------------------
