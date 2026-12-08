@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from openai import AsyncOpenAI
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from kielikaveri.cards_save import (
@@ -43,11 +43,13 @@ from kielikaveri.cards_save import (
     store_note,
 )
 from kielikaveri.db.decks import get_or_create_chapter_deck
-from kielikaveri.db.models import Book, BookChapter, Deck, Note
+from kielikaveri.db.folders import get_or_create_folder_deck
+from kielikaveri.db.models import FINNISH, TEXT_KIND, Book, BookChapter, Deck, Folder, Note
 from kielikaveri.ingest import SURFACE_FIELD, existing_note_keys
 from kielikaveri.llm.breaker import CallBreaker
 from kielikaveri.reader.decks import deck_lock_key
 from kielikaveri.reader.excerpt import make_excerpt
+from kielikaveri.reader.fi_lookup import lookup_fi
 from kielikaveri.reader.lookup import (
     MARK_CLOSE,
     MARK_OPEN,
@@ -72,12 +74,24 @@ async def in_chapter_deck(
     pos: str | None,
 ) -> bool:
     """Whether the chapter's deck has a note of this lemma and part of
-    speech. No deck yet - False."""
+    speech - for a text's chapter (П11), its folder's deck. No deck yet -
+    False."""
+    folder_deck = (
+        select(Folder.deck_id)
+        .join(Book, Book.folder_id == Folder.id)
+        .join(BookChapter, BookChapter.book_id == Book.id)
+        .where(BookChapter.id == chapter_id, Book.kind == TEXT_KIND)
+        .scalar_subquery()
+    )
     async with session_factory() as session:
         found = await session.scalar(
             select(Note.id)
             .join(Deck, Note.deck_id == Deck.id)
-            .where(Deck.chapter_id == chapter_id, Note.lemma == lemma, Note.pos == pos)
+            .where(
+                or_(Deck.chapter_id == chapter_id, Deck.id == folder_deck),
+                Note.lemma == lemma,
+                Note.pos == pos,
+            )
             .limit(1)
         )
     return found is not None
@@ -172,7 +186,8 @@ async def _add_card(
     target: Target,
     usage: Usage,
 ) -> CardResult:
-    word = await lookup(
+    explain = lookup_fi if book.source_lang == FINNISH else lookup
+    word = await explain(
         session_factory, client, breaker, model, lookup_locks, target, warmup, usage=usage
     )
 
@@ -205,12 +220,18 @@ async def save_in_chapter_deck(
 ) -> CardResult:
     """`save(deck_id, deck_name, dedup)` run in the chapter's deck (created
     on first use), with the deck's lock held from the dedup to the INSERT.
-    Shared by ➕ of a word and of a phrase (reader/phrase.py)."""
+    Shared by ➕ of a word and of a phrase (reader/phrase.py).
+
+    In a text (kind "text", П11) the deck is its folder's - the folder it
+    lies in now, read fresh (db/folders.get_or_create_folder_deck)."""
     while True:
         async with session_factory() as session:
-            deck = await get_or_create_chapter_deck(
-                session, user_id, chapter, deck_name(book, chapter)
-            )
+            if book.kind == TEXT_KIND:
+                deck = await get_or_create_folder_deck(session, user_id, book.id)
+            else:
+                deck = await get_or_create_chapter_deck(
+                    session, user_id, chapter, deck_name(book, chapter)
+                )
             await session.commit()
             deck_id, name = deck.id, deck.name
         async with deck_locks.hold(deck_lock_key(deck_id)):

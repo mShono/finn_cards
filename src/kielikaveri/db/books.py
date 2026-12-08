@@ -6,6 +6,10 @@ chapter N+1.
 
 Status changes are conditional UPDATEs (`WHERE status IN (...)`), so a
 double-tapped button or a restart can't queue or claim a chapter twice.
+
+A Finnish text (П11: kind "text", source_lang "fi") is never translated:
+every status change here and the translator's claim are limited to
+translatable books (_translatable), whatever the chapter's status says.
 """
 
 from __future__ import annotations
@@ -16,7 +20,8 @@ from datetime import UTC, datetime
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from kielikaveri.db.models import Book, BookChapter, ChapterStatus
+from kielikaveri.db.folders import BOOKS_NAME, get_or_create_folder
+from kielikaveri.db.models import BOOK_KIND, FINNISH, Book, BookChapter, ChapterStatus
 from kielikaveri.translate import chapters as parsed
 
 
@@ -29,6 +34,16 @@ def detect_lang(text: str) -> str:
     cyrillic = sum(1 for ch in text if "а" <= ch.lower() <= "я" or ch in "ёЁ")
     latin = sum(1 for ch in text if "a" <= ch.lower() <= "z")
     return "ru" if cyrillic >= latin else "en"
+
+
+def _translatable():
+    """Ids of the books the translator may touch: books, not texts, and not
+    in Finnish. Every way into the queue goes through it."""
+    return select(Book.id).where(Book.kind == BOOK_KIND, Book.source_lang != FINNISH)
+
+
+def is_translatable(book: Book) -> bool:
+    return book.kind == BOOK_KIND and book.source_lang != FINNISH
 
 
 async def find_book(session: AsyncSession, user_id: int, source_hash: str) -> Book | None:
@@ -48,13 +63,17 @@ async def store_book(
     source_hash: str | None = None,
 ) -> Book:
     """source_lang and source_hash may come precomputed - the bot works them
-    out off the event loop together with the parsing."""
+    out off the event loop together with the parsing. The book goes into the
+    user's "📚 Книги" folder (П11), made if there is none."""
+    folder = await get_or_create_folder(session, user_id, BOOKS_NAME)
     row = Book(
         user_id=user_id,
         title=title,
         source_lang=source_lang or detect_lang(text),
         source_hash=source_hash or text_hash(text),
         front_matter=book.front_matter,
+        kind=BOOK_KIND,
+        folder_id=folder.id,
     )
     session.add(row)
     await session.flush()
@@ -109,7 +128,11 @@ async def _move(
 ) -> bool:
     result = await session.execute(
         update(BookChapter)
-        .where(BookChapter.id == chapter_id, BookChapter.status.in_(from_))
+        .where(
+            BookChapter.id == chapter_id,
+            BookChapter.status.in_(from_),
+            BookChapter.book_id.in_(_translatable()),
+        )
         .values(status=to)
     )
     return result.rowcount == 1
@@ -143,7 +166,10 @@ async def reset_interrupted(session: AsyncSession) -> int:
     """translating -> queued after a restart: nothing can still be running."""
     result = await session.execute(
         update(BookChapter)
-        .where(BookChapter.status == ChapterStatus.translating)
+        .where(
+            BookChapter.status == ChapterStatus.translating,
+            BookChapter.book_id.in_(_translatable()),
+        )
         .values(status=ChapterStatus.queued)
     )
     return result.rowcount
@@ -154,7 +180,11 @@ async def claim_next(session: AsyncSession) -> str | None:
     candidates = await session.scalars(
         select(BookChapter.id)
         .join(Book)
-        .where(BookChapter.status == ChapterStatus.queued)
+        .where(
+            BookChapter.status == ChapterStatus.queued,
+            Book.kind == BOOK_KIND,
+            Book.source_lang != FINNISH,
+        )
         .order_by(Book.created_at, BookChapter.number)
     )
     for chapter_id in candidates.all():

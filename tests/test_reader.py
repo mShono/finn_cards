@@ -177,7 +177,14 @@ async def test_opening_a_chapter_returns_words_and_queues_the_next(
     assert response.status == 200
     data = await response.json()
     assert data["paragraphs"] == [split_words(p) for p in FI]
-    assert data["book"] == {"id": book_id, "title": "Kirja"}
+    book = data["book"]
+    assert {k: book[k] for k in ("id", "title", "kind", "source_lang")} == {
+        "id": book_id,
+        "title": "Kirja",
+        "kind": "book",
+        "source_lang": "ru",
+    }
+    assert isinstance(book["folder_id"], str)
     assert data["prev"] is None
     assert data["next"]["number"] == 2
     assert data["next"]["status"] == "queued"
