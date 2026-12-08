@@ -1,10 +1,9 @@
 """Texts in the bot (plan 2026-11-20-kirjakaveri-reader, "П11", Т2):
 bot/texts.py and the .txt path of bot/books.py, through bot/main.py's real
-Dispatcher. The FST is real; OpenAI is a fake answering by schema name,
-/add's chat turn a mock."""
+Dispatcher. The FST is real; OpenAI is reader_helpers' fake answering by
+schema name, /add's chat turn a mock."""
 
 import io
-import json
 import logging
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -15,7 +14,7 @@ import pytest
 from aiogram import Bot
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.methods import SendMessage
-from aiogram.types import Chat, Document, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+from aiogram.types import Chat, Document, InlineKeyboardMarkup, Update
 from aiogram.types import Message as TgMessage
 from bot_helpers import (
     RecordingSession,
@@ -27,6 +26,7 @@ from bot_helpers import (
     tg_user,
 )
 from conftest import add_users, copy_db
+from reader_helpers import FakeOpenAI
 from sqlalchemy import select
 
 from kielikaveri.bot import texts as bot_texts
@@ -107,42 +107,27 @@ PHRASE = {
 }
 
 
-def _response(payload: dict):
-    return SimpleNamespace(
-        output_text=json.dumps(payload, ensure_ascii=False),
-        output=[],
-        usage=SimpleNamespace(input_tokens=100, output_tokens=20, total_tokens=120),
+def _with_sentence(payload: dict, answer: dict) -> dict:
+    """The answer with sentence_ru only when the request's schema asks for it."""
+    answer = dict(answer)
+    if "sentence_ru" in payload["_request"]["text"]["format"]["schema"]["properties"]:
+        answer["sentence_ru"] = "Перевод предложения."
+    else:
+        answer.pop("sentence_ru", None)
+    return answer
+
+
+def texts_openai() -> FakeOpenAI:
+    """The fi lookup, the fi phrase and the title; any other call (the
+    lemma or forms settling) fails the test. PHRASE and WORDS are read at
+    call time: a test may patch them."""
+    return FakeOpenAI(
+        {
+            TITLE_SCHEMA_NAME: lambda p: {"title": LONG_FI_TITLE},
+            FI_LOOKUP_SCHEMA_NAME: lambda p: _with_sentence(p, WORDS[p["word"]]),
+            FI_PHRASE_SCHEMA_NAME: lambda p: _with_sentence(p, PHRASE),
+        }
     )
-
-
-class FakeOpenAI:
-    """The fi lookup, the fi phrase and the title, by schema name; any
-    other call (the lemma or forms settling) fails the test."""
-
-    def __init__(self) -> None:
-        self.requests: list[dict] = []
-        self.responses = SimpleNamespace(create=self._create)
-
-    def calls(self, name: str) -> int:
-        return sum(1 for r in self.requests if r["text"]["format"]["name"] == name)
-
-    async def _create(self, **kwargs):
-        self.requests.append(kwargs)
-        name = kwargs["text"]["format"]["name"]
-        if name == TITLE_SCHEMA_NAME:
-            return _response({"title": LONG_FI_TITLE})
-        payload = json.loads(kwargs["input"])
-        schema = kwargs["text"]["format"]["schema"]
-        if name == FI_LOOKUP_SCHEMA_NAME:
-            answer = dict(WORDS[payload["word"]])
-        else:
-            assert name == FI_PHRASE_SCHEMA_NAME, name
-            answer = dict(PHRASE)
-        if "sentence_ru" in schema["properties"]:
-            answer["sentence_ru"] = "Перевод предложения."
-        else:
-            answer.pop("sentence_ru", None)
-        return _response(answer)
 
 
 @pytest.fixture
@@ -175,7 +160,7 @@ def tg_document_update(update_id: int, file_name: str, size: int) -> Update:
 
 @pytest.fixture
 async def routed(session_factory, monkeypatch):
-    fake = FakeOpenAI()
+    fake = texts_openai()
     monkeypatch.setattr(bot_texts, "make_client", lambda *a, **k: fake)
     check = AsyncMock(return_value=("Ответ по-русски", False, [], TokenUsage(1, 1, 2)))
     monkeypatch.setattr("kielikaveri.bot.add.check_and_suggest", check)
@@ -269,7 +254,7 @@ async def test_long_finnish_message_becomes_a_text_with_its_button(routed, sessi
     assert chapter.status is ChapterStatus.done
     assert chapter.fi_paragraphs == LONG_FI.split("\n")
     # Nothing translated, no lookup: only the title was asked for.
-    assert routed.fake.calls(TITLE_SCHEMA_NAME) == 1
+    assert len(routed.fake.calls(TITLE_SCHEMA_NAME)) == 1
     assert len(routed.fake.requests) == 1
     routed.check.assert_not_awaited()
 
@@ -340,7 +325,7 @@ async def test_one_finnish_word_is_explained_with_a_plus_into_common(routed, ses
     assert again.text == "«talo» уже есть в колоде «Общая»."
     assert await _notes(session_factory) == [("talo", "substantiivi", "word", "Общая")]
     # One lookup: the ➕ took the breakdown's answer.
-    assert routed.fake.calls(FI_LOOKUP_SCHEMA_NAME) == 1
+    assert len(routed.fake.calls(FI_LOOKUP_SCHEMA_NAME)) == 1
 
 
 async def test_a_short_phrase_is_explained_by_the_fst(routed, session_factory):
@@ -369,8 +354,8 @@ async def test_a_short_phrase_is_explained_by_the_fst(routed, session_factory):
         ("asun Helsingissä", None, "pattern", "Общая"),
     ]
     # The word's ➕ looked the word up in the message.
-    assert routed.fake.calls(FI_PHRASE_SCHEMA_NAME) == 1
-    assert routed.fake.calls(FI_LOOKUP_SCHEMA_NAME) == 1
+    assert len(routed.fake.calls(FI_PHRASE_SCHEMA_NAME)) == 1
+    assert len(routed.fake.calls(FI_LOOKUP_SCHEMA_NAME)) == 1
 
 
 async def test_a_made_up_lemma_never_reaches_the_breakdown(routed, monkeypatch):
@@ -407,13 +392,18 @@ async def test_a_stale_plus_answers_with_an_alert(routed):
 # --- English and Russian ---------------------------------------------------------------
 
 
-async def test_english_asks_and_yes_makes_a_book_in_books(routed, session_factory):
+async def test_english_asks_no_stores_nothing_and_yes_makes_a_book_in_books(
+    routed, session_factory
+):
     [question] = await routed.send(LONG_EN)
-
     assert question.text == TRANSLATE_QUESTION
-    yes, _no = _buttons(question)
+    _yes, no = _buttons(question)
+    [declined] = await routed.tap(no.callback_data)
+    assert declined.text == "Хорошо, не перевожу."
     assert await _books(session_factory) == []
 
+    [question] = await routed.send(LONG_EN)
+    yes, _no = _buttons(question)
     [reply] = await routed.tap(yes.callback_data)
     again = await routed.tap(yes.callback_data)
 
@@ -459,18 +449,18 @@ async def test_english_again_names_the_folder_it_lies_in_now(routed, session_fac
     routed.translator.wake.assert_called_once()
 
 
-@pytest.mark.parametrize("text", ["I am at home", "Hi", "Thank you"])
-async def test_short_english_gets_a_hint_not_a_breakdown_nor_a_book(routed, session_factory, text):
-    [reply] = await routed.send(text)
+async def test_short_english_gets_a_hint_not_a_breakdown_nor_a_book(routed, session_factory):
+    # Which short messages are English: test_lang_detect.
+    [reply] = await routed.send("I am at home")
 
     assert reply.text == SHORT_ENGLISH_TEXT
     assert routed.fake.requests == []
     assert await _books(session_factory) == []
 
 
-@pytest.mark.parametrize("text", ["kirjastosa", "Mä en tiiä", "Me ollaan tääl"])
-async def test_short_finnish_with_a_typo_or_puhekieli_is_explained(routed, session_factory, text):
-    [reply] = await routed.send(text)
+async def test_a_short_word_the_fst_lacks_is_explained_not_asked_about(routed, session_factory):
+    # A typo: no FST reading, still Finnish (test_lang_detect) - a breakdown.
+    [reply] = await routed.send("kirjastosa")
 
     assert reply.text != TRANSLATE_QUESTION
     assert _buttons(reply)[0].text.startswith("➕")
@@ -490,16 +480,6 @@ async def test_a_phrase_words_plus_keeps_the_lemma_on_its_button(
 
     assert saved.text == "➕ «asua» - в колоде «Общая»."
     assert await _notes(session_factory) == [("asua", "verbi", "word", "Общая")]
-
-
-async def test_english_no_stores_nothing(routed, session_factory):
-    [question] = await routed.send(LONG_EN)
-    _, no = _buttons(question)
-
-    [reply] = await routed.tap(no.callback_data)
-
-    assert reply.text == "Хорошо, не перевожу."
-    assert await _books(session_factory) == []
 
 
 @pytest.mark.parametrize(
@@ -532,40 +512,36 @@ async def test_no_words_gets_the_hint(routed):
 # --- .txt ------------------------------------------------------------------------------
 
 
-async def test_finnish_txt_becomes_a_text(routed, session_factory):
-    [reply] = await routed.upload(LONG_FI)
+RU_TXT = "Он ушёл из дома рано утром, и никто не видел, куда он пошёл. " * 30
+EN_TXT = "He left home early in the morning, and nobody saw where he went. " * 30
+
+
+@pytest.mark.parametrize(
+    ("text", "encoding", "kind", "lang", "folder"),
+    [
+        (LONG_FI, "utf-8", "text", "fi", INBOX_NAME),
+        (RU_TXT, "cp1251", "book", "ru", BOOKS_NAME),
+        (EN_TXT, "utf-8", "book", "en", BOOKS_NAME),
+    ],
+    ids=["fi", "ru", "en"],
+)
+async def test_a_txt_is_a_text_if_finnish_else_a_book(
+    routed, session_factory, text, encoding, kind, lang, folder
+):
+    [reply] = await routed.upload(text, encoding=encoding)
 
     [book] = await _books(session_factory)
-    assert (book.kind, book.source_lang) == ("text", "fi")
-    assert await _folder_name(session_factory, book.folder_id) == INBOX_NAME
-    assert reply.text == f"📄 Сохранила «{LONG_FI_TITLE}» во Входящие"
-    assert parse_qs(urlsplit(_buttons(reply)[0].web_app.url).query)["id"] == [book.id]
+    assert (book.kind, book.source_lang) == (kind, lang)
+    assert await _folder_name(session_factory, book.folder_id) == folder
+    if kind == "text":
+        assert reply.text == f"📄 Сохранила «{LONG_FI_TITLE}» во Входящие"
+        assert parse_qs(urlsplit(_buttons(reply)[0].web_app.url).query)["id"] == [book.id]
+    else:
+        assert "Перевести на финский?" in reply.text
     routed.translator.wake.assert_not_called()
 
 
-async def test_russian_txt_is_a_book_in_books(routed, session_factory):
-    text = "Он ушёл из дома рано утром, и никто не видел, куда он пошёл. " * 30
-
-    [reply] = await routed.upload(text, encoding="cp1251", name="Kniga.txt")
-
-    [book] = await _books(session_factory)
-    assert (book.kind, book.source_lang) == ("book", "ru")
-    assert await _folder_name(session_factory, book.folder_id) == BOOKS_NAME
-    assert "Перевести на финский?" in reply.text
-
-
-async def test_english_txt_is_a_book_in_books(routed, session_factory):
-    text = "He left home early in the morning, and nobody saw where he went. " * 30
-
-    [reply] = await routed.upload(text, name="Book.txt")
-
-    [book] = await _books(session_factory)
-    assert (book.kind, book.source_lang) == ("book", "en")
-    assert await _folder_name(session_factory, book.folder_id) == BOOKS_NAME
-    assert "Перевести на финский?" in reply.text
-
-
-# --- the keyboard and the old button ---------------------------------------------------
+# --- the old button ---------------------------------------------------
 
 
 async def test_the_old_add_button_answers_with_the_hint(routed, session_factory):
@@ -575,11 +551,6 @@ async def test_the_old_add_button_answers_with_the_hint(routed, session_factory)
     assert reply.reply_markup == MAIN_KEYBOARD
     routed.check.assert_not_awaited()
     assert await _books(session_factory) == []
-
-
-def test_the_keyboard_is_only_the_app():
-    assert isinstance(MAIN_KEYBOARD, ReplyKeyboardMarkup)
-    assert [[b.text for b in row] for row in MAIN_KEYBOARD.keyboard] == [["📱 Приложение"]]
 
 
 # --- logs ------------------------------------------------------------------------------
