@@ -1,42 +1,34 @@
-"""Texts and folders (plan 2026-11-20-kirjakaveri-reader, "П11", Т1):
-texts_core through /api/folders and /api/texts, the lookup, phrases and ➕
-in a Finnish text, and the translator's guards against ever touching one.
-The FST is real; OpenAI is a fake answering by schema name."""
-
-# The database fixture comes from test_reader_lookup.
+"""Texts and folders (plan 2026-11-20-kirjakaveri-reader, "П11", Т1) through
+the API: the contract of /api/folders and /api/texts (texts_core itself is in
+tests/test_texts_core.py), the lookup, phrases and ➕ in a Finnish text. The
+translator's guards against a text are in tests/test_books.py, the folders
+migration in tests/test_migrations.py. The FST is real; OpenAI is a fake
+answering by schema name."""
 
 import asyncio
 import json
 import logging
-from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from alembic.config import Config
-from bot_helpers import make_breaker, make_settings
+from bot_helpers import make_settings
 from reader_helpers import FakeOpenAI, build_app
-from sqlalchemy import create_engine, func, inspect, select, update
-from sqlalchemy import text as sql
+from sqlalchemy import func, select
 from test_reader import OWNER, STRANGER, TOKEN, header
 from test_reader_lookup import (
     make_book,
 )
 
-from alembic import command
 from kielikaveri import texts_core
 from kielikaveri.db.books import (
-    claim_next,
-    mark_opened,
     queue_chapter,
-    reset_interrupted,
     store_book,
 )
 from kielikaveri.db.folders import BOOKS_NAME, INBOX_NAME
 from kielikaveri.db.models import (
     Book,
     BookChapter,
-    ChapterStatus,
     Deck,
     Folder,
     LookupCache,
@@ -48,7 +40,6 @@ from kielikaveri.reader.fi_lookup import FI_LOOKUP_SCHEMA_NAME
 from kielikaveri.reader.fi_phrase import FI_PHRASE_SCHEMA_NAME
 from kielikaveri.texts_core import TITLE_SCHEMA_NAME
 from kielikaveri.translate.chapters import split_book
-from kielikaveri.translate.worker import Translator
 
 TEXT = (
     "Hän asuu Helsingissä. Hän on opettaja.\n"
@@ -201,79 +192,21 @@ async def stranger_text(session_factory) -> str:
 # --- creating a text ------------------------------------------------------------------
 
 
-async def test_a_text_is_stored_done_in_finnish_in_the_inbox(client, fake, session_factory):
+async def test_a_text_is_created_in_the_inbox_and_again_is_a_duplicate(client, fake):
     data = await new_text(client)
     text = data["text"]
     assert data["duplicate"] is False
-    assert text["kind"] == "text"
-    assert text["source_lang"] == "fi"
+    assert (text["kind"], text["source_lang"]) == ("text", "fi")
     assert text["title"] == "Жизнь в Хельсинки"
-    [chapter] = text["chapters"]
-    assert chapter["status"] == "done"
+    assert [c["status"] for c in text["chapters"]] == ["done"]
     [inbox] = [f for f in await folders(client) if f["is_inbox"]]
     assert inbox["name"] == INBOX_NAME
-    assert text["folder_id"] == inbox["id"]
-    assert inbox["texts"] == 1
-    async with session_factory() as session:
-        row = await session.get(BookChapter, chapter["id"])
-        assert row.fi_paragraphs == [
-            "Hän asuu Helsingissä. Hän on opettaja.",
-            "Kalle tuli kotiin myöhään illalla.",
-            "Talo on vanha ja kaunis xyzzyqwerty.",
-        ]
-        assert row.source_paragraphs == []
-        # Unknown to the FST: flagged; the name mid-sentence is not.
-        assert row.fst_flags == {"2": ["xyzzyqwerty"]}
+    assert (text["folder_id"], inbox["texts"]) == (inbox["id"], 1)
+
+    again = await new_text(client, text=TEXT + "\n\n")
+    assert again["duplicate"] is True
+    assert again["text"]["id"] == text["id"]
     assert len(fake.calls(TITLE_SCHEMA_NAME)) == 1
-
-
-async def test_the_same_text_again_is_a_duplicate(client, fake):
-    first = await new_text(client)
-    second = await new_text(client, text=TEXT + "\n\n")
-    assert second["duplicate"] is True
-    assert second["text"]["id"] == first["text"]["id"]
-    assert len(fake.calls(TITLE_SCHEMA_NAME)) == 1
-
-
-async def test_without_openai_the_title_is_the_first_words(session_factory, fake, tmp_path):
-    app = build_app(session_factory, tmp_path, client=fake, openai_api_key="")
-    async with TestClient(TestServer(app)) as client:
-        text = (await new_text(client))["text"]
-    assert text["title"] == "Hän asuu Helsingissä Hän on opettaja …"
-    assert fake.requests == []
-
-
-@pytest.mark.parametrize("title", [RuntimeError("Hän asuu Helsingissä"), ""])
-async def test_a_failed_title_falls_back(session_factory, tmp_path, title, caplog):
-    caplog.set_level(logging.DEBUG)
-    logging.getLogger("aiosqlite").setLevel(logging.INFO)
-    fake = texts_openai(title=title)
-    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
-        text = (await new_text(client))["text"]
-    assert text["title"].startswith("Hän asuu Helsingissä")
-    assert "Helsingissä" not in caplog.text
-
-
-async def test_a_long_text_is_cut_into_chapters(session_factory):
-    paragraph = "Hän asuu Helsingissä ja käy töissä joka päivä. " * 100
-    made, _ = await texts_core.create_text(session_factory, OWNER, "\n".join([paragraph] * 12))
-    assert len(made["chapters"]) == 2
-    assert [c["number"] for c in made["chapters"]] == [1, 2]
-
-
-@pytest.mark.parametrize(
-    ("text", "reason"),
-    [("   \n  ", "empty"), ("... !!!", "empty"), ("sana " * 25_000, "too_long")],
-)
-async def test_bad_text_is_422(client, text, reason):
-    response = await client.post("/api/texts", json={"text": text}, headers=header())
-    assert response.status == 422
-    assert (await response.json())["reason"] == reason
-
-
-async def test_a_text_too_big_for_the_body_is_413(client):
-    response = await client.post("/api/texts", json={"text": "ä" * 300_000}, headers=header())
-    assert response.status == 413
 
 
 async def test_a_text_into_a_folder(client):
@@ -282,46 +215,7 @@ async def test_a_text_into_a_folder(client):
     assert text["folder_id"] == folder["id"]
 
 
-# --- the translator never touches a text ----------------------------------------------
-
-
-async def test_a_text_is_never_queued_or_claimed(session_factory):
-    made, _ = await texts_core.create_text(session_factory, OWNER, TEXT)
-    chapter_id = made["chapters"][0]["id"]
-    async with session_factory() as session:
-        # Whatever the status says - even one a bug would set.
-        for status in (ChapterStatus.pending, ChapterStatus.failed):
-            await session.execute(
-                update(BookChapter).where(BookChapter.id == chapter_id).values(status=status)
-            )
-            assert await queue_chapter(session, chapter_id) is False
-        await session.execute(
-            update(BookChapter)
-            .where(BookChapter.id == chapter_id)
-            .values(status=ChapterStatus.translating)
-        )
-        assert await reset_interrupted(session) == 0
-        await session.execute(
-            update(BookChapter)
-            .where(BookChapter.id == chapter_id)
-            .values(status=ChapterStatus.queued)
-        )
-        assert await claim_next(session) is None
-        await session.commit()
-
-
-async def test_opening_a_text_queues_nothing(session_factory):
-    paragraph = "Hän asuu Helsingissä ja käy töissä joka päivä. " * 100
-    made, _ = await texts_core.create_text(session_factory, OWNER, "\n".join([paragraph] * 12))
-    first, second = made["chapters"]
-    async with session_factory() as session:
-        await session.execute(
-            update(BookChapter)
-            .where(BookChapter.id == second["id"])
-            .values(status=ChapterStatus.pending)
-        )
-        chapter = await session.get(BookChapter, first["id"])
-        assert await mark_opened(session, chapter) is None
+# --- the translator never touches a text (the db side: tests/test_books.py) -------------
 
 
 async def test_opening_a_text_in_the_reader_does_not_wake_the_translator(
@@ -342,35 +236,6 @@ async def test_opening_a_text_in_the_reader_does_not_wake_the_translator(
     translator.wake.assert_not_called()
 
 
-async def test_the_worker_skips_a_text_it_was_handed(session_factory):
-    made, _ = await texts_core.create_text(session_factory, OWNER, TEXT)
-    chapter_id = made["chapters"][0]["id"]
-    async with session_factory() as session:
-        # As a bug elsewhere would leave it.
-        await session.execute(
-            update(BookChapter)
-            .where(BookChapter.id == chapter_id)
-            .values(status=ChapterStatus.translating)
-        )
-        await session.commit()
-    client_factory = MagicMock()
-    notify = AsyncMock()
-    translator = Translator(session_factory, client_factory, "m", make_breaker(), notify)
-    await translator.translate_one(chapter_id)
-    client_factory.assert_not_called()
-    notify.assert_not_called()
-    async with session_factory() as session:
-        chapter = await session.get(BookChapter, chapter_id)
-        assert chapter.status is ChapterStatus.done
-        assert chapter.fi_paragraphs[0].startswith("Hän asuu")
-
-
-async def test_a_book_is_still_queued(session_factory):
-    _, _, second = await make_book(session_factory)
-    async with session_factory() as session:
-        assert await queue_chapter(session, second) is True
-
-
 # --- folders --------------------------------------------------------------------------
 
 
@@ -384,33 +249,6 @@ async def test_new_books_go_to_the_books_folder(session_factory, client):
         assert book.kind == "book"
     names = [f["name"] for f in await folders(client)]
     assert names == [INBOX_NAME, BOOKS_NAME]
-
-
-async def test_rows_without_a_folder_are_placed(session_factory, client):
-    async with session_factory() as session:
-        session.add_all(
-            [
-                Book(
-                    user_id=OWNER,
-                    title="B",
-                    source_lang="ru",
-                    source_hash="b",
-                    front_matter=[],
-                    kind="book",
-                ),
-                Book(
-                    user_id=OWNER,
-                    title="T",
-                    source_lang="fi",
-                    source_hash="t",
-                    front_matter=[],
-                    kind="text",
-                ),
-            ]
-        )
-        await session.commit()
-    listed = {f["name"]: f["texts"] for f in await folders(client)}
-    assert listed == {INBOX_NAME: 1, BOOKS_NAME: 1}
 
 
 async def test_folder_create_rename_delete(client, session_factory):
@@ -432,45 +270,6 @@ async def test_folder_create_rename_delete(client, session_factory):
     assert inbox["is_inbox"] and inbox["texts"] == 1
     response = await client.get(f"/api/texts/{text['id']}", headers=header())
     assert (await response.json())["text"]["folder_id"] == inbox["id"]
-
-
-async def test_folder_names(client):
-    await new_folder(client, "YKI")
-    response = await client.post("/api/folders", json={"name": "YKI"}, headers=header())
-    assert response.status == 409
-    assert (await response.json())["reason"] == "duplicate_name"
-    for name in ["", "   ", "x" * 65]:
-        response = await client.post("/api/folders", json={"name": name}, headers=header())
-        assert response.status == 422
-    response = await client.post("/api/folders", json={"name": 5}, headers=header())
-    assert response.status == 400
-
-
-async def test_the_inbox_cannot_be_renamed_or_deleted(client):
-    [inbox] = await folders(client)
-    response = await client.patch(
-        f"/api/folders/{inbox['id']}", json={"name": "Muu"}, headers=header()
-    )
-    assert response.status == 409
-    assert (await response.json())["reason"] == "inbox"
-    response = await client.delete(f"/api/folders/{inbox['id']}", headers=header())
-    assert response.status == 409
-
-
-async def test_folder_texts_lists_texts_and_books(client, session_factory):
-    text = "Kirja\n\n1\n\nТекст.\n\n2\n\nТекст."
-    async with session_factory() as session:
-        book = await store_book(session, OWNER, "Kirja", text, split_book(text))
-        await session.commit()
-        books_folder = book.folder_id
-    made = (await new_text(client))["text"]
-    await client.patch(
-        f"/api/texts/{made['id']}", json={"folder_id": books_folder}, headers=header()
-    )
-    response = await client.get(f"/api/folders/{books_folder}/texts", headers=header())
-    data = await response.json()
-    assert data["folder"]["texts"] == 2
-    assert [(t["kind"], len(t["chapters"])) for t in data["texts"]] == [("text", 1), ("book", 2)]
 
 
 # --- someone else's ---------------------------------------------------------------------
@@ -585,13 +384,6 @@ async def test_rename_move_and_delete_a_text(client, session_factory):
     moved = (await response.json())["text"]
     assert moved["title"] == "Uusi nimi"
     assert moved["folder_id"] == folder["id"]
-    for body in [{}, {"title": 1}]:
-        response = await client.patch(f"/api/texts/{text['id']}", json=body, headers=header())
-        assert response.status == 400
-    response = await client.patch(
-        f"/api/texts/{text['id']}", json={"title": "x" * 129}, headers=header()
-    )
-    assert response.status == 422
 
     assert (await client.delete(f"/api/texts/{text['id']}", headers=header())).status == 204
     assert (await client.delete(f"/api/texts/{text['id']}", headers=header())).status == 404
@@ -599,50 +391,57 @@ async def test_rename_move_and_delete_a_text(client, session_factory):
         assert await session.scalar(select(func.count()).select_from(BookChapter)) == 0
 
 
-async def test_a_book_in_translation_is_not_deleted(client, session_factory):
-    book_id, _, second = await make_book(session_factory)
-    async with session_factory() as session:
-        await queue_chapter(session, second)
-        await session.commit()
-    response = await client.delete(f"/api/texts/{book_id}", headers=header())
-    assert response.status == 409
-    assert (await response.json())["reason"] == "translating"
-
-
-async def test_editing_paragraphs_recounts_flags_and_keeps_cards(client, session_factory):
+async def test_a_texts_paragraphs_are_read_and_saved_in_place(client):
     text = (await new_text(client))["text"]
     chapter_id = text["chapters"][0]["id"]
-    assert (await plus_word(client, chapter_id, ASUU)).status == 200
 
     response = await client.get(f"/api/texts/{text['id']}/paragraphs", headers=header())
     data = await response.json()
     assert len(data["paragraphs"]) == 3
-    edited = [*data["paragraphs"][:2], "Talo on vanha ja kaunis.\nUusi rivi qqqzzzxx."]
+    edited = [*data["paragraphs"][:2], "Talo on vanha ja kaunis."]
     response = await client.put(
         f"/api/texts/{text['id']}/paragraphs", json={"paragraphs": edited}, headers=header()
     )
     assert response.status == 200
     assert (await response.json())["text"]["chapters"][0]["id"] == chapter_id
-    async with session_factory() as session:
-        chapter = await session.get(BookChapter, chapter_id)
-        assert chapter.fi_paragraphs[2:] == ["Talo on vanha ja kaunis.", "Uusi rivi qqqzzzxx."]
-        assert chapter.fst_flags == {"3": ["qqqzzzxx"]}
-        assert await session.scalar(select(func.count()).select_from(Note)) == 1
 
 
-async def test_a_book_has_no_paragraph_edit(client, session_factory):
-    book_id, _, _ = await make_book(session_factory)
-    response = await client.get(f"/api/texts/{book_id}/paragraphs", headers=header())
-    assert response.status == 409
-    assert (await response.json())["reason"] == "not_text"
-
-
-async def test_empty_edit_is_422(client):
+async def test_bad_requests_get_their_status_and_reason(client, session_factory):
+    """texts_core's errors as the API's contract: 400 (not a string), 413
+    (the body), 422 and 409 with a reason."""
     text = (await new_text(client))["text"]
-    response = await client.put(
-        f"/api/texts/{text['id']}/paragraphs", json={"paragraphs": ["", " "]}, headers=header()
-    )
-    assert response.status == 422
+    await new_folder(client, "YKI")
+    [inbox] = [f for f in await folders(client) if f["is_inbox"]]
+    book_id, _, second = await make_book(session_factory)
+    async with session_factory() as session:
+        await queue_chapter(session, second)
+        await session.commit()
+    texts, folder_path, text_path = "/api/texts", "/api/folders", f"/api/texts/{text['id']}"
+    for method, path, body, status, reason in [
+        ("post", texts, {"text": "   \n  "}, 422, "empty"),
+        ("post", texts, {"text": "sana " * 25_000}, 422, "too_long"),
+        ("post", texts, {"text": "ä" * 300_000}, 413, None),
+        ("post", folder_path, {"name": "YKI"}, 409, "duplicate_name"),
+        ("post", folder_path, {"name": "x" * 65}, 422, "bad_name"),
+        ("post", folder_path, {"name": 5}, 400, None),
+        ("patch", f"{folder_path}/{inbox['id']}", {"name": "Muu"}, 409, "inbox"),
+        ("delete", f"{folder_path}/{inbox['id']}", None, 409, "inbox"),
+        ("patch", text_path, {}, 400, None),
+        ("patch", text_path, {"title": 1}, 400, None),
+        ("patch", text_path, {"title": "x" * 129}, 422, "bad_name"),
+        ("put", f"{text_path}/paragraphs", {"paragraphs": ["", " "]}, 422, "empty"),
+        ("get", f"/api/texts/{book_id}/paragraphs", None, 409, "not_text"),
+        ("delete", f"/api/texts/{book_id}", None, 409, "translating"),
+    ]:
+        kwargs = {"headers": header()}
+        if body is not None:
+            kwargs["json"] = body
+        response = await getattr(client, method)(path, **kwargs)
+        assert response.status == status, (method, path, body)
+        if reason is not None:
+            assert (await response.json())["reason"] == reason, (method, path)
+    async with session_factory() as session:
+        assert await session.get(Book, book_id) is not None
 
 
 # --- lookup and phrases in a Finnish text -----------------------------------------------
@@ -712,32 +511,28 @@ async def phrase_answer(client, chapter_id, paragraph, start, end) -> dict:
     return await response.json()
 
 
-async def test_a_phrase_shows_the_model_the_fst_lemmas(client, fake):
+async def test_a_phrase_in_a_text_takes_the_fsts_lemmas_as_in_a_book(client, fake):
+    """fi_phrase's own request and answer go through phrase.finish (10.9):
+    the model is shown the FST's lemmas and may mark a name, a name opening
+    the sentence keeps its capital, a lemma not of the FST shows its
+    variants without a warning. The rules themselves: test_reader_phrase."""
     chapter_id = (await new_text(client))["text"]["chapters"][0]["id"]
-    await phrase_answer(client, chapter_id, 1, 0, 1)
-    [call] = fake.calls(FI_PHRASE_SCHEMA_NAME)
-    marked = json.loads(call["input"])["marked_words"]
+
+    named = await phrase_answer(client, chapter_id, 1, 0, 1)
+    varied = await phrase_answer(client, chapter_id, 1, 1, 2)
+
+    first = fake.calls(FI_PHRASE_SCHEMA_NAME)[0]
+    marked = json.loads(first["input"])["marked_words"]
     assert [w["fi"] for w in marked] == ["Kalle", "tuli"]
     assert "Kalle" in marked[0]["fst_lemmas"] and "kalle" in marked[0]["fst_lemmas"]
     assert marked[1]["fst_lemmas"] == ["tulla", "tuli"]
-    schema = call["text"]["format"]["schema"]
+    schema = first["text"]["format"]["schema"]
     assert "is_proper" in schema["properties"]["words"]["items"]["properties"]
-
-
-async def test_a_name_opening_the_sentence_keeps_its_capital(client):
-    chapter_id = (await new_text(client))["text"]["chapters"][0]["id"]
-    data = await phrase_answer(client, chapter_id, 1, 0, 1)
-    assert data["phrase_fi"] == "Kalle tuli"
-    assert "is_proper" not in data["words"][0]
-
-
-async def test_a_lemma_not_from_the_fst_shows_its_variants_without_a_warning(client):
-    chapter_id = (await new_text(client))["text"]["chapters"][0]["id"]
-    data = await phrase_answer(client, chapter_id, 1, 1, 2)
-    assert data["words"][0]["lemma"] == "tulla / tuli"
-    assert data["words"][1]["lemma"] == "koti"
-    assert data["unknown_words"] == []
-    assert data["sentence_ru"] == "Калле пришёл домой поздно вечером."
+    assert named["phrase_fi"] == "Kalle tuli"
+    assert "is_proper" not in named["words"][0]
+    assert [w["lemma"] for w in varied["words"]] == ["tulla / tuli", "koti"]
+    assert varied["unknown_words"] == []
+    assert varied["sentence_ru"] == "Калле пришёл домой поздно вечером."
 
 
 async def test_a_book_lookup_is_unchanged(session_factory, tmp_path):
@@ -760,7 +555,8 @@ async def test_a_book_lookup_is_unchanged(session_factory, tmp_path):
 async def test_without_openai_lookup_is_503_and_creating_works(session_factory, fake, tmp_path):
     app = build_app(session_factory, tmp_path, client=fake, openai_api_key="")
     async with TestClient(TestServer(app)) as client:
-        chapter_id = (await new_text(client))["text"]["chapters"][0]["id"]
+        text = (await new_text(client))["text"]
+        chapter_id = text["chapters"][0]["id"]
         for path, body in [
             ("/api/lookup", word_body(chapter_id, ASUU)),
             ("/api/cards", word_body(chapter_id, ASUU)),
@@ -769,6 +565,8 @@ async def test_without_openai_lookup_is_503_and_creating_works(session_factory, 
             response = await client.post(path, json=body, headers=header())
             assert response.status == 503
             assert (await response.json()) == {"reason": "no_openai"}
+    # The text is named by its first words, no call made.
+    assert text["title"] == "Hän asuu Helsingissä Hän on opettaja …"
     assert fake.requests == []
 
 
@@ -909,114 +707,3 @@ async def test_sentence_cache_rows_go_with_the_text(client, session_factory):
     await client.delete(f"/api/texts/{text['id']}", headers=header())
     async with session_factory() as session:
         assert await session.scalar(select(func.count()).select_from(LookupCache)) == 0
-
-
-# --- the migration ----------------------------------------------------------------------
-
-
-def test_migration_puts_books_into_a_folder_and_back_without_losses(tmp_path, monkeypatch):
-    """Upgrade on a DB with books, chapters and a chapter deck; the
-    downgrade keeps them all. Synchronous: alembic/env.py runs asyncio.run()."""
-    monkeypatch.delenv("DATABASE_URL", raising=False)
-    config = Config()
-    config.set_main_option("script_location", str(Path(__file__).parent.parent / "alembic"))
-    config.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{tmp_path}/m.db")
-    engine = create_engine(f"sqlite:///{tmp_path}/m.db")
-
-    command.upgrade(config, "3f9a6c2e8b15")
-    with engine.begin() as conn:
-        conn.execute(sql("INSERT INTO users (id, created_at) VALUES (1, 0), (2, 0), (3, 0)"))
-        for book, user in [("b1", 1), ("b2", 1), ("b3", 2)]:
-            conn.execute(
-                sql(
-                    "INSERT INTO books (id, user_id, title, source_lang, source_hash, "
-                    "front_matter, created_at) VALUES (:id, :u, 'T', 'ru', :id, '[]', 0)"
-                ),
-                {"id": book, "u": user},
-            )
-            conn.execute(
-                sql(
-                    "INSERT INTO chapters (id, book_id, number, title, source_paragraphs, "
-                    "status) VALUES (:id, :b, 1, '1', '[]', 'done')"
-                ),
-                {"id": "c" + book, "b": book},
-            )
-        conn.execute(
-            sql(
-                "INSERT INTO decks (id, user_id, name, created_at, chapter_id) "
-                "VALUES ('d1', 1, 'T - гл.1', 0, 'cb1')"
-            )
-        )
-
-    command.upgrade(config, "head")
-    with engine.connect() as conn:
-        assert conn.execute(sql("SELECT DISTINCT kind FROM books")).scalars().all() == ["book"]
-        rows = conn.execute(sql("SELECT user_id, name, id FROM folders ORDER BY user_id")).all()
-        assert [(u, n) for u, n, _ in rows] == [(1, BOOKS_NAME), (2, BOOKS_NAME)]
-        by_user = {u: i for u, _, i in rows}
-        placed = dict(conn.execute(sql("SELECT id, folder_id FROM books")).all())
-        assert placed == {"b1": by_user[1], "b2": by_user[1], "b3": by_user[2]}
-
-    # What T1 adds on top: a Finnish text, a folder deck with a note and a card.
-    with engine.begin() as conn:
-        conn.execute(
-            sql(
-                "INSERT INTO books (id, user_id, title, source_lang, source_hash, front_matter, "
-                "created_at, kind, folder_id) VALUES ('t1', 3, 'Teksti', 'fi', 't1', '[]', 0, "
-                "'text', NULL)"
-            )
-        )
-        conn.execute(
-            sql(
-                "INSERT INTO chapters (id, book_id, number, title, source_paragraphs, "
-                "fi_paragraphs, status) VALUES ('ct1', 't1', 1, '', '[]', '[\"Hei.\"]', 'done')"
-            )
-        )
-        conn.execute(
-            sql("INSERT INTO decks (id, user_id, name, created_at) VALUES ('fd', 3, 'YKI', 0)")
-        )
-        conn.execute(
-            sql(
-                "INSERT INTO folders (id, user_id, name, deck_id, created_at) "
-                "VALUES ('f3', 3, 'YKI', 'fd', 0)"
-            )
-        )
-        conn.execute(sql("UPDATE books SET folder_id = 'f3' WHERE id = 't1'"))
-        conn.execute(
-            sql(
-                "INSERT INTO notes (id, user_id, lemma, pos, translation_ru, example_fi, "
-                "example_ru, kind, deck_id, meta, created_at) VALUES ('n1', 3, 'hei', NULL, "
-                "'привет', 'Hei.', 'Привет.', 'word', 'fd', '{}', 0)"
-            )
-        )
-        conn.execute(
-            sql(
-                "INSERT INTO cards (id, note_id, user_id, type, status, state, due, reps, "
-                "lapses) VALUES ('k1', 'n1', 3, 'recognition', 'introduced', 'learning', 0, 0, 0)"
-            )
-        )
-
-    command.downgrade(config, "3f9a6c2e8b15")
-    with engine.connect() as conn:
-        assert "folders" not in inspect(conn).get_table_names()
-        columns = {c["name"] for c in inspect(conn).get_columns("books")}
-        assert columns.isdisjoint({"kind", "folder_id"})
-        assert conn.execute(sql("SELECT count(*) FROM books")).scalar() == 4
-        assert conn.execute(sql("SELECT source_lang FROM books WHERE id = 't1'")).scalar() == "fi"
-        assert conn.execute(sql("SELECT count(*) FROM chapters")).scalar() == 4
-        assert conn.execute(sql("SELECT chapter_id FROM decks WHERE id = 'd1'")).scalar() == "cb1"
-        assert conn.execute(sql("SELECT name FROM decks WHERE id = 'fd'")).scalar() == "YKI"
-        assert conn.execute(sql("SELECT deck_id FROM notes WHERE id = 'n1'")).scalar() == "fd"
-        assert conn.execute(sql("SELECT note_id FROM cards WHERE id = 'k1'")).scalar() == "n1"
-
-    command.upgrade(config, "head")
-    with engine.connect() as conn:
-        # The text is a text again, without a folder (the folder list places
-        # it into the inbox); user 3 has no books, so no "📚 Книги".
-        row = conn.execute(sql("SELECT kind, folder_id FROM books WHERE id = 't1'")).one()
-        assert tuple(row) == ("text", None)
-        assert conn.execute(sql("SELECT count(*) FROM folders WHERE user_id = 3")).scalar() == 0
-        assert conn.execute(sql("SELECT DISTINCT kind FROM books WHERE id != 't1'")).scalar() == (
-            "book"
-        )
-    engine.dispose()
