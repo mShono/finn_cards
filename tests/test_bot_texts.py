@@ -32,7 +32,12 @@ from sqlalchemy import select
 from kielikaveri.bot import texts as bot_texts
 from kielikaveri.bot.add import AddStates
 from kielikaveri.bot.handlers import MAIN_KEYBOARD, SEND_TEXT_HINT
-from kielikaveri.bot.texts import NO_OPENAI_TEXT, SHORT_ENGLISH_TEXT, TRANSLATE_QUESTION
+from kielikaveri.bot.texts import (
+    NO_OPENAI_TEXT,
+    NOT_IN_DICTIONARY_HINT,
+    SHORT_ENGLISH_TEXT,
+    TRANSLATE_QUESTION,
+)
 from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.folders import BOOKS_NAME, INBOX_NAME
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus, Deck, Folder, Note
@@ -458,12 +463,18 @@ async def test_short_english_gets_a_hint_not_a_breakdown_nor_a_book(routed, sess
     assert await _books(session_factory) == []
 
 
-async def test_a_short_word_the_fst_lacks_is_explained_not_asked_about(routed, session_factory):
-    # A typo: no FST reading, still Finnish (test_lang_detect) - a breakdown.
-    [reply] = await routed.send("kirjastosa")
+@pytest.mark.parametrize("text", ["kirjastosa", "Mä en tiiä"])
+async def test_a_short_message_the_fst_lacks_is_explained_not_asked_about(
+    routed, session_factory, text
+):
+    # A typo or puhekieli: no FST reading, still Finnish (test_lang_detect) -
+    # a breakdown: of a word, or of a phrase with the "not in the dictionary" hint.
+    [reply] = await routed.send(text)
 
     assert reply.text != TRANSLATE_QUESTION
     assert _buttons(reply)[0].text.startswith("➕")
+    if " " in text:
+        assert NOT_IN_DICTIONARY_HINT in reply.text
     assert await _books(session_factory) == []
 
 

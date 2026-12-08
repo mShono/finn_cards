@@ -355,6 +355,22 @@ def test_sentence_ru_is_what_the_model_named_or_the_whole_original(named, expect
     assert _sentence_ru(talossa_target(), named) == expected
 
 
+async def test_a_bad_sentence_number_falls_back_with_a_warning(
+    session_factory, book, tmp_path, caplog
+):
+    """The API side of _sentence_ru's fallback: the whole original is shown,
+    and the log says the model named no usable sentence (without the text)."""
+    _, chapter_id, _ = book
+    fake = lookup_openai({"talossa": {**ANSWERS["talossa"], "source_sentences": [5]}})
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
+        answer = await (await post(client, body(chapter_id))).json()
+
+    assert answer["sentence_ru"] == SOURCE[0]
+    [warning] = [r for r in caplog.records if "reader.lookup_source_fallback" in r.getMessage()]
+    assert warning.levelname == "WARNING"
+    assert SOURCE[0] not in warning.getMessage()
+
+
 def test_cache_key_has_the_model():
     """Another model's answer is another lookup, not a cache hit."""
     target = talossa_target()
