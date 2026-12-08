@@ -2,12 +2,12 @@
 2026-11-20-kirjakaveri-reader, "П6", stage К2) by hand, without the bot, the
 database or Telegram: the real static files, under the real CSP, plus fake
 /api/decks* and /api/notes* answers in the contract's shapes, kept in memory.
-The learning tab is tests/learn_stub.py's (its fake Telegram too). П11: the
+The learning tab is scripts/dev/learn_stub.py's (its fake Telegram too). П11: the
 texts tab (/api/folders*, /api/texts*), a Finnish text and the book's
 chapter "ch-1", with taps on words (/api/lemma, /api/lookup, /api/cards,
 /api/tts) and phrases in both.
 
-    uv run python tests/decks_stub.py [--port 8099] [--llm-delay 1.5]
+    uv run python scripts/dev/decks_stub.py [--port 8099] [--llm-delay 1.5]
                                       [--llm-mode ok] [--delete-delay 0.4]
 
 then open http://localhost:8099/?screen=texts (or ?screen=decks,
@@ -85,8 +85,8 @@ Phrases (П9, П10), in "📄 Тексты" -> "📚 Книги" -> "Покая�
 - The learning tab has phrase cards (🇫🇮 and 🇷🇺) with the phrase marked;
   their backs show "Разбор" and the note (П10).
 
-Also used by tests/test_reader_static_decks.py, which keeps it in step with
-the contract.
+No tests run it: when the contract changes, change the stub by hand
+(the real server's contract is checked by tests/test_reader_*.py).
 """
 
 import argparse
