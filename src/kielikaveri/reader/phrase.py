@@ -21,16 +21,22 @@ first whether the words are a set expression (is_idiom), then gives:
 - suggestion: a better contiguous piece of the same sentence to learn
   (2-5 words), numbered by the sentence's own words as the model was shown
   them; the server maps them to paragraph indices and drops anything out of
-  the sentence, too short or long, or equal to the selection;
+  the sentence, too short or long, equal to the selection or not holding
+  all of it;
 - which of the original's numbered sentences the Finnish one renders.
+
+The model is shown each marked word's FST lemmas (fst_lemmas) and picks
+the lemma from them, and says which words are names (is_proper: a name
+keeps its sentence-initial capital).
 
 Nothing invented reaches the user (finish): a lemma of the breakdown is
 always the FST's or the word itself - the model's lemma is kept only when
 the FST gives it for that word, a participle is brought to its verb
-(juokseva -> juosta) when the FST has the participle reading, and a word
-the FST does not resolve goes to `unknown_words` (⚠️ in the popup), as does
-any word of an idiom's dictionary form the FST does not know. The answer
-is kept even then - a name or a rare word can be real.
+(juokseva -> juosta) when the FST has the participle reading, and any
+other answer shows the FST's lemmas joined by " / ". Only a word the FST
+has no reading for goes to `unknown_words` (⚠️ in the popup), as does any
+word of an idiom's dictionary form the FST does not know. The answer is
+kept even then - a name or a rare word can be real.
 
 Results are cached in lookup_cache (phrase_key: model, schema version, the
 phrase, its marked sentence, the original paragraph) as the model answered
@@ -182,14 +188,21 @@ PHRASE_SCHEMA_NAME = "reader_phrase"
 _WORD_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["surface", "lemma", "form_ru", "translation_ru"],
+    "required": ["surface", "lemma", "form_ru", "translation_ru", "is_proper"],
     "properties": {
         "surface": {"type": "string"},
         "lemma": {"type": "string"},
         "form_ru": {"type": "string"},
         "translation_ru": {"type": "string"},
+        # A name, a surname, a place (10.9): keeps a sentence-initial
+        # capital. The FST cannot tell "Kalle tuli" from "Vanha mies": both
+        # have a common lowercase reading beside a +Prop one.
+        "is_proper": {"type": "boolean"},
     },
 }
+# What the breakdown shows and a card keeps (meta.words); is_proper is the
+# server's own business.
+_SHOWN_WORD_FIELDS = ("surface", "lemma", "form_ru", "translation_ru")
 _SUGGESTION_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -229,8 +242,9 @@ PHRASE_INSTRUCTIONS = f"""\
 русской книги. Тебе присылают финское предложение, в котором несколько слов \
 подряд отмечены скобками {MARK_OPEN} {MARK_CLOSE}, само отмеченное сочетание, \
 все слова предложения с номерами n (с нуля), номера первого и последнего \
-отмеченного слова и пронумерованные предложения русского оригинала того же \
-абзаца. Ответь по схеме:
+отмеченного слова, отмеченные слова с вариантами их словарной формы из \
+морфологического словаря (marked_words, fst_lemmas) и пронумерованные \
+предложения русского оригинала того же абзаца. Ответь по схеме:
 - is_idiom: реши первым делом. true - устойчивое выражение: глагол с \
 управлением (pitää huolta jostakin), фразеологизм, связка, которую учат \
 целиком (joka tapauksessa, lähteä liikkeelle). false - свободное сочетание, \
@@ -260,9 +274,13 @@ nojaten» -> «nojata johonkin». Слова, без которых выраже
 после kiihottua -> «от мелькающих картинок»), а не в начальной форме. По \
 возможности возьми слова русского оригинала.
 - words: по одному элементу на каждое отмеченное слово, по порядку. surface \
-- слово ровно как в тексте. lemma - его словарная форма; у причастия - \
+- слово ровно как в тексте. lemma - его словарная форма: выбирай её только \
+из fst_lemmas этого слова; если список пуст - напиши свою. У причастия - \
 глагол в первом инфинитиве (vilahtelevista -> vilahdella, kiihottuneen -> \
-kiihottua). form_ru - разбор формы по-русски, коротко: «причастие наст. вр. \
+kiihottua). is_proper - true, если слово здесь имя собственное (имя, \
+фамилия, название места или организации), иначе false: в «Kalle tuli» \
+Kalle - true, в «Vanha mies» vanha - false. form_ru - разбор формы \
+по-русски, коротко: «причастие наст. вр. \
 от vilahdella, мн. ч., элатив», «инессив ед. ч., притяж. суффикс 3 л.», \
 «генитив ед. ч.». translation_ru - перевод слова в этом предложении.
 - note_ru: одно короткое предложение о том, что управляет формой \
@@ -283,7 +301,7 @@ start и end - номера n его первого и последнего сл
 """
 
 # Bumped when what the cache keeps changes without the prompt changing.
-_RESULT_VERSION = "phrase-2"
+_RESULT_VERSION = "phrase-3"
 
 
 def _fingerprint() -> str:
@@ -331,7 +349,8 @@ def _model_words(value: object) -> list[dict]:
     out (finish() fills the gap from the FST)."""
     items = value if isinstance(value, list) else []
     return [
-        {key: _clean(item.get(key)) for key in _WORD_SCHEMA["required"]}
+        {key: _clean(item.get(key)) for key in _SHOWN_WORD_FIELDS}
+        | {"is_proper": item.get("is_proper") is True}
         for item in items
         if isinstance(item, dict)
     ]
@@ -356,6 +375,7 @@ async def _ask_model(
     model: str,
     target: PhraseTarget,
     usage: Usage,
+    fst_lemmas: list[list[str]],
 ) -> dict:
     breaker.check(datetime.now(UTC))
     payload = {
@@ -366,6 +386,12 @@ async def _ask_model(
             "start": target.start - target.sentence_first,
             "end": target.end - target.sentence_first,
         },
+        # 10.9: the lemma is picked from the FST's, so a word the FST knows
+        # is never left without one for an invented lemma.
+        "marked_words": [
+            {"fi": word, "fst_lemmas": lemmas}
+            for word, lemmas in zip(target.words, fst_lemmas, strict=True)
+        ],
         "original_sentences": [
             {"n": number, "ru": sentence} for number, sentence in enumerate(target.source_sentences)
         ],
@@ -486,25 +512,30 @@ def _readings(surface: str) -> _Readings:
     return _Readings(lemmas, verbs, shadowed)
 
 
+def marked_lemmas(target: PhraseTarget) -> list[list[str]]:
+    """fst_lemmas of each marked word, as the model is shown them (10.9):
+    every lemma _word_lemma() would accept - the word's own and its
+    lowercase's ("Kalle" gives kalle and Kalle). Calls the FST."""
+    return [_readings(word).lemmas for word in target.words]
+
+
 def _word_lemma(surface: str, model_lemma: str | None) -> tuple[str, bool]:
     """(lemma, flagged) for one marked word: the FST's lemma or the word
     itself, never a string only the model made up. `model_lemma` None - the
     model gave no entry for the word. flagged - the word goes to
-    unknown_words."""
+    unknown_words: only a word the FST has no reading for (10.9)."""
     found = _readings(surface)
     if not found.lemmas:
         # A name or a rare word: shown as it is. "Moskova-joella" - the FST
         # knows the parts - is not flagged (fst_check.unknown_words' rule).
         return surface, bool(unknown_words(surface))
-    preferred = found.preferred
     if model_lemma is not None and model_lemma in found.lemmas:
         if model_lemma in found.shadowed and len(found.participle_verbs) == 1:
             return found.participle_verbs[0], False
         return model_lemma, False
-    if len(preferred) == 1:
-        return preferred[0], False
-    # Several lemmas and the model named none of them: no guess.
-    return "", model_lemma is not None
+    # The model named none of them: no guess - every FST lemma, "kuvi /
+    # kuva", and the word is known, so no ⚠️.
+    return " / ".join(found.preferred), False
 
 
 def _match_words(target: PhraseTarget, model_words: list[dict]) -> list[dict | None]:
@@ -540,13 +571,21 @@ def _match_words(target: PhraseTarget, model_words: list[dict]) -> list[dict | N
     return [model_words[j] if j is not None else None for j in choice]
 
 
-def _free_phrase(target: PhraseTarget) -> str:
+def _free_phrase(target: PhraseTarget, first_is_proper: bool) -> str:
     """A free combination as the chapter spells it. Its first word, when it
-    opens the sentence with a capital, is lowercased - if the FST knows the
-    lowercase word (a name it knows only capitalized stays)."""
+    opens the sentence with a capital, is lowercased - unless it is a name
+    (10.9): the model marked it is_proper, or the FST knows it only
+    capitalized (Helsinki, Liisa). A +Prop reading alone proves nothing:
+    "Vanha" and "Mies" have one too (surnames), as "Kalle" has a lowercase
+    one - the model tells them apart."""
     text = target.surface
     first = target.words[0] if target.words else ""
-    if target.start == target.sentence_first and first[:1].isupper() and text.startswith(first):
+    if (
+        target.start == target.sentence_first
+        and first[:1].isupper()
+        and text.startswith(first)
+        and not first_is_proper
+    ):
         lowered = first.lower()
         if lemmatize(lowered):
             return lowered + text[len(first) :]
@@ -569,6 +608,9 @@ def _suggestion(target: PhraseTarget, raw: object) -> dict | None:
     first, last = target.sentence_first + start, target.sentence_first + end
     if (first, last) == (target.start, target.end):
         return None
+    # 10.9: the selection widened, never another piece of the sentence.
+    if not (first <= target.start and last >= target.end):
+        return None
     a = word_span(target.sentence, start)
     b = word_span(target.sentence, end)
     if a is None or b is None:
@@ -586,10 +628,12 @@ def finish(target: PhraseTarget, result: dict) -> dict:
     and unknown_words by the chapter's text and the FST. Calls the FST:
     run it off the event loop."""
     is_idiom = result["is_idiom"]
-    phrase_fi = result["phrase_fi"] if is_idiom else _free_phrase(target)
+    entries = _match_words(target, result["words"])
+    first_is_proper = bool(entries and entries[0] is not None and entries[0].get("is_proper"))
+    phrase_fi = result["phrase_fi"] if is_idiom else _free_phrase(target, first_is_proper)
     flagged: list[str] = []
     words = []
-    for surface, entry in zip(target.words, _match_words(target, result["words"]), strict=True):
+    for surface, entry in zip(target.words, entries, strict=True):
         lemma, unknown = _word_lemma(surface, entry["lemma"] if entry is not None else None)
         if unknown:
             flagged.append(surface)
@@ -625,8 +669,9 @@ async def _explain(
     usage: Usage,
     warmup: Warmup | None,
 ) -> dict:
+    fst_lemmas = await asyncio.to_thread(marked_lemmas, target)
     try:
-        answer = await _ask_model(client, breaker, model, target, usage)
+        answer = await _ask_model(client, breaker, model, target, usage, fst_lemmas)
     except CircuitOpenError:
         raise  # refused before any call went out
     except BaseException:
@@ -704,7 +749,8 @@ async def phrase(
         shown["is_idiom"],
         len(shown["unknown_words"]),
         sum(1 for w in shown["words"] if w["form_ru"] or w["translation_ru"]),
-        sum(1 for w in shown["words"] if not w["lemma"]),
+        # The model's lemma was not the FST's: the FST's variants shown.
+        sum(1 for w in shown["words"] if not w["lemma"] or " / " in w["lemma"]),
         "yes" if shown["note_ru"] else "no",
         "yes" if shown["suggestion"] is not None else "no",
         (time.monotonic() - started) * 1000,

@@ -48,9 +48,11 @@ from kielikaveri.reader import phrase as phrase_module
 from kielikaveri.reader.app import LOOKUP_CLIENT, TTS_CLIENT, make_app
 from kielikaveri.reader.lookup import MARK_CLOSE, MARK_OPEN
 from kielikaveri.reader.phrase import (
+    PHRASE_INSTRUCTIONS,
     PHRASE_SCHEMA,
     PHRASE_SCHEMA_NAME,
     finish,
+    marked_lemmas,
     phrase_key,
     resolve_phrase,
 )
@@ -61,13 +63,15 @@ from kielikaveri.srs.graduation import ensure_card_types, sync_user_card_types
 # FI[1]: "Kukaan ei nähnyt häntä." - Kukaan0 ei1 nähnyt2 häntä3
 
 
-def word(surface, lemma, form_ru="", translation_ru=""):
-    return {
+def word(surface, lemma, form_ru="", translation_ru="", is_proper=None):
+    """A breakdown entry; with is_proper, the model's (v3) entry."""
+    entry = {
         "surface": surface,
         "lemma": lemma,
         "form_ru": form_ru,
         "translation_ru": translation_ru,
     }
+    return entry if is_proper is None else entry | {"is_proper": is_proper}
 
 
 def answer(**fields) -> dict:
@@ -273,6 +277,11 @@ async def test_the_model_gets_the_marked_range_and_the_numbered_original(client,
             {"n": 4, "fi": "sanoi"},
         ],
         "marked": {"start": 1, "end": 2},
+        # 10.9: the FST's lemmas of each marked word, to pick from.
+        "marked_words": [
+            {"fi": "oon", "fst_lemmas": ["olla"]},
+            {"fi": "talossa", "fst_lemmas": ["talo"]},
+        ],
         "original_sentences": [
             {"n": 0, "ru": "— Я в доме, — сказал он."},
             {"n": 1, "ru": "Павловка далеко."},
@@ -285,7 +294,16 @@ def test_the_schema_is_strict_and_asks_is_idiom_first():
     assert set(PHRASE_SCHEMA["required"]) == set(PHRASE_SCHEMA["properties"])
     assert PHRASE_SCHEMA["additionalProperties"] is False
     word_schema = PHRASE_SCHEMA["properties"]["words"]["items"]
-    assert word_schema["required"] == ["surface", "lemma", "form_ru", "translation_ru"]
+    assert word_schema["required"] == [
+        "surface",
+        "lemma",
+        "form_ru",
+        "translation_ru",
+        "is_proper",
+    ]
+    assert word_schema["properties"]["is_proper"] == {"type": "boolean"}
+    assert "fst_lemmas" in PHRASE_INSTRUCTIONS
+    assert "is_proper" in PHRASE_INSTRUCTIONS
     suggestion = PHRASE_SCHEMA["properties"]["suggestion"]["anyOf"]
     assert {"type": "null"} in suggestion
     (obj,) = [s for s in suggestion if s.get("type") == "object"]
@@ -408,7 +426,8 @@ async def test_second_request_comes_from_the_cache(client, book, fake, session_f
     assert rows[0].chapter_id == chapter_id
     # The model's answer as it came, cleaned; finish() runs on each request.
     assert rows[0].result["phrase_fi"] == "olla talossa"
-    assert rows[0].result["words"] == OON_TALOSSA_WORDS
+    # is_proper is kept (False when the model left it out), never shown.
+    assert rows[0].result["words"] == [w | {"is_proper": False} for w in OON_TALOSSA_WORDS]
     assert rows[0].result["suggestion"] == {"start": 0, "end": 2, "phrase_ru": "я в доме"}
 
 
@@ -695,8 +714,9 @@ def test_a_word_the_fst_does_not_know_keeps_its_surface_as_lemma():
     assert shown["unknown_words"] == ["Pavlivka"]
 
 
-def test_an_ambiguous_word_with_an_invented_lemma_gets_none():
-    # kuvista: kuvi+N+Sg+Ela and kuva+N+Pl+Ela - "kuvat" is neither.
+def test_a_lemma_not_of_the_fst_shows_the_fsts_variants_without_a_warning():
+    # kuvista: kuvi+N+Sg+Ela and kuva+N+Pl+Ela - "kuvat" is neither. The
+    # FST knows the word, so no ⚠️ (10.9).
     target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 6, 7)
     shown = finish(
         target,
@@ -705,8 +725,91 @@ def test_an_ambiguous_word_with_an_invented_lemma_gets_none():
             words=[word("vilahtelevista", "vilahdella"), word("kuvista", "kuvat")],
         ),
     )
-    assert [w["lemma"] for w in shown["words"]] == ["vilahdella", ""]
-    assert shown["unknown_words"] == ["kuvista"]
+    assert [w["lemma"] for w in shown["words"]] == ["vilahdella", "kuvi / kuva"]
+    assert shown["unknown_words"] == []
+
+
+def test_the_warning_is_only_for_a_word_the_fst_does_not_know():
+    # kiihottumustaan: no reading at all - the one word flagged, whatever
+    # the model's lemma; kasautunutta, with an invented lemma, is not.
+    text = "Hän purki kasautunutta kiihottumustaan."
+    target = target_of(text, "Он снимал накопившееся возбуждение.", 2, 3)
+    shown = finish(
+        target,
+        cached(
+            translation_ru="x",
+            words=[word("kasautunutta", "kasautuma"), word("kiihottumustaan", "kiihottumus")],
+        ),
+    )
+    assert [w["lemma"] for w in shown["words"]] == ["kasautua", "kiihottumustaan"]
+    assert shown["unknown_words"] == ["kiihottumustaan"]
+
+
+def test_the_model_is_shown_the_fsts_lemmas_of_each_marked_word():
+    target = target_of("Kalle tuli kotiin. Kuvista puhuttiin.", "Текст.", 0, 1)
+    assert marked_lemmas(target) == [["kalle", "Ka", "Kalli", "Kalle"], ["tulla", "tuli"]]
+    target = target_of("Pavlivka on kaukana.", "Текст.", 0, 1)
+    assert marked_lemmas(target) == [[], ["olla"]]
+
+
+@pytest.mark.parametrize(
+    ("text", "is_proper", "phrase_fi"),
+    [
+        # 10.9: a name the model marked keeps its capital - the FST alone
+        # would lowercase it (kalle+N).
+        ("Kalle tuli kotiin.", True, "Kalle tuli"),
+        ("Turku on kaunis.", True, "Turku on"),
+        # "Vanha" is a surname to the FST (+Prop) too: the model decides.
+        ("Vanha mies istui.", False, "vanha mies"),
+        ("Kalle tuli kotiin.", False, "kalle tuli"),
+    ],
+)
+def test_a_name_at_the_sentence_start_keeps_its_capital(text, is_proper, phrase_fi):
+    target = target_of(text, "Текст.", 0, 1)
+    first, second = target.words
+    model_words = [word(first, "x", is_proper=is_proper), word(second, "y", is_proper=False)]
+    shown = finish(target, cached(translation_ru="x", words=model_words))
+    assert shown["phrase_fi"] == phrase_fi
+    # is_proper stays the server's: the breakdown shows the four fields.
+    assert all(set(w) == {"surface", "lemma", "form_ru", "translation_ru"} for w in shown["words"])
+
+
+async def test_is_proper_from_the_model_reaches_the_answer(
+    session_factory, book, tmp_path, debug_logs
+):
+    _, chapter_id, _ = book
+    async with session_factory() as session:
+        chapter = await session.get(BookChapter, chapter_id)
+        chapter.fi_paragraphs = [*chapter.fi_paragraphs, "Kalle tuli kotiin."]
+        chapter.source_paragraphs = [*chapter.source_paragraphs, "Калле пришёл домой."]
+        await session.commit()
+    answers = {
+        "Kalle tuli": answer(
+            translation_ru="Калле пришёл",
+            words=[
+                word("Kalle", "Kalle", "имя, номинатив", "Калле", is_proper=True),
+                word("tuli", "tulla", "прош. вр., 3 л. ед. ч.", "пришёл", is_proper=False),
+            ],
+        )
+    }
+    fake = FakeOpenAI(answers=answers)
+    async with TestClient(TestServer(build_app(session_factory, fake, tmp_path))) as client:
+        r = await post(
+            client, "/api/phrase", address(chapter_id, {"paragraph": 3, "start": 0, "end": 1})
+        )
+        assert r.status == 200
+        body = await r.json()
+    assert body["phrase_fi"] == "Kalle tuli"
+    assert [w["lemma"] for w in body["words"]] == ["Kalle", "tulla"]
+    assert body["unknown_words"] == []
+    sent = json.loads(fake.requests[0]["input"])
+    assert sent["marked_words"] == [
+        {"fi": "Kalle", "fst_lemmas": ["kalle", "Ka", "Kalli", "Kalle"]},
+        {"fi": "tuli", "fst_lemmas": ["tulla", "tuli"]},
+    ]
+    # Neither the words nor the FST's lemmas reach the logs.
+    for piece in ("Kalle", "kalle", "Kalli", "tulla", "Калле", "kotiin"):
+        assert piece not in debug_logs.text, piece
 
 
 def test_the_breakdown_follows_the_chapter_not_the_model():
@@ -770,23 +873,39 @@ def test_equal_lengths_fall_back_to_the_position():
 def test_a_breakdown_the_model_skipped_comes_from_the_fst():
     target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 5, 7)
     shown = finish(target, cached(translation_ru="x", words=[]))
-    # kuvista has two lemmas: none is guessed, and nothing is flagged.
-    assert [w["lemma"] for w in shown["words"]] == ["pää", "vilahdella", ""]
+    # kuvista has two lemmas: none is guessed, both shown, nothing flagged.
+    assert [w["lemma"] for w in shown["words"]] == ["pää", "vilahdella", "kuvi / kuva"]
     assert all(w["form_ru"] == w["translation_ru"] == "" for w in shown["words"])
     assert shown["unknown_words"] == []
 
 
 def test_a_suggestion_maps_sentence_numbers_to_the_paragraph():
-    # The second sentence: its words 0..1 are the paragraph's 4..5.
+    # The second sentence: its words 0..2 are the paragraph's 4..6.
     target = target_of(PARTICIPLES, PARTICIPLES_RU, 5, 6)
-    suggestion = {"start": 0, "end": 1, "phrase_ru": "бегущий мальчик"}
+    suggestion = {"start": 0, "end": 2, "phrase_ru": "бегущий мальчик кричал"}
     shown = finish(target, cached(translation_ru="x", suggestion=suggestion))
     assert shown["suggestion"] == {
         "start": 4,
-        "end": 5,
-        "surface": "Juokseva poika",
-        "phrase_ru": "бегущий мальчик",
+        "end": 6,
+        "surface": "Juokseva poika huusi",
+        "phrase_ru": "бегущий мальчик кричал",
     }
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        (0, 1),  # Juokseva poika: none of the selection
+        (0, 3),  # up to istuvalle: naiselle left out
+        (4, 6),  # naiselle, ja, nukkuvat: istuvalle left out
+    ],
+)
+def test_a_suggestion_without_the_whole_selection_is_dropped(start, end):
+    # The selection: istuvalle naiselle, the sentence's 3..4 (10.9).
+    target = target_of(PARTICIPLES, PARTICIPLES_RU, 7, 8)
+    suggestion = {"start": start, "end": end, "phrase_ru": "x"}
+    shown = finish(target, cached(translation_ru="x", suggestion=suggestion))
+    assert shown["suggestion"] is None
 
 
 def test_a_wider_suggestion_in_the_first_sentence():
@@ -860,21 +979,21 @@ async def test_five_words_are_fine_and_six_are_400(session_factory, book, tmp_pa
 def test_a_new_schema_version_is_a_new_cache_key(monkeypatch):
     target = target_of(VILAHTELEVISTA, VILAHTELEVISTA_RU, 6, 7)
     now = phrase_key("m", target)
-    monkeypatch.setattr(phrase_module, "_RESULT_VERSION", "phrase-1")
+    monkeypatch.setattr(phrase_module, "_RESULT_VERSION", "phrase-2")
     monkeypatch.setattr(phrase_module, "_FINGERPRINT", phrase_module._fingerprint())
     assert phrase_key("m", target) != now
     monkeypatch.undo()
-    assert phrase_module._RESULT_VERSION == "phrase-2"
+    assert phrase_module._RESULT_VERSION == "phrase-3"
     assert phrase_key("m", target) == now
 
 
-async def test_a_v1_cache_row_is_not_used(client, book, fake, session_factory, monkeypatch):
+async def test_a_v2_cache_row_is_not_used(client, book, fake, session_factory, monkeypatch):
     _, chapter_id, _ = book
     async with session_factory() as session:
         chapter = await session.get(BookChapter, chapter_id)
         target = resolve_phrase(chapter, 0, 1, 2)
     with monkeypatch.context() as m:
-        m.setattr(phrase_module, "_RESULT_VERSION", "phrase-1")
+        m.setattr(phrase_module, "_RESULT_VERSION", "phrase-2")
         m.setattr(phrase_module, "_FINGERPRINT", phrase_module._fingerprint())
         old_key = phrase_key("gpt-5.6-terra", target)
     async with session_factory() as session:
