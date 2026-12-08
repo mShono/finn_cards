@@ -14,6 +14,7 @@ from kielikaveri.bot.add import router as add_router
 from kielikaveri.bot.books import router as books_router
 from kielikaveri.bot.books import send_chapter_event
 from kielikaveri.bot.handlers import APP_BUTTON_TEXT, MAIN_KEYBOARD, OLD_MENU_TEXTS, router
+from kielikaveri.bot.instructions import router as instructions_router
 from kielikaveri.bot.middleware import (
     InputEscapeMiddleware,
     RequestLoggingMiddleware,
@@ -112,8 +113,10 @@ def build_dispatcher(whitelist: set[int]) -> Dispatcher:
     # (П6/К4); their old buttons are answered by the core router.
     dp.include_router(router)
     dp.include_router(books_router)
-    # Every plain text outside add.py's input states: Finnish, English, and
-    # Russian handed on to add.py's chat_message (П11, Т2).
+    # Russian (any Cyrillic) is an instruction (П11, Т4), before the texts
+    # router takes every other plain text: Finnish and English (Т2). Both
+    # outside add.py's input states.
+    dp.include_router(instructions_router)
     dp.include_router(texts_router)
     # add_router last - chat_message's plain-text catch-all would otherwise
     # shadow every other router's text/state-based message handlers

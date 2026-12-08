@@ -8,7 +8,8 @@ chapter comes back with a retry button.
 
 A .txt in Finnish is not a book (П11, Т2): it becomes a text in
 "📥 Входящие" (bot/texts.save_text), untranslated, with no size floor.
-The language is lang_detect.file_lang's.
+The language is lang_detect.file_lang's. A Russian caption is an
+instruction about the file (bot/instructions.py, П11 Т4).
 
 The book's text never goes to the log - ids, counts and the hash only.
 """
@@ -25,6 +26,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from kielikaveri.bot.instructions import handle_instruction
 from kielikaveri.bot.texts import save_text
 from kielikaveri.config import Settings
 from kielikaveri.db.books import (
@@ -36,7 +38,7 @@ from kielikaveri.db.books import (
     text_hash,
 )
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus
-from kielikaveri.lang_detect import FINNISH, file_lang
+from kielikaveri.lang_detect import FINNISH, file_lang, has_cyrillic
 from kielikaveri.llm.breaker import CallBreaker
 from kielikaveri.translate.chapters import (
     MAX_CHAPTERS,
@@ -183,34 +185,50 @@ async def book_upload(
     if raw_state in input_states:
         await message.answer(BUSY_TEXT)
         return
+    stored = await _store_upload(message, bot, session_factory, settings, breaker)
+    # A Russian caption is an instruction about this file ("положи в папку
+    # YKI"); a refused file has nothing for it to act on.
+    caption = (message.caption or "").strip()
+    if stored is not None and has_cyrillic(caption):
+        await handle_instruction(message, session_factory, settings, breaker, caption, stored)
+
+
+async def _store_upload(
+    message: Message,
+    bot: Bot,
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    breaker: CallBreaker,
+) -> str | None:
+    """The .txt stored as a text or a book and answered: its id (the one
+    already stored for a duplicate), None if refused."""
     document = message.document
     if document.file_size and document.file_size > settings.max_book_bytes:
         await message.answer(
             f"Файл слишком большой: больше {settings.max_book_bytes // 1_000_000} МБ."
         )
-        return
+        return None
 
     downloaded = await bot.download(document)
     try:
         parsed = await asyncio.to_thread(_parse, downloaded.read())
     except UndecodableError:
         await message.answer(UNDECODABLE_TEXT)
-        return
+        return None
     if parsed.book is None:
         logger.info("event=book.finnish_text chars=%d", len(parsed.text))
-        await save_text(message, session_factory, settings, breaker, parsed.text)
-        return
+        return await save_text(message, session_factory, settings, breaker, parsed.text)
     book = parsed.book
     chars = sum(c.chars for c in book.chapters)
     if chars < MIN_BOOK_CHARS:
         await message.answer(TOO_SHORT_TEXT)
-        return
+        return None
     if len(book.chapters) > MAX_CHAPTERS:
         logger.info("event=book.too_many_chapters chapters=%d chars=%d", len(book.chapters), chars)
         # Fallback chunks are the only chapters without a heading.
         refusal = TOO_MANY_CHAPTERS_TEXT if book.chapters[0].title else TOO_LONG_TEXT
         await message.answer(refusal.format(count=len(book.chapters), limit=MAX_CHAPTERS))
-        return
+        return None
 
     user_id = message.from_user.id
     source_hash = parsed.source_hash
@@ -218,7 +236,7 @@ async def book_upload(
         existing = await find_book(session, user_id, source_hash)
         if existing is not None:
             await _answer_duplicate(message, session, existing)
-            return
+            return existing.id
         try:
             row = await store_book(
                 session,
@@ -240,7 +258,7 @@ async def book_upload(
                 raise
             logger.info("event=book.duplicate_race book_id=%s", existing.id)
             await _answer_duplicate(message, session, existing)
-            return
+            return existing.id
 
     logger.info(
         "event=book.stored book_id=%s chapters=%d chars=%d lang=%s hash=%s",
@@ -257,6 +275,7 @@ async def book_upload(
         "это несколько минут, следующие главы - по мере чтения.",
         reply_markup=_confirm_keyboard(row.id),
     )
+    return row.id
 
 
 async def _answer_duplicate(message: Message, session: AsyncSession, existing: Book) -> None:

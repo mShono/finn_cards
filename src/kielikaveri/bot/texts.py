@@ -13,8 +13,8 @@ The language is told without a model (lang_detect.message_lang):
 - anything else in Latin letters ("en"): "Перевести как текст?" - yes
   stores it as a book (source_lang "en", "📚 Книги", as a .txt in English
   is) and queues its chapter for the translator;
-- Russian: still bot/add.py's chat_message until Т4 brings instructions
-  (the plan's transition period). It never becomes a text.
+- Russian: an instruction (bot/instructions.py, whose router stands
+  before this one). It never becomes a text.
 
 A breakdown's ➕ buttons and the English text waiting for its answer are
 kept in this process's memory (PendingStore), not in FSM data: a tap on
@@ -43,7 +43,6 @@ from datetime import UTC, datetime
 import openai
 from aiogram import F, Router
 from aiogram.filters import StateFilter
-from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from openai import AsyncOpenAI
 from sqlalchemy import func, select
@@ -52,7 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from finn_cards.morphology import pos_set_for_lemma
 from kielikaveri import texts_core
-from kielikaveri.bot.add import AddStates, chat_message
+from kielikaveri.bot.add import AddStates
 from kielikaveri.bot.handlers import SEND_TEXT_HINT, _web_app_markup, with_query_param
 from kielikaveri.cards_save import SaveStatus, Usage
 from kielikaveri.config import Settings
@@ -61,7 +60,7 @@ from kielikaveri.db.folders import BOOKS_NAME, INBOX_NAME
 from kielikaveri.db.models import BOOK_KIND, BookChapter, Folder, NoteKind
 from kielikaveri.ingest import SURFACE_FIELD, resolve_note_lemma
 from kielikaveri.instructions import save_in_common
-from kielikaveri.lang_detect import FINNISH, OTHER, RUSSIAN, SHORT_WORDS, message_lang
+from kielikaveri.lang_detect import FINNISH, OTHER, SHORT_WORDS, message_lang
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
 from kielikaveri.llm.client import make_client
 from kielikaveri.reader import fi_lookup, fi_phrase
@@ -163,13 +162,13 @@ PENDING = PendingStore()
 # --- the message -----------------------------------------------------------------------
 
 
-# Registered after the core and books routers, before add.py's: every menu
-# text and command is matched above. Not while add.py waits for an answer
-# (a deck's name, a reply to its clarifying question): that goes to it.
+# Registered after the core, books and instructions routers, before add.py's:
+# every menu text, command and Russian message is matched above. Not while
+# add.py waits for an answer (a deck's name, a reply to its clarifying
+# question): that goes to it.
 @router.message(F.text & ~F.text.startswith("/"), StateFilter(None, AddStates.choosing_deck))
 async def text_message(
     message: Message,
-    state: FSMContext,
     session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
     breaker: CallBreaker,
@@ -180,11 +179,6 @@ async def text_message(
     lang = await asyncio.to_thread(message_lang, text)
     count = len(words(text))
     logger.info("event=texts.message lang=%s words=%d", lang, count)
-    if lang == RUSSIAN:
-        # The transition period (П11): Russian is an instruction, and until
-        # Т4 the old conversational /add answers it.
-        await chat_message(message, state, session_factory, settings, breaker)
-        return
     if lang is None:
         await message.answer(NO_WORDS_TEXT)
         return
@@ -215,9 +209,10 @@ async def save_text(
     settings: Settings,
     breaker: CallBreaker,
     text: str,
-) -> None:
+) -> str | None:
     """`text` stored as a Finnish text in "📥 Входящие" and the answer with
-    its button. Shared with a .txt in Finnish (bot/books.py)."""
+    its button: the text's id (None if refused). Shared with a .txt in
+    Finnish (bot/books.py)."""
     maker = None
     if settings.openai_api_key:
         client = make_client(settings.openai_api_key, settings.openai_timeout_seconds)
@@ -235,11 +230,12 @@ async def save_text(
             )
         else:
             await message.answer(EMPTY_TEXT)
-        return
+        return None
     finally:
         _book_text_in_flight.reset(flag)
     reply = (DUPLICATE_TEXT if duplicate else SAVED_TEXT).format(title=body["title"])
     await message.answer(reply, reply_markup=_open_text_markup(settings, body["id"]))
+    return body["id"]
 
 
 # --- a Finnish word or phrase ----------------------------------------------------------
@@ -257,6 +253,9 @@ class _Plus:
     # A phrase word's lemma as the breakdown shows it (phrase.finish, the
     # FST's): the card keeps it, whatever the tap's lookup answers.
     lemma: str | None = None
+    # The card's context when it is not the breakdown's text (an
+    # instruction's ➕: the variant or the corrected text).
+    context: str | None = None
 
 
 @dataclass(frozen=True)
@@ -528,7 +527,14 @@ async def add_from_chat(
             candidate = _word_candidate(word, breakdown.text)
             in_dictionary = word["in_dictionary"]
         outcome, deck = await save_in_common(
-            session_factory, client, breaker, model, user_id, candidate, breakdown.text, plus.origin
+            session_factory,
+            client,
+            breaker,
+            model,
+            user_id,
+            candidate,
+            plus.context or breakdown.text,
+            plus.origin,
         )
         status = outcome.status.value
     except CircuitOpenError:
