@@ -31,8 +31,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from openai import AsyncOpenAI
 from sqlalchemy import delete, func, literal_column, select, update
@@ -609,20 +610,65 @@ async def _own_editable(session: AsyncSession, user_id: int, text_id: str) -> Bo
     return book
 
 
+async def _paragraphs_of(session: AsyncSession, book_id: str) -> list[str]:
+    chapters = await _chapter_rows(session, book_id)
+    return [p for chapter in chapters for p in chapter.fi_paragraphs or []]
+
+
 async def text_paragraphs(
     session_factory: async_sessionmaker[AsyncSession], user_id: int, text_id: str
 ) -> dict:
     async with session_factory() as session:
         book = await _own_editable(session, user_id, text_id)
-        chapters = (
+        paragraphs = await _paragraphs_of(session, book.id)
+        return {"id": book.id, "title": book.title, "paragraphs": paragraphs}
+
+
+async def _chapter_rows(session: AsyncSession, book_id: str) -> list[BookChapter]:
+    return list(
+        (
             await session.scalars(
                 select(BookChapter)
-                .where(BookChapter.book_id == book.id)
+                .where(BookChapter.book_id == book_id)
                 .order_by(BookChapter.number)
             )
         ).all()
-        paragraphs = [p for chapter in chapters for p in chapter.fi_paragraphs or []]
-        return {"id": book.id, "title": book.title, "paragraphs": paragraphs}
+    )
+
+
+async def _replace_chapters(
+    session: AsyncSession,
+    book: Book,
+    chunks: list[list[str]],
+    flags: list[dict[str, list[str]]],
+) -> None:
+    """The text's chapters made `chunks`: chapters keep their ids by number
+    (the reader's open chapter stays valid), extra ones go. No commit."""
+    chapters = await _chapter_rows(session, book.id)
+    now = datetime.now(UTC)
+    for number, (chunk, chunk_flags) in enumerate(zip(chunks, flags, strict=True), 1):
+        if number <= len(chapters):
+            chapter = chapters[number - 1]
+            chapter.fi_paragraphs = chunk
+            chapter.fst_flags = chunk_flags
+        else:
+            session.add(
+                BookChapter(
+                    book_id=book.id,
+                    number=number,
+                    part=None,
+                    title="",
+                    source_paragraphs=[],
+                    fi_paragraphs=chunk,
+                    fst_flags=chunk_flags,
+                    review_issues=[],
+                    status=ChapterStatus.done,
+                    translated_at=now,
+                )
+            )
+    extra = [c.id for c in chapters[len(chunks) :]]
+    if extra:
+        await session.execute(delete(BookChapter).where(BookChapter.id.in_(extra)))
 
 
 async def save_paragraphs(
@@ -642,37 +688,7 @@ async def save_paragraphs(
     flags = await asyncio.to_thread(_chapter_flags, chunks)
     async with session_factory() as session:
         book = await _own_editable(session, user_id, text_id)
-        chapters = (
-            await session.scalars(
-                select(BookChapter)
-                .where(BookChapter.book_id == book.id)
-                .order_by(BookChapter.number)
-            )
-        ).all()
-        now = datetime.now(UTC)
-        for number, (chunk, chunk_flags) in enumerate(zip(chunks, flags, strict=True), 1):
-            if number <= len(chapters):
-                chapter = chapters[number - 1]
-                chapter.fi_paragraphs = chunk
-                chapter.fst_flags = chunk_flags
-            else:
-                session.add(
-                    BookChapter(
-                        book_id=book.id,
-                        number=number,
-                        part=None,
-                        title="",
-                        source_paragraphs=[],
-                        fi_paragraphs=chunk,
-                        fst_flags=chunk_flags,
-                        review_issues=[],
-                        status=ChapterStatus.done,
-                        translated_at=now,
-                    )
-                )
-        extra = [c.id for c in chapters[len(chunks) :]]
-        if extra:
-            await session.execute(delete(BookChapter).where(BookChapter.id.in_(extra)))
+        await _replace_chapters(session, book, chunks, flags)
         await session.commit()
         body = await text_json(session, book)
     logger.info(
@@ -680,5 +696,153 @@ async def save_paragraphs(
         text_id,
         len(chunks),
         len(cleaned),
+    )
+    return {"text": body}
+
+
+# --- instructions (Т4) ---------------------------------------------------------------
+# What a Russian instruction does with a text ("положи в папку YKI", "назови
+# …", "это продолжение"), the same operations as the app's buttons. The
+# model only names the action; the target and the folder are found here, by
+# the user's id: nothing reaches another user's rows.
+
+# "The last text" of an instruction: the newest stored this long ago at most.
+RECENT_TEXT = timedelta(minutes=30)
+# Without one, the instruction asks which of this many newest.
+PICK_TEXTS = 3
+
+
+class NoFolderError(Exception):
+    """No folder of the user's by that name: the bot asks to create it."""
+
+
+def _newest(user_id: int):
+    return (
+        select(Book)
+        .where(Book.user_id == user_id)
+        .order_by(Book.created_at.desc(), literal_column("books.rowid").desc())
+    )
+
+
+async def recent_texts(
+    session_factory: async_sessionmaker[AsyncSession], user_id: int, limit: int = PICK_TEXTS
+) -> list[dict]:
+    """The user's newest texts and books, newest first."""
+    async with session_factory() as session:
+        books = (await session.scalars(_newest(user_id).limit(limit))).all()
+        chapters = await _chapters_of(session, [b.id for b in books])
+        return [_text_json(b, chapters[b.id]) for b in books]
+
+
+async def latest_text(
+    session_factory: async_sessionmaker[AsyncSession],
+    user_id: int,
+    now: datetime,
+    within: timedelta = RECENT_TEXT,
+) -> dict | None:
+    """The newest text or book, if stored within `within` before `now`."""
+    async with session_factory() as session:
+        book = await session.scalar(
+            _newest(user_id).where(Book.created_at >= now - within).limit(1)
+        )
+        return None if book is None else await text_json(session, book)
+
+
+def _name_key(name: str) -> str:
+    """A folder's name as the user would say it: "📥 Входящие" is "входящие"."""
+    return " ".join(re.sub(r"[^\w\s-]", " ", name).casefold().split())
+
+
+async def _folder_named(session: AsyncSession, user_id: int, name: str) -> Folder | None:
+    key = _name_key(name)
+    folders = (await session.scalars(select(Folder).where(Folder.user_id == user_id))).all()
+    exact = [f for f in folders if f.name == name]
+    if exact:
+        return exact[0]
+    return next((f for f in folders if key and _name_key(f.name) == key), None)
+
+
+async def move_to_folder_named(
+    session_factory: async_sessionmaker[AsyncSession],
+    user_id: int,
+    text_id: str,
+    name: str,
+    *,
+    create: bool = False,
+) -> dict:
+    """The text (or book) into the user's folder `name` (emoji and case
+    aside): {"text", "folder"}. No such folder - NoFolderError, or with
+    `create` a new one. Cards stay where they are, as update_text."""
+    name = clean_folder_name(name)
+    async with session_factory() as session:
+        await _own_text(session, user_id, text_id)
+        folder = await _folder_named(session, user_id, name)
+    if folder is None:
+        if not create:
+            raise NoFolderError(name)
+        try:
+            folder_id = (await create_folder(session_factory, user_id, name))["folder"]["id"]
+        except ConflictError:
+            # Made at the same moment by another tap: that one is ours too.
+            async with session_factory() as session:
+                found = await _folder_named(session, user_id, name)
+            if found is None:
+                raise
+            folder_id = found.id
+    else:
+        folder_id = folder.id
+    body = await update_text(session_factory, user_id, text_id, folder_id=folder_id)
+    async with session_factory() as session:
+        folder = await _own_folder(session, user_id, folder_id)
+        body["folder"] = _folder_json(folder, await _count(session, folder.id))
+    return body
+
+
+async def _previous_text(session: AsyncSession, user_id: int, book: Book) -> Book | None:
+    """The user's text stored just before `book`."""
+    texts = (await session.scalars(_newest(user_id).where(Book.kind == TEXT_KIND))).all()
+    ids = [t.id for t in texts]
+    index = ids.index(book.id)
+    return texts[index + 1] if index + 1 < len(texts) else None
+
+
+async def append_to_previous(
+    session_factory: async_sessionmaker[AsyncSession], user_id: int, text_id: str
+) -> dict:
+    """«Это продолжение»: the text's paragraphs go to the end of the user's
+    text stored before it, and the text itself is deleted - in one
+    transaction. Cards and decks are not touched. {"text": the previous}.
+    A book - 409 not_text; nothing before it - 409 no_previous; together
+    too long - 422 too_long."""
+    async with session_factory() as session:
+        book = await _own_editable(session, user_id, text_id)
+        previous = await _previous_text(session, user_id, book)
+        if previous is None:
+            raise ConflictError("no_previous")
+        previous_id = previous.id
+        combined = await _paragraphs_of(session, previous_id) + await _paragraphs_of(
+            session, book.id
+        )
+    check_paragraphs(combined)
+    chunks = _chunks(combined)
+    flags = await asyncio.to_thread(_chapter_flags, chunks)
+    async with session_factory() as session:
+        book = await _own_editable(session, user_id, text_id)
+        previous = await _own_editable(session, user_id, previous_id)
+        await _replace_chapters(session, previous, chunks, flags)
+        await session.execute(delete(BookChapter).where(BookChapter.book_id == book.id))
+        result = await session.execute(
+            delete(Book).where(Book.id == book.id, Book.user_id == user_id)
+        )
+        if result.rowcount == 0:
+            await session.rollback()
+            raise NotFoundError
+        await session.commit()
+        body = await text_json(session, previous)
+    logger.info(
+        "event=texts.append text_id=%s into=%s paragraphs=%d",
+        text_id,
+        previous_id,
+        len(combined),
     )
     return {"text": body}

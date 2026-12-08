@@ -54,13 +54,13 @@ from finn_cards.morphology import pos_set_for_lemma
 from kielikaveri import texts_core
 from kielikaveri.bot.add import AddStates, chat_message
 from kielikaveri.bot.handlers import SEND_TEXT_HINT, _web_app_markup, with_query_param
-from kielikaveri.cards_save import DedupState, SaveOutcome, SaveStatus, Usage, save_candidate
+from kielikaveri.cards_save import SaveStatus, Usage
 from kielikaveri.config import Settings
 from kielikaveri.db.books import chapter_by_number, find_book, queue_chapter, store_book, text_hash
-from kielikaveri.db.decks import get_or_create_common_deck
 from kielikaveri.db.folders import BOOKS_NAME, INBOX_NAME
 from kielikaveri.db.models import BOOK_KIND, BookChapter, Folder, NoteKind
-from kielikaveri.ingest import SURFACE_FIELD, existing_note_keys, resolve_note_lemma
+from kielikaveri.ingest import SURFACE_FIELD, resolve_note_lemma
+from kielikaveri.instructions import save_in_common
 from kielikaveri.lang_detect import FINNISH, OTHER, RUSSIAN, SHORT_WORDS, message_lang
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
 from kielikaveri.llm.client import make_client
@@ -68,7 +68,6 @@ from kielikaveri.reader import fi_lookup, fi_phrase
 from kielikaveri.reader.lookup import (
     MARK_CLOSE,
     MARK_OPEN,
-    KeyedLocks,
     LookupFailedError,
     Target,
     _book_text_in_flight,
@@ -159,8 +158,6 @@ class PendingStore:
 
 
 PENDING = PendingStore()
-# ➕ into "Общая": one at a time per user, so two taps make one deck.
-_COMMON_DECK_LOCKS = KeyedLocks()
 
 
 # --- the message -----------------------------------------------------------------------
@@ -496,38 +493,6 @@ async def _explain_in_chat(
     await message.answer(breakdown.reply, reply_markup=_plus_keyboard(key, breakdown.pluses))
 
 
-async def _save_in_common(
-    session_factory: async_sessionmaker[AsyncSession],
-    client: AsyncOpenAI,
-    breaker: CallBreaker,
-    model: str,
-    user_id: int,
-    candidate: dict,
-    context: str,
-    origin: str,
-) -> tuple[SaveOutcome, str]:
-    async with _COMMON_DECK_LOCKS.hold(f"common/{user_id}"):
-        async with session_factory() as session:
-            deck = await get_or_create_common_deck(session, user_id)
-            await session.commit()
-            deck_id, name = deck.id, deck.name
-            dedup = DedupState(await existing_note_keys(session, user_id, deck_id=deck_id))
-        outcome = await save_candidate(
-            session_factory,
-            client,
-            breaker,
-            model,
-            user_id,
-            deck_id,
-            candidate,
-            dedup,
-            datetime.now(UTC),
-            context=context,
-            origin=origin,
-        )
-    return outcome, name
-
-
 @router.callback_query(F.data.startswith("chatadd:"))
 async def add_from_chat(
     callback: CallbackQuery,
@@ -562,7 +527,7 @@ async def add_from_chat(
                 word = _with_lemma(word, plus.lemma)
             candidate = _word_candidate(word, breakdown.text)
             in_dictionary = word["in_dictionary"]
-        outcome, deck = await _save_in_common(
+        outcome, deck = await save_in_common(
             session_factory, client, breaker, model, user_id, candidate, breakdown.text, plus.origin
         )
         status = outcome.status.value
