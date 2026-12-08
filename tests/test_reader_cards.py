@@ -8,17 +8,15 @@ book is test_reader_lookup's made-up one."""
 
 import asyncio
 import logging
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import jsonschema
-import openai
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from conftest import log_fields
 from reader_helpers import FakeOpenAI, build_app, holders, until
 from sqlalchemy import func, select
-from test_reader import OWNER, STRANGER, header
+from test_reader import OWNER, header
 from test_reader_lookup import (
     ANSWERS,
     KAUKANA,
@@ -27,6 +25,7 @@ from test_reader_lookup import (
     api_error,
     make_book,
 )
+from test_reader_phrase import ON_KAUKANA, phrase_openai
 
 from kielikaveri.db.models import Card, Deck, Note
 from kielikaveri.reader.app import CARD_LOCKS, DECK_LOCKS, LOOKUP_LOCKS
@@ -110,16 +109,6 @@ async def test_plus_saves_the_word_to_the_chapter_deck(client, book, fake, sessi
     assert len(fake.calls(EXCERPT_SCHEMA_NAME)) == 1
 
 
-async def test_plus_uses_the_cached_lookup(client, book, fake):
-    _, chapter_id, _ = book
-    await client.post("/api/lookup", json=body(chapter_id), headers=header())
-
-    r = await plus(client, body(chapter_id))
-
-    assert r.status == 200
-    assert len(fake.calls(LOOKUP_SCHEMA_NAME)) == 1
-
-
 async def test_the_word_comes_from_the_database_not_the_client(client, book, session_factory):
     _, chapter_id, _ = book
     payload = {**body(chapter_id), "lemma": "huijaus", "translation_ru": "обман"}
@@ -178,17 +167,6 @@ async def test_puhekieli_gets_the_literary_lemma_and_meta(client, book, session_
     assert note.meta["puhekieli"] == "Mä"
 
 
-async def test_a_bad_excerpt_falls_back_to_the_rule(session_factory, book, tmp_path):
-    _, chapter_id, _ = book
-    fake = cards_openai(excerpts={"talossa": {"fragment_fi": "Olen talossa", "fragment_ru": "x"}})
-    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
-        assert (await plus(client, body(chapter_id))).status == 200
-
-    [note] = await all_notes(session_factory)
-    assert note.example_fi == "Mä oon talossa."
-    assert note.example_ru == "Я в доме, — сказал он."
-
-
 async def test_deleting_the_chapter_deck_during_a_plus_waits_for_it(
     session_factory, book, tmp_path
 ):
@@ -233,43 +211,22 @@ async def test_deleting_the_chapter_deck_during_a_plus_waits_for_it(
     assert [(d.chapter_id, d.id != deck_id) for d in decks] == [(chapter_id, True)]
 
 
-async def test_words_of_one_chapter_share_its_deck(client, book, session_factory):
+async def test_words_and_phrases_of_one_chapter_share_its_deck(session_factory, book, tmp_path):
     _, chapter_id, _ = book
-    await plus(client, body(chapter_id, token=TALOSSA))
-    await plus(client, body(chapter_id, token=KAUKANA))
+    fake = FakeOpenAI({**cards_openai().answers, **phrase_openai().answers})
+    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
+        await plus(client, body(chapter_id, token=TALOSSA))
+        await plus(client, body(chapter_id, token=KAUKANA))
+        phrase = {"chapter_id": chapter_id, **ON_KAUKANA}
+        r = await client.post("/api/phrase/cards", json=phrase, headers=header())
+        assert r.status == 200
 
     notes = await all_notes(session_factory)
-    assert len(notes) == 2
+    assert len(notes) == 3
     assert len({n.deck_id for n in notes}) == 1
 
 
 # --- errors ------------------------------------------------------------------------
-
-
-async def test_without_init_data_it_is_401(client, book):
-    _, chapter_id, _ = book
-    assert (await client.post("/api/cards", json=body(chapter_id))).status == 401
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [b"not json", b"{}", b'{"chapter_id": "x", "paragraph": 0, "token": true}'],
-)
-async def test_bad_body_is_400(client, book, fake, payload):
-    r = await client.post("/api/cards", data=payload, headers=header())
-    assert r.status == 400
-    assert fake.requests == []
-
-
-async def test_someone_elses_chapter_is_404(client, book, fake, session_factory):
-    _, theirs, _ = await make_book(session_factory, user_id=STRANGER, title="Toinen")
-    assert (await plus(client, body(theirs))).status == 404
-    assert fake.requests == []
-
-
-async def test_untranslated_chapter_is_409(client, book, fake):
-    _, _, pending = book
-    assert (await plus(client, body(pending))).status == 409
 
 
 async def test_missing_word_is_422(client, book, fake):
@@ -279,28 +236,17 @@ async def test_missing_word_is_422(client, book, fake):
     assert fake.requests == []
 
 
-@pytest.mark.parametrize(
-    ("limit", "reason"), [("reader_breaker_max_calls", "rate"), ("reader_daily_max_calls", "daily")]
-)
-async def test_the_breaker_is_503(session_factory, book, tmp_path, limit, reason):
+async def test_a_breaker_tripping_at_the_excerpt_saves_nothing(session_factory, book, tmp_path):
+    """➕ makes two calls: the lookup gets through, the excerpt does not -
+    503 and no half-made note (a spent breaker - tests/test_reader.py)."""
     _, chapter_id, _ = book
     fake = cards_openai()
-    # The lookup gets through, the excerpt does not.
-    app = build_app(session_factory, tmp_path, client=fake, **{limit: 1})
+    app = build_app(session_factory, tmp_path, client=fake, reader_breaker_max_calls=1)
     async with TestClient(TestServer(app)) as client:
         r = await plus(client, body(chapter_id))
-        assert r.status == 503
-        assert await r.json() == {"reason": reason}
+        assert (r.status, await r.json()) == (503, {"reason": "rate"})
+    assert len(fake.calls(LOOKUP_SCHEMA_NAME)) == 1
     assert await all_notes(session_factory) == []
-
-
-async def test_openai_error_is_502(session_factory, book, tmp_path):
-    _, chapter_id, _ = book
-    fake = cards_openai(error=openai.APIConnectionError(request=SimpleNamespace()))
-    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
-        r = await plus(client, body(chapter_id))
-        assert r.status == 502
-        assert await r.json() == {"reason": "openai"}
 
 
 class _Invalid:

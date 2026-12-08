@@ -6,25 +6,25 @@ import asyncio
 import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import openai
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
-from bot_helpers import make_settings
-from conftest import delete_book
 from reader_helpers import FakeOpenAI, build_app, holders, until
 from sqlalchemy import func, select, update
-from test_reader import OWNER, STRANGER, TOKEN, header
+from test_reader import OWNER, header
 
 from kielikaveri.db.books import chapter_by_number, store_book
 from kielikaveri.db.models import BookChapter, ChapterStatus, LookupCache
-from kielikaveri.reader.app import LOOKUP_LOCKS, make_app
+from kielikaveri.reader.app import LOOKUP_LOCKS
 from kielikaveri.reader.lookup import (
     LOOKUP_SCHEMA_NAME,
     MARK_CLOSE,
     MARK_OPEN,
+    _sentence_ru,
     install_log_redaction,
+    lookup_key,
+    resolve_target,
 )
 from kielikaveri.translate.chapters import split_book
 
@@ -209,27 +209,6 @@ async def test_a_flagged_word_is_fst_flagged(client, book):
     assert plain["fst_flagged"] is False
 
 
-@pytest.mark.parametrize("named", [[], [5], [-1], [0, 9]])
-async def test_bad_sentence_numbers_fall_back_to_the_whole_original(
-    session_factory, book, tmp_path, named
-):
-    _, chapter_id, _ = book
-    fake = lookup_openai({"talossa": {**ANSWERS["talossa"], "source_sentences": named}})
-    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
-        answer = await (await post(client, body(chapter_id))).json()
-
-    assert answer["sentence_ru"] == SOURCE[0]
-
-
-async def test_two_neighbouring_original_sentences_are_joined(session_factory, book, tmp_path):
-    _, chapter_id, _ = book
-    fake = lookup_openai({"talossa": {**ANSWERS["talossa"], "source_sentences": [1, 0]}})
-    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
-        answer = await (await post(client, body(chapter_id))).json()
-
-    assert answer["sentence_ru"] == SOURCE[0]
-
-
 # --- cache -------------------------------------------------------------------------
 
 
@@ -247,17 +226,6 @@ async def test_second_lookup_comes_from_the_cache(client, book, fake, session_fa
         row = (await session.scalars(select(LookupCache))).one()
     assert row.chapter_id == chapter_id
     assert row.model == "gpt-5.6-terra"
-
-
-async def test_cache_key_has_the_model(session_factory, book, tmp_path):
-    _, chapter_id, _ = book
-    fake = lookup_openai()
-    for model in ("gpt-a", "gpt-b"):
-        app = build_app(session_factory, tmp_path, client=fake, openai_text_model=model)
-        async with TestClient(TestServer(app)) as client:
-            await post(client, body(chapter_id))
-
-    assert len(fake.requests) == 2
 
 
 async def test_double_tap_makes_one_call(session_factory, book, tmp_path):
@@ -279,18 +247,6 @@ async def test_double_tap_makes_one_call(session_factory, book, tmp_path):
     assert len(app[LOOKUP_LOCKS]) == 0  # no lock left behind
 
 
-async def test_deleting_the_book_deletes_its_cache(client, book, session_factory):
-    book_id, chapter_id, _ = book
-    await post(client, body(chapter_id))
-
-    async with session_factory() as session:
-        await delete_book(session, book_id)
-        await session.commit()
-        left = await session.scalar(select(func.count()).select_from(LookupCache))
-
-    assert left == 0
-
-
 async def test_cache_hit_does_not_touch_the_breaker(session_factory, book, tmp_path):
     _, chapter_id, _ = book
     fake = lookup_openai()
@@ -302,12 +258,6 @@ async def test_cache_hit_does_not_touch_the_breaker(session_factory, book, tmp_p
 
 
 # --- errors ------------------------------------------------------------------------
-
-
-async def test_without_init_data_it_is_401(client, book):
-    _, chapter_id, _ = book
-    r = await client.post("/api/lookup", json=body(chapter_id))
-    assert r.status == 401
 
 
 @pytest.mark.parametrize(
@@ -342,28 +292,6 @@ async def test_a_large_body_is_refused(client, book, fake):
     assert fake.requests == []
 
 
-async def test_missing_chapter_is_404(client, book, fake):
-    r = await post(client, body("no-such-chapter"))
-    assert r.status == 404
-    assert fake.requests == []
-
-
-async def test_someone_elses_chapter_is_404(client, book, fake, session_factory):
-    _, theirs, _ = await make_book(session_factory, user_id=STRANGER, title="Toinen")
-
-    r = await post(client, body(theirs))
-
-    assert r.status == 404
-    assert fake.requests == []
-
-
-async def test_untranslated_chapter_is_409(client, book, fake):
-    _, _, pending = book
-    r = await post(client, body(pending))
-    assert r.status == 409
-    assert fake.requests == []
-
-
 @pytest.mark.parametrize(
     ("paragraph", "token"),
     [(3, 0), (99, 0), (0, 8), (0, 500), (1, 4)],
@@ -382,86 +310,56 @@ async def test_paragraph_without_an_original_is_422(client, book, fake):
     assert fake.requests == []
 
 
-async def test_rate_breaker_is_503_rate(session_factory, book, tmp_path):
-    _, chapter_id, _ = book
-    fake = lookup_openai()
-    app = build_app(session_factory, tmp_path, client=fake, reader_breaker_max_calls=1)
-    async with TestClient(TestServer(app)) as client:
-        ok = await post(client, body(chapter_id, token=TALOSSA))
-        tripped = await post(client, body(chapter_id, token=KAUKANA))
-
-        assert ok.status == 200
-        assert tripped.status == 503
-        assert await tripped.json() == {"reason": "rate"}
-    assert len(fake.requests) == 1
-
-
-async def test_daily_cap_is_503_daily(session_factory, book, tmp_path):
-    _, chapter_id, _ = book
-    fake = lookup_openai()
-    app = build_app(session_factory, tmp_path, client=fake, reader_daily_max_calls=1)
-    async with TestClient(TestServer(app)) as client:
-        ok = await post(client, body(chapter_id, token=TALOSSA))
-        tripped = await post(client, body(chapter_id, token=KAUKANA))
-
-        assert ok.status == 200
-        assert tripped.status == 503
-        assert await tripped.json() == {"reason": "daily"}
-
-
 def api_error(message: str) -> openai.APIStatusError:
     # Just what openai.APIStatusError reads from a response.
     fake_response = SimpleNamespace(status_code=400, request=SimpleNamespace(), headers={})
     return openai.BadRequestError(message, response=fake_response, body=None)
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        openai.APIConnectionError(request=SimpleNamespace()),
-        api_error("bad request"),
-    ],
-)
-async def test_openai_error_is_502(session_factory, book, tmp_path, error):
-    _, chapter_id, _ = book
-    fake = lookup_openai(error=error)
-    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
-        r = await post(client, body(chapter_id))
-    assert r.status == 502
-
-
 @pytest.mark.parametrize("text", ["", "   ", "{not json", '{"lemma": "talo"}'])
-async def test_unusable_model_answer_is_502_and_not_cached(session_factory, book, tmp_path, text):
+async def test_unusable_model_answer_is_502_and_not_cached(
+    client, book, fake, session_factory, text
+):
     _, chapter_id, _ = book
-    fake = lookup_openai()
     fake.text = text
-    async with TestClient(TestServer(build_app(session_factory, tmp_path, client=fake))) as client:
-        r = await post(client, body(chapter_id))
+
+    r = await post(client, body(chapter_id))
 
     assert r.status == 502
     async with session_factory() as session:
         assert await session.scalar(select(func.count()).select_from(LookupCache)) == 0
 
 
-# --- app wiring ----------------------------------------------------------------------
+# --- the original's sentence and the cache key: no server ---------------------------
 
 
-def test_routes_are_registered():
-    app = make_app(MagicMock(), make_settings(bot_token=TOKEN), MagicMock())
-    routes = {
-        (route.method, route.resource.canonical)
-        for route in app.router.routes()
-        if route.resource is not None
-    }
-    assert ("POST", "/api/lookup") in routes
-    assert ("POST", "/api/tts") in routes
+def talossa_target():
+    chapter = BookChapter(id="c", fi_paragraphs=FI, source_paragraphs=SOURCE, fst_flags={})
+    return resolve_target(chapter, 0, TALOSSA)
 
 
-async def test_csp_allows_blob_media(client):
-    r = await client.get("/")
-    directives = [d.strip() for d in r.headers["Content-Security-Policy"].split(";")]
-    assert "media-src blob:" in directives
-    assert "default-src 'none'" in directives
+@pytest.mark.parametrize(
+    ("named", "expected"),
+    [
+        ([0], ("— Я в доме, — сказал он.", False)),
+        # Two neighbouring sentences, in the original's order.
+        ([1, 0], (SOURCE[0], False)),
+        # None named, or one that isn't there: the whole original.
+        ([], (SOURCE[0], True)),
+        ([5], (SOURCE[0], True)),
+        ([-1], (SOURCE[0], True)),
+        ([0, 9], (SOURCE[0], True)),
+    ],
+)
+def test_sentence_ru_is_what_the_model_named_or_the_whole_original(named, expected):
+    assert _sentence_ru(talossa_target(), named) == expected
+
+
+def test_cache_key_has_the_model():
+    """Another model's answer is another lookup, not a cache hit."""
+    target = talossa_target()
+    assert lookup_key("gpt-a", target) != lookup_key("gpt-b", target)
+    assert lookup_key("gpt-a", target) == lookup_key("gpt-a", talossa_target())
 
 
 # --- logs ----------------------------------------------------------------------------

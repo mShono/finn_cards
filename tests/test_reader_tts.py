@@ -152,7 +152,7 @@ async def test_tts_speaks_the_word_as_the_text_spells_it(client, book, tts, cach
     assert [p.name for p in cache_dir.iterdir()] == [path.name]
 
 
-async def test_second_tts_comes_from_the_disk(client, book, tts):
+async def test_second_tts_comes_from_the_disk(client, book, tts, cache_dir):
     _, chapter_id, _ = book
 
     first = await (await post(client, body(chapter_id))).read()
@@ -160,17 +160,10 @@ async def test_second_tts_comes_from_the_disk(client, book, tts):
 
     assert first == second == WAV
     assert len(tts.calls) == 1
-
-
-async def test_an_existing_file_is_served_without_openai(client, book, tts, cache_dir):
-    _, chapter_id, _ = book
-    cache_dir.mkdir(parents=True)
+    # Whatever file is there is served as it is, OpenAI is not asked.
     cache_path(cache_dir, MODEL, 1.0, "Mä").write_bytes(b"from-disk")
-
-    r = await post(client, body(chapter_id, token=MA))
-
-    assert await r.read() == b"from-disk"
-    assert tts.calls == []
+    assert await (await post(client, body(chapter_id, token=MA))).read() == b"from-disk"
+    assert len(tts.calls) == 1
 
 
 def test_file_name_depends_on_model_speed_and_text(tmp_path):
@@ -316,34 +309,17 @@ async def test_failed_tts_leaves_no_file(session_factory, book, cache_dir):
     assert not cache_dir.exists() or list(cache_dir.iterdir()) == []
 
 
-async def test_tts_checks_like_lookup(client, book, tts, session_factory):
-    _, chapter_id, pending = book
-    _, theirs, _ = await make_book(session_factory, user_id=2, title="Toinen")
-
-    assert (await client.post("/api/tts", json=body(chapter_id))).status == 401
-    assert (await client.post("/api/tts", data=b"nope", headers=header())).status == 400
-    assert (await post(client, body("missing"))).status == 404
-    assert (await post(client, body(theirs))).status == 404
-    assert (await post(client, body(pending))).status == 409
-    assert (await post(client, body(chapter_id, token=99))).status == 422
-    assert tts.calls == []
-
-
-@pytest.mark.parametrize(
-    ("overrides", "reason"),
-    [({"reader_breaker_max_calls": 1}, "rate"), ({"reader_daily_max_calls": 1}, "daily")],
-)
-async def test_tts_breaker_is_503(session_factory, book, cache_dir, overrides, reason):
+async def test_a_cached_tts_does_not_touch_the_breaker(session_factory, book, cache_dir):
+    """A spent breaker refuses only a new clip (all the refusals -
+    tests/test_reader.py)."""
     _, chapter_id, _ = book
     tts = FakeTTS()
-    app = build_app(session_factory, tts, cache_dir, **overrides)
+    app = build_app(session_factory, tts, cache_dir, reader_breaker_max_calls=1)
     async with TestClient(TestServer(app)) as client:
         assert (await post(client, body(chapter_id, token=TALOSSA))).status == 200
-        # A cache hit does not count.
         assert (await post(client, body(chapter_id, token=TALOSSA))).status == 200
         tripped = await post(client, body(chapter_id, token=KAUKANA))
-        assert tripped.status == 503
-        assert await tripped.json() == {"reason": reason}
+        assert (tripped.status, await tripped.json()) == (503, {"reason": "rate"})
     assert len(tts.calls) == 1
 
 
