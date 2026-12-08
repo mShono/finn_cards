@@ -165,3 +165,68 @@ async def test_glossary_samples_of_a_normal_book_are_unchanged():
 
     assert {len(f["text"]) for f in sent["fragments"]} == {SAMPLE_CHARS_PER_CHAPTER}
     assert sent["front_matter"] == front
+
+
+# --- file size: refusal before the download (moved from test_review_gaps) ---------
+
+
+async def test_too_big_txt_is_refused_without_downloading(session_factory, monkeypatch):
+    """A .txt over max_book_bytes is refused by its declared size: never
+    downloaded, nothing stored."""
+    import io
+    from datetime import UTC, datetime
+    from unittest.mock import MagicMock
+
+    from aiogram import Bot
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.methods import GetFile, SendMessage
+    from aiogram.types import Chat, Document, Update
+    from aiogram.types import Message as TgMessage
+    from bot_helpers import (
+        RecordingSession,
+        make_breaker,
+        make_settings,
+        routed_dispatcher,
+        tg_user,
+    )
+
+    download = AsyncMock(side_effect=lambda *a, **k: io.BytesIO(b"x"))
+    monkeypatch.setattr(Bot, "download", download)
+    settings = make_settings(max_book_bytes=1_000_000)
+    dp = routed_dispatcher()
+    telegram = RecordingSession()
+    bot = Bot(token="42:TEST", session=telegram)
+    key = StorageKey(bot_id=bot.id, chat_id=1, user_id=1)
+    await dp.storage.set_state(key, None)
+    await dp.storage.set_data(key, {})
+    update = Update(
+        update_id=1,
+        message=TgMessage(
+            message_id=1,
+            date=datetime.now(UTC),
+            chat=Chat(id=1, type="private"),
+            from_user=tg_user(),
+            document=Document(
+                file_id="f",
+                file_unique_id="u",
+                file_name="Iso.txt",
+                mime_type="text/plain",
+                file_size=settings.max_book_bytes + 1,
+            ),
+        ),
+    )
+    context = {
+        "session_factory": session_factory,
+        "settings": settings,
+        "breaker": make_breaker(),
+        "translator": MagicMock(),
+    }
+
+    await dp.feed_update(bot, update, **context)
+
+    [reply] = [m for m in telegram.sent if isinstance(m, SendMessage)]
+    assert "слишком большой" in reply.text
+    assert "1 МБ" in reply.text
+    download.assert_not_called()
+    assert not any(isinstance(m, GetFile) for m in telegram.sent)
+    assert await _counts(session_factory) == (0, 0)

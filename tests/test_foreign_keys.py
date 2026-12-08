@@ -185,3 +185,29 @@ async def test_delete_of_a_word_with_cards_and_reviews_then_again(session_factor
 
     async with session_factory() as session:
         assert await delete_note(session, USER_ID, "n1") is None
+
+
+async def test_deleting_a_book_deletes_its_lookup_cache(session_factory):
+    """The reader's cached lookups quote the book: ON DELETE CASCADE takes
+    them with its chapters (moved from test_reader_lookup)."""
+    from kielikaveri.db.models import LookupCache
+
+    await add_users(session_factory, USER_ID)
+    async with session_factory() as session:
+        book = Book(
+            user_id=USER_ID, title="Kirja", source_lang="ru", source_hash="h", front_matter=[]
+        )
+        session.add(book)
+        await session.flush()
+        chapter = BookChapter(book_id=book.id, number=1, title="Глава 1", source_paragraphs=[])
+        session.add(chapter)
+        await session.flush()
+        session.add(LookupCache(key="k", chapter_id=chapter.id, model="m", result={}))
+        await session.commit()
+        book_id = book.id
+
+    async with session_factory() as session:
+        await delete_book(session, book_id)
+        await session.commit()
+
+    assert await _count(session_factory, LookupCache) == 0

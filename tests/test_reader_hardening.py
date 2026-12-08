@@ -1,9 +1,10 @@
 """Hardening of the reader's web side (plan 2026-11-20-kirjakaveri-reader,
-review of Л0-П2, "Мелочи" М1, М2, М3, М13): an empty BOT_TOKEN, the list of
-public routes, security headers and auth_date from the future."""
+review of Л0-П2, "Мелочи" М1, М2, М3, М18): an empty BOT_TOKEN, the list of
+public routes (/favicon.ico among them), security headers. initData edge
+cases (auth_date from the future, an empty token) - tests/test_reader.py."""
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+import logging
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,8 +17,7 @@ from test_reader import BOOK_TEXT, FI, OWNER, TOKEN, header, init_data
 from kielikaveri.db.books import store_book
 from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import BookChapter, ChapterStatus, User
-from kielikaveri.reader.app import CONTENT_SECURITY_POLICY, make_app
-from kielikaveri.reader.auth import AuthError, user_id_from_header
+from kielikaveri.reader.app import CONTENT_SECURITY_POLICY, STATIC_DIR, make_app
 from kielikaveri.translate.chapters import split_book
 
 TITLE = "Salainen kirja"
@@ -79,57 +79,73 @@ def test_make_app_refuses_an_empty_bot_token(factory):
         make_app(factory, make_settings(bot_token=""), MagicMock())
 
 
-def test_init_data_signed_with_an_empty_token_is_refused_under_an_empty_token():
-    # With an empty token the HMAC key is public: such initData is forgeable.
-    value = "tma " + init_data(token="")
-    with pytest.raises(AuthError, match="no_bot_token"):
-        user_id_from_header(value, "", {OWNER}, timedelta(hours=24))
-
-
-# --- М13: auth_date from the future ------------------------------------------------
-
-
-def check_at(auth_date: datetime) -> int:
-    value = "tma " + init_data(auth_date=auth_date)
-    return user_id_from_header(value, TOKEN, {OWNER}, timedelta(hours=24))
-
-
-def test_auth_date_within_clock_skew_is_accepted():
-    assert check_at(datetime.now(UTC) + timedelta(minutes=4)) == OWNER
-
-
-def test_auth_date_beyond_clock_skew_is_refused():
-    with pytest.raises(AuthError, match="from_future"):
-        check_at(datetime.now(UTC) + timedelta(minutes=6))
-
-
-async def test_future_auth_date_is_401_over_http(client):
-    future = datetime.now(UTC) + timedelta(hours=1)
-    assert (await client.get("/api/books", headers=header(auth_date=future))).status == 401
-
-
 # --- М2: explicit public routes ----------------------------------------------------
 
 
-async def test_public_routes_need_no_init_data(client):
-    assert (await client.get("/")).status == 200
-    assert (await client.head("/")).status == 200
-    assert (await client.get("/static/app.js")).status == 200
-    assert (await client.get("/static/style.css")).status == 200
+def assert_security_headers(response):
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["Content-Security-Policy"] == CONTENT_SECURITY_POLICY
+    assert "aiohttp" not in response.headers.get("Server", "").lower()
+    assert "python" not in response.headers.get("Server", "").lower()
 
 
-@pytest.mark.parametrize("path", ["/nope", "/index.html", "/api", "/robots.txt"])
-async def test_unknown_path_without_init_data_is_401(client, path):
+@pytest.mark.parametrize(
+    ("method", "path", "status"),
+    [
+        ("GET", "/", 200),
+        ("HEAD", "/", 200),
+        ("GET", "/static/app.js", 200),
+        ("GET", "/static/style.css", 200),
+        # The static route is public as a whole; a missing file is just missing.
+        ("GET", "/static/nope.js", 404),
+        # Browsers ask for it on their own, without initData (М18).
+        ("GET", "/favicon.ico", 200),
+        ("HEAD", "/favicon.ico", 200),
+        ("GET", "/static/favicon.svg", 200),
+    ],
+)
+async def test_public_paths_need_no_init_data_and_revalidate(client, caplog, method, path, status):
+    """Public, so no 401 nor auth_failed warning; no-cache, or Telegram's
+    WebView may never see a deploy's new app.js."""
+    caplog.set_level(logging.DEBUG)
+    response = await client.request(method, path)
+    assert response.status == status
+    assert response.headers["Cache-Control"] == "no-cache"
+    assert_security_headers(response)
+    assert "reader.auth_failed" not in caplog.text
+
+
+async def test_favicon_is_the_svg_icon(client):
+    for path in ("/favicon.ico", "/static/favicon.svg"):
+        response = await client.get(path)
+        assert response.headers["Content-Type"].startswith("image/svg+xml"), path
+        assert await response.read() == (STATIC_DIR / "favicon.svg").read_bytes(), path
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/nope",
+        "/index.html",
+        "/robots.txt",
+        "/api",
+        "/api/",
+        "/api/nope",
+        "/api/books/x/y",
+        "/favicon.png",
+        "/favicon.ico/x",
+    ],
+)
+async def test_unknown_path_without_init_data_is_401(client, caplog, path):
+    """Auth runs before routing: the set of routes is not open to probing."""
+    caplog.set_level(logging.DEBUG)
     assert (await client.get(path)).status == 401
+    assert "event=reader.auth_failed reason=missing" in caplog.text
 
 
 async def test_unknown_path_with_init_data_is_404(client):
     assert (await client.get("/nope", headers=header())).status == 404
-
-
-async def test_missing_static_file_is_404_without_init_data(client):
-    # The static route is public as a whole; a missing file is just missing.
-    assert (await client.get("/static/nope.js")).status == 404
 
 
 @pytest.mark.parametrize(
@@ -168,33 +184,24 @@ async def test_dot_segments_to_api_still_need_valid_init_data(client):
 # --- М3: headers -------------------------------------------------------------------
 
 
-def assert_security_headers(response):
-    assert response.headers["X-Content-Type-Options"] == "nosniff"
-    assert response.headers["Referrer-Policy"] == "no-referrer"
-    assert response.headers["Content-Security-Policy"] == CONTENT_SECURITY_POLICY
-    assert "aiohttp" not in response.headers.get("Server", "").lower()
-    assert "python" not in response.headers.get("Server", "").lower()
-
-
-@pytest.mark.parametrize("path", ["/", "/static/app.js", "/static/style.css", "/static/nope.js"])
-async def test_public_responses_revalidate_and_carry_security_headers(client, path):
-    response = await client.get(path)
-    assert response.headers["Cache-Control"] == "no-cache"
-    assert_security_headers(response)
-
-
-async def test_api_answer_is_not_stored(client, chapter_id):
-    for path in ("/api/books", f"/api/chapters/{chapter_id}", "/api/chapters/nope"):
-        response = await client.get(path, headers=header())
-        assert response.status in (200, 404)
-        assert response.headers["Cache-Control"] == "no-store"
-        assert_security_headers(response)
-
-
-@pytest.mark.parametrize("path", ["/api/books", "/nope"])
-async def test_refusals_carry_the_same_headers(client, path):
-    response = await client.get(path)
-    assert response.status == 401
+@pytest.mark.parametrize(
+    ("path", "signed", "status"),
+    [
+        ("/api/books", True, 200),
+        ("/api/chapters/{chapter_id}", True, 200),
+        ("/api/chapters/nope", True, 404),
+        # Refusals carry the same headers.
+        ("/api/books", False, 401),
+        ("/nope", False, 401),
+    ],
+)
+async def test_api_answers_are_not_stored_and_carry_security_headers(
+    client, chapter_id, path, signed, status
+):
+    """/api answers carry the user's books: no cache keeps a copy."""
+    headers = header() if signed else {}
+    response = await client.get(path.format(chapter_id=chapter_id), headers=headers)
+    assert response.status == status
     assert response.headers["Cache-Control"] == "no-store"
     assert_security_headers(response)
 
@@ -207,6 +214,8 @@ def test_csp_allows_what_the_page_loads_and_nothing_else():
     assert "unsafe-inline" not in directives["script-src"]
     assert "unsafe-eval" not in CONTENT_SECURITY_POLICY
     assert directives["connect-src"] == "'self'"
+    # 🔊 plays the WAV through a blob: URL.
+    assert directives["media-src"] == "blob:"
     # Breaking the web.telegram.org iframe is worse than leaving framing open.
     assert "frame-ancestors" not in directives
 
