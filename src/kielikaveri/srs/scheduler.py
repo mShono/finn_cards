@@ -15,13 +15,6 @@ from kielikaveri.db.models import Card, CardState
 
 Rating = fsrs.Rating
 
-RATING_LABELS: dict[Rating, str] = {
-    Rating.Again: "Забыл",
-    Rating.Hard: "Трудно",
-    Rating.Good: "Хорошо",
-    Rating.Easy: "Легко",
-}
-
 _STATE_TO_FSRS = {
     CardState.learning: fsrs.State.Learning,
     CardState.review: fsrs.State.Review,

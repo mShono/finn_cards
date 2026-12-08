@@ -82,7 +82,7 @@ class ResolvedForms:
 class ResolvedLemma:
     lemma: str
     # False: the FST knows neither the lemma nor the word as the text spells
-    # it - saved anyway, but /add flags it for the student to check.
+    # it - saved anyway, but flagged ⚠️ for the student to check.
     in_dictionary: bool
 
 
@@ -357,17 +357,13 @@ async def resolve_note_forms(
 
     generate_forms()/forms_for_pos() only have a principal-forms table for
     verbi/substantiivi/adjektiivi and raise ValueError on anything else -
-    including pos=None. The LLM's strict schema can still hand us either:
-    note.pos allows all 11 cards/schema.json parts of speech, and the
-    kind=word -> pos required rule lives in schema.json's `allOf`, which
-    strict_schema._make_strict() drops (no strict-mode equivalent), so pos
-    is nullable there regardless of kind. Treat both as "FST has nothing"
-    rather than letting the ValueError crash the /add confirmation handler.
+    including pos=None (note.pos allows all 11 cards/schema.json parts of
+    speech, and a candidate may come without one). Treat both as "FST has
+    nothing" rather than letting the ValueError crash the save.
 
     `client` None: the forms come from the FST alone when it settles them
     (one part of speech, no form with several candidates); a choice the LLM
-    would make raises LLMNeededError instead, nothing decided. /add always
-    passes its client and behaves as it always did.
+    would make raises LLMNeededError instead, nothing decided.
     """
     pos, usage = await resolve_note_pos(client, breaker, model, lemma, pos, context, now)
     try:
@@ -704,7 +700,7 @@ def canonical_key(lemma: str, pos: str | None) -> tuple[str, str | None]:
     the key as-is.
 
     Context-free, for /edit, where the student types the lemma: a capital
-    they typed is taken as meant ("Kesä" stays the proper noun). /add has
+    they typed is taken as meant ("Kesä" stays the proper noun). A ➕ has
     the text's sentence and settles the lemma in resolve_note_lemma()
     instead; whatever lemma it chooses is stable here
     (canonical_key(chosen) keeps `chosen`), being an exact FST lemma.
@@ -718,21 +714,13 @@ def canonical_key(lemma: str, pos: str | None) -> tuple[str, str | None]:
 
 
 async def existing_note_keys(
-    session: AsyncSession, user_id: int, deck_id: str | None = None
+    session: AsyncSession, user_id: int, deck_id: str
 ) -> set[tuple[str, str | None]]:
-    """Dedup universe for one /add batch.
-
-    Scoped to `deck_id` when given (plan: per-deck dedup, requested
-    03.09.2026 - a word already in one deck should still be addable to
-    another; the same word shouldn't live twice in the *same* deck).
-    `deck_id=None` keeps the old global-per-user behaviour for callers that
-    don't yet know which deck (there are none left in bot/add.py, but the
-    parameter is optional rather than required so this isn't a breaking
-    change for any other future caller).
-    """
-    stmt = select(Note.lemma, Note.pos).where(Note.user_id == user_id)
-    if deck_id is not None:
-        stmt = stmt.where(Note.deck_id == deck_id)
+    """The (lemma, pos) keys already in the deck: dedup is per deck (plan,
+    requested 03.09.2026 - a word already in one deck should still be
+    addable to another; the same word shouldn't live twice in the *same*
+    deck)."""
+    stmt = select(Note.lemma, Note.pos).where(Note.user_id == user_id, Note.deck_id == deck_id)
     rows = (await session.execute(stmt)).all()
     return {(lemma, pos) for lemma, pos in rows}
 
@@ -741,8 +729,7 @@ def _drop_nulls(value):
     """Recursively drop dict keys whose value is None.
 
     Strict-mode structured outputs can only express "optional" as a
-    ["type", "null"] union (see strict_schema.py) - every optional field the
-    LLM skipped (pos on a pattern candidate, rektio, puhekieli, ...)
+    ["type", "null"] union - every optional field the LLM skipped (pos on a pattern candidate, rektio, puhekieli, ...)
     comes back explicitly `null` rather than omitted. cards/schema.json
     itself doesn't allow null on most of those fields, only omission, so the
     two need reconciling before the result can validate against it.

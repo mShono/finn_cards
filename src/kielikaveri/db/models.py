@@ -113,7 +113,7 @@ class Deck(Base):
     """A user-named grouping of notes (plan: "колоды", chosen deliberately
     manual - the learner decides what goes where, not an automatic
     new-vs-mature split). Purely organizational: it narrows learning's queue
-    and /add's save target, it does not change FSRS scheduling itself.
+    and a ➕'s save target, it does not change FSRS scheduling itself.
     """
 
     __tablename__ = "decks"
@@ -180,8 +180,8 @@ class Note(Base):
     deck: Mapped[Deck | None] = relationship(back_populates="notes")
 
     # One note per (user, deck, lemma, pos) - the DB's own copy of the dedup
-    # contract /add enforces in Python (ingest.existing_note_keys), so two
-    # concurrent /add turns that both pass the pre-insert lookup can't both
+    # contract cards_save enforces in Python (ingest.existing_note_keys), so
+    # two concurrent saves that both pass the pre-insert lookup can't both
     # land. Deck-scoped on purpose: the same word in a different deck is
     # allowed (requested 03.09.2026, see existing_note_keys).
     #

@@ -1,28 +1,27 @@
 """Saving one card candidate as a note, without any UI (plan
 2026-11-20-kirjakaveri-reader, "П4").
 
-Shared by /add (bot/add.py, a batch of candidates and a chat report) and the
-reader's ➕ (reader/cards.py, one word and a JSON answer). The steps are
-/add's, unchanged:
+Shared by the reader's ➕ (reader/cards.py, one word and a JSON answer) and
+the bot's ➕ (instructions.save_in_common: a word or phrase from the chat).
+Two steps:
 
 1. settle_lemma: the FST's lemma (ingest.resolve_note_lemma), then the dedup
-   check against the deck's notes and the batch so far;
+   check against the deck's notes;
 2. store_note: the forms (ingest.resolve_note_forms, kind="word" only), the
    part of speech the FST corrected - with the dedup check re-run on it -,
    build_full_note, the schema check, the INSERT. Losing a race to another
    save of the same word (uq_notes_user_deck_lemma_pos) is a duplicate, not
    an error.
 
-/add runs step 1 for the whole batch before step 2 (its "add.dedup" line
-counts the batch in between); the reader runs both for its one word
-(save_candidate).
+The reader runs them apart (reader/cards.py: its lock sits between them),
+the bot through save_candidate.
 
 Cards are not created here: learning in the reader creates them
-(sync_user_card_types, learn_core.prepare_session), as for /add's notes.
+(sync_user_card_types, learn_core.prepare_session).
 
-The log lines quote the lemma, as /add's always have. On the reader's path
-they are cut to their event name (reader.lookup.RedactBookText covers this
-module's logger).
+The log lines quote the lemma; on every path they are cut to their event
+name (reader.lookup.RedactBookText covers this module's logger, and both
+the reader and the bot run with it on).
 """
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ from __future__ import annotations
 import enum
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 
 import jsonschema
@@ -53,7 +52,7 @@ from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
 
 logger = logging.getLogger(__name__)
 
-# The reasons /add prints after "Не удалось сохранить «…» - ".
+# The reasons the bot prints after "Не удалось сохранить «…» - ".
 REASON_BREAKER = "предохранитель сработал"
 REASON_OPENAI = "OpenAI недоступен"
 REASON_INVALID = "невалидные данные от модели"
@@ -75,7 +74,7 @@ class SaveOutcome:
     translation_ru: str | None = None
     # ingest.ResolvedLemma.in_dictionary of a saved note.
     in_dictionary: bool = True
-    # For a failure: the reason /add prints, and the exception behind it
+    # For a failure: the reason the bot prints, and the exception behind it
     # (CircuitOpenError, openai.APIError, jsonschema.ValidationError), so a
     # caller can tell a tripped breaker from OpenAI from bad data.
     reason: str | None = None
@@ -85,13 +84,12 @@ class SaveOutcome:
 @dataclass
 class DedupState:
     """The dedup universe of one save: the deck's existing (lemma, pos)
-    keys (ingest.existing_note_keys) and the keys this batch already took."""
+    keys (ingest.existing_note_keys). One candidate per save: no batch."""
 
     existing: set[Key]
-    seen: set[Key] = field(default_factory=set)
 
     def taken(self, key: Key) -> bool:
-        return key in self.existing or key in self.seen
+        return key in self.existing
 
 
 @dataclass
@@ -156,7 +154,6 @@ async def settle_lemma(
     key = (resolved_lemma.lemma, candidate.get("pos"))
     if dedup.taken(key):
         return SaveOutcome(SaveStatus.duplicate, key[0])
-    dedup.seen.add(key)
     if key[0] != candidate["lemma"]:
         candidate = {**candidate, "lemma": key[0]}
     return SettledCandidate(candidate, resolved_lemma.in_dictionary)
@@ -179,8 +176,8 @@ async def store_note(
     origin: str = "text",
 ) -> SaveOutcome:
     """Step 2: forms, schema, INSERT. `resolve_forms` is
-    ingest.resolve_note_forms; /add passes its own module's name for it, the
-    one its tests replace. `origin` goes to meta.origin (build_full_note)."""
+    ingest.resolve_note_forms, replaced in tests. `origin` goes to
+    meta.origin (build_full_note)."""
     candidate = settled.candidate
     logger.debug("event=add.candidate lemma=%s kind=%s", candidate["lemma"], candidate["kind"])
     resolved = None
@@ -222,7 +219,6 @@ async def store_note(
                 key[1],
             )
             return SaveOutcome(SaveStatus.duplicate, key[0])
-        dedup.seen.add(key)
 
     full_note = build_full_note(candidate, resolved, origin)
     try:

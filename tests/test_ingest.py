@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from conftest import log_fields
 
-from kielikaveri.db.models import Note, NoteKind
+from kielikaveri.db.models import Deck, Note, NoteKind
 from kielikaveri.ingest import (
     LLMNeededError,
     ResolvedLemma,
@@ -53,6 +53,8 @@ def test_canonical_key_lemmatizes_an_inflected_form_by_its_pos():
     # tulla first, which is only right for a verb.
     assert canonical_key("tulin", "substantiivi") == ("tuli", "substantiivi")
     assert canonical_key("tulin", "verbi") == ("tulla", "verbi")
+    # A capital the FST's lemma lacks: the lemma as the FST spells it.
+    assert canonical_key("Kirjasto", "substantiivi") == ("kirjasto", "substantiivi")
 
 
 def test_canonical_key_leaves_a_word_the_fst_does_not_know_unchanged():
@@ -857,37 +859,27 @@ def test_build_full_note_pattern_kind_gets_placeholder_forms():
 # --- existing_note_keys -------------------------------------------------------------
 
 
-async def test_existing_note_keys_scopes_to_the_user(session_factory):
+async def test_existing_note_keys_scopes_to_the_deck(session_factory):
+    # Dedup is per deck: the same word may live in another deck.
     async with session_factory() as session:
-        session.add(
-            Note(
-                id="n1",
-                user_id=1,
-                lemma="hakea",
-                pos="verbi",
-                translation_ru="искать",
-                example_fi="Haen töitä.",
-                example_ru="Я ищу работу.",
-                kind=NoteKind.word,
-                meta={},
+        decks = [Deck(user_id=1, name="Общая"), Deck(user_id=1, name="YKI")]
+        session.add_all(decks)
+        await session.flush()
+        for deck, lemma in zip(decks, ("hakea", "pitää"), strict=True):
+            session.add(
+                Note(
+                    user_id=1,
+                    deck_id=deck.id,
+                    lemma=lemma,
+                    pos="verbi",
+                    translation_ru="-",
+                    example_fi="-",
+                    example_ru="-",
+                    kind=NoteKind.word,
+                    meta={},
+                )
             )
-        )
-        session.add(
-            Note(
-                id="n2",
-                user_id=2,
-                lemma="pitää",
-                pos="verbi",
-                translation_ru="держать",
-                example_fi="Pidän tästä.",
-                example_ru="Мне это нравится.",
-                kind=NoteKind.word,
-                meta={},
-            )
-        )
         await session.commit()
-
-    async with session_factory() as session:
-        keys = await existing_note_keys(session, user_id=1)
+        keys = await existing_note_keys(session, 1, decks[0].id)
 
     assert keys == {("hakea", "verbi")}

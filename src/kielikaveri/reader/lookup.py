@@ -9,7 +9,7 @@ asked for: the Russian original is stored paragraph by paragraph next to the
 Finnish (chapters.source_paragraphs), so the model only names which of the
 original's numbered sentences the Finnish one renders, and those are shown -
 the author's words, not a translation back. Then ingest.resolve_note_lemma
-brings the lemma to the FST's, as /add does.
+brings the lemma to the FST's, as every save does.
 
 Colloquial words (puhekieli: mä, oon) get the literary lemma (minä, olla)
 and the form as the text spells it in `puhekieli` (plan, "Открытые вопросы").
@@ -66,9 +66,9 @@ _book_text_in_flight: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 
 class RedactBookText(logging.Filter):
-    """While a lookup runs in this task (and only in it - /add in the bot
-    is another task and keeps its full lines), cuts a record to its event
-    name: "event=resolve_note_lemma.corrected (details hidden)"."""
+    """While the user's text is in flight in this task (and only in it - a
+    lookup, the bot's texts and instructions set the flag), cuts a record to
+    its event name: "event=resolve_note_lemma.corrected (details hidden)"."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if _book_text_in_flight.get():

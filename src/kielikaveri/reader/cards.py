@@ -5,7 +5,7 @@ The client sends the word's place only, as for a lookup. Everything else is
 the server's: the lookup's answer (from lookup_cache, or a fresh lookup on a
 miss - same breaker, same errors), the chapter's deck ("<book> - гл.N",
 found by decks.chapter_id, created on the first ➕), the example (a piece of
-the book, reader/excerpt.py) and /add's own saving (cards_save): the FST's
+the book, reader/excerpt.py) and the shared saving (cards_save): the FST's
 lemma and forms, the schema, the dedup.
 
 The order saves money on a word already in the deck: the lemma is settled

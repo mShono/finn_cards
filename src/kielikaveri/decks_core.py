@@ -162,7 +162,7 @@ async def set_translation(
 
 def settle_lemma(note: Note, raw_value: str) -> str:
     """The lemma a typed value stands for. canonical_key() lemmatizes the
-    same way /add's dedup does (kind=pattern has pos=None and is returned
+    same way the save's dedup does (kind=pattern has pos=None and is returned
     unchanged - a pattern's "lemma" is the construction string itself, not
     something the FST can resolve)."""
     lemma, _pos = canonical_key(raw_value, note.pos)
@@ -179,9 +179,9 @@ def needs_forms(note: Note) -> bool:
 async def find_lemma_clash(session: AsyncSession, note: Note, new_lemma: str) -> Note | None:
     """Another note of the user with this lemma in the note's deck.
 
-    Deck-scoped, same as /add's dedup and uq_notes_user_deck_lemma_pos: the
-    same word in another deck is allowed (requested 03.09.2026), so an edit
-    must not refuse a rename /add would have let through."""
+    Deck-scoped, same as the save's dedup and uq_notes_user_deck_lemma_pos:
+    the same word in another deck is allowed (requested 03.09.2026), so an
+    edit must not refuse a rename a ➕ would have let through."""
     pos_filter = Note.pos.is_(None) if note.pos is None else Note.pos == note.pos
     deck_filter = Note.deck_id.is_(None) if note.deck_id is None else Note.deck_id == note.deck_id
     return await session.scalar(
@@ -252,7 +252,7 @@ async def save_lemma(
         await session.rollback()
         return None
     except IntegrityError as error:
-        # The clash lookup said this lemma was free, but a concurrent /add
+        # The clash lookup said this lemma was free, but a concurrent ➕
         # or edit took it in the meantime.
         if not is_note_duplicate_error(error):
             raise
