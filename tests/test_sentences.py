@@ -4,7 +4,7 @@ not taken from a book."""
 
 import pytest
 
-from kielikaveri.reader.sentences import sentence_of_word, sentences, split_sentences, word_span
+from kielikaveri.reader.sentences import sentence_of_word, split_sentences, word_span
 from kielikaveri.translate.fst_check import words
 
 
@@ -71,7 +71,7 @@ from kielikaveri.translate.fst_check import words
     ],
 )
 def test_sentences(text, expected):
-    assert sentences(text) == expected
+    assert [text[s:e] for s, e in split_sentences(text)] == expected
 
 
 def test_spans_cover_the_text_without_the_whitespace_between():

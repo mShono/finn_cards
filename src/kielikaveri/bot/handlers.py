@@ -32,10 +32,6 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
     resize_keyboard=True,
     is_persistent=True,
 )
-# Buttons of older keyboards, still cached by Telegram clients: "📚 Учить"
-# and "🗂 Колоды" (before П8) are answered as before (learn_entry,
-# decks_entry), "💬 Добавить" (before П11) with a hint (old_add_button).
-OLD_ADD_BUTTON_TEXT = "💬 Добавить"
 
 SEND_TEXT_HINT = (
     "Просто пришли текст на финском - сохраню его в 📄 Тексты, во «📥 Входящие»: "
@@ -79,14 +75,6 @@ HELP_TEXT = (
 @router.message(Command("help"))
 async def help_(message: Message) -> None:
     await message.answer(HELP_TEXT, reply_markup=MAIN_KEYBOARD)
-
-
-# The button left the keyboard in П11; a client that still shows it gets
-# the hint and the new keyboard, which replaces the cached one (otherwise
-# its Cyrillic would make it an instruction for the model).
-@router.message(F.text == OLD_ADD_BUTTON_TEXT)
-async def old_add_button(message: Message) -> None:
-    await message.answer(SEND_TEXT_HINT, reply_markup=MAIN_KEYBOARD)
 
 
 READER_NOT_CONFIGURED_TEXT = "Читалка не настроена."
@@ -146,10 +134,9 @@ async def read(message: Message, settings: Settings) -> None:
 
 
 # Learning lives in the Mini App (plan 2026-11-20-kirjakaveri-reader, П5):
-# the menu button and a typed /learn only hand out the button that opens it.
+# a typed /learn only hands out the button that opens it.
 # The bot's own review sessions are gone (У4).
 @router.message(Command("learn"))
-@router.message(F.text == "📚 Учить")
 async def learn_entry(message: Message, settings: Settings) -> None:
     if not settings.reader_url:
         await message.answer(READER_NOT_CONFIGURED_TEXT)
@@ -166,9 +153,8 @@ async def old_learn_button(callback: CallbackQuery) -> None:
 
 
 # Decks live in the Mini App too (plan 2026-11-20-kirjakaveri-reader, П6/К3):
-# the menu button and /decks only hand out the button that opens them.
+# a typed /decks only hands out the button that opens them.
 @router.message(Command("decks"))
-@router.message(F.text == "🗂 Колоды")
 async def decks_entry(message: Message, settings: Settings) -> None:
     if not settings.reader_url:
         await message.answer(READER_NOT_CONFIGURED_TEXT)

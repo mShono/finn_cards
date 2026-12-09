@@ -76,8 +76,6 @@ renders, also copied exactly.
 class Excerpt:
     example_fi: str
     example_ru: str
-    # False: the rule made it (the model's answer was not used).
-    from_model: bool
 
 
 def _end_mark(sentence: str) -> str:
@@ -132,7 +130,7 @@ def fallback(sentence: str, span: tuple[int, int], sentence_ru: str) -> Excerpt:
         None,
     )
     if index is None:  # unreachable: the word lies in a part with a word
-        return Excerpt(tidy(sentence, sentence), tidy(sentence_ru, sentence_ru), False)
+        return Excerpt(tidy(sentence, sentence), tidy(sentence_ru, sentence_ru))
     first = last = index
 
     def count() -> int:
@@ -144,7 +142,7 @@ def fallback(sentence: str, span: tuple[int, int], sentence_ru: str) -> Excerpt:
         else:
             first -= 1
     piece = sentence[parts[first][0] : parts[last][1]]
-    return Excerpt(tidy(piece, sentence), tidy(sentence_ru, sentence_ru), False)
+    return Excerpt(tidy(piece, sentence), tidy(sentence_ru, sentence_ru))
 
 
 async def make_excerpt(
@@ -212,7 +210,7 @@ async def make_excerpt(
     if not example_fi or not example_ru:
         logger.info("event=reader.excerpt_fallback reason=empty")
         return fallback(sentence, span, sentence_ru)
-    return Excerpt(example_fi, example_ru, True)
+    return Excerpt(example_fi, example_ru)
 
 
 def words_ru(text: str) -> list[str]:

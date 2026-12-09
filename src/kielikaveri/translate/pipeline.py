@@ -121,7 +121,6 @@ class Issue:
 class ChapterResult:
     chapter: Chapter
     draft: dict[int, str] = field(default_factory=dict)  # after translate
-    after_fst: dict[int, str] = field(default_factory=dict)
     final: dict[int, str] = field(default_factory=dict)
     fst_flags: dict[int, list[str]] = field(default_factory=dict)  # on the draft
     fst_sent: dict[int, list[str]] = field(default_factory=dict)  # sent to repair
@@ -523,7 +522,6 @@ async def translate_chapter(
             for fixed in answer["paragraphs"]:
                 if fixed["id"] in to_repair and fixed["fi"].strip():
                     current[fixed["id"]] = fixed["fi"]
-    result.after_fst = dict(current)
 
     if review:
         for ids in chapter_blocks:

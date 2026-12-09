@@ -75,7 +75,6 @@ async def test_verbatim_fragments_are_used():
 
     assert result.example_fi == "Vain isä käveli puutarhassa."
     assert result.example_ru == "Только отец бродил по саду."
-    assert result.from_model is True
     assert (usage.input, usage.output) == (100, 20)
     payload = json.loads(client.requests[0]["input"])
     assert payload == {"sentence_fi": FI, "word": "käveli", "original_ru": RU}
@@ -111,7 +110,6 @@ async def test_edges_are_cleaned_and_capitalized():
 async def test_anything_but_verbatim_with_the_word_falls_back(answer):
     result = await excerpt(FakeOpenAI(answer))
 
-    assert result.from_model is False
     assert result.example_fi == "Vain isä käveli puutarhassa."
     assert result.example_ru == RU + "."
 
@@ -123,7 +121,6 @@ async def test_the_same_word_elsewhere_in_the_sentence_is_not_enough():
 
     result = await excerpt(client, sentence, "oli", "Он был дома, когда мама работала", nth=1)
 
-    assert result.from_model is False
     assert result.example_fi == "Kun äiti oli töissä ja isä oli matkalla."
 
 
@@ -131,7 +128,6 @@ async def test_the_same_word_elsewhere_in_the_sentence_is_not_enough():
 async def test_a_broken_answer_falls_back(text):
     result = await excerpt(FakeOpenAI(text=text))
 
-    assert result.from_model is False
     assert result.example_fi == "Vain isä käveli puutarhassa."
 
 
@@ -140,7 +136,6 @@ async def test_an_openai_error_falls_back():
 
     result = await excerpt(client)
 
-    assert result.from_model is False
     assert result.example_fi == "Vain isä käveli puutarhassa."
 
 
