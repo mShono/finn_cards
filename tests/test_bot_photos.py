@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 import openai
 import pytest
 from aiogram import Bot
+from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import DeleteMessage, EditMessageText, SendMessage
 from aiogram.types import Chat, Document, InlineKeyboardMarkup, PhotoSize, Update
 from aiogram.types import Message as TgMessage
@@ -356,3 +357,14 @@ async def test_the_text_caption_and_file_ids_never_reach_the_log(bot, session_fa
     for line in lines:
         for secret in ("Kalle", "rannalla", "Hello", TITLE, "Секрет", "YKI", "p1", "p2"):
             assert secret not in line, (secret, line)
+
+
+async def test_a_failed_download_asks_to_send_again(bot, session_factory):
+    bot.download.side_effect = TelegramNetworkError(method=MagicMock(), message="timeout")
+
+    sent = await bot.feed(bot.photo("p1"))
+
+    assert replies(sent)[-1].text == (
+        "Не получилось распознать фото - ничего не сохранила. Пришли ещё раз."
+    )
+    assert bot.fake.requests == []
