@@ -75,6 +75,14 @@ class CallBreaker:
         if self._daily_max_calls is not None:
             self._day_calls.append(now)
 
+    def daily_left(self, now: datetime) -> int | None:
+        """Calls the daily cap still lets through (None: no cap) - for work
+        that must be refused whole rather than cut off half done."""
+        if self._daily_max_calls is None:
+            return None
+        _prune(self._day_calls, now - DAY)
+        return max(0, self._daily_max_calls - len(self._day_calls))
+
     def seed_daily(self, times: Iterable[datetime], now: datetime) -> int:
         """Count calls made before a restart against the daily cap: one
         timestamp per call. Only the daily window is seeded - the rate
