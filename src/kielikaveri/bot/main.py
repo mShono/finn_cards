@@ -14,6 +14,7 @@ from kielikaveri.bot.books import send_chapter_event
 from kielikaveri.bot.handlers import router
 from kielikaveri.bot.instructions import router as instructions_router
 from kielikaveri.bot.middleware import RequestLoggingMiddleware, WhitelistMiddleware
+from kielikaveri.bot.photos import router as photos_router
 from kielikaveri.bot.texts import router as texts_router
 from kielikaveri.config import Settings, load_settings
 from kielikaveri.db.engine import make_engine, make_session_factory
@@ -67,6 +68,9 @@ def build_dispatcher(whitelist: set[int]) -> Dispatcher:
     # decks_entry, delete_entry). bot/decks.py and bot/edit.py are gone
     # (П6/К4); their old buttons are answered by the core router.
     dp.include_router(router)
+    # Photos and images sent as files (П11, Т3) before books: the books
+    # router takes every other document.
+    dp.include_router(photos_router)
     dp.include_router(books_router)
     # Russian (any Cyrillic) is an instruction (П11, Т4), before the texts
     # router takes every other plain text: Finnish and English (Т2).
@@ -96,6 +100,13 @@ async def run(settings: Settings) -> None:
     # not reset per handler call, or it could never trip.
     breaker = CallBreaker(
         settings.breaker_max_calls, timedelta(minutes=settings.breaker_window_minutes)
+    )
+
+    # Photos of text (ocr.py): the bot's window, a daily cap in pages.
+    ocr_breaker = CallBreaker(
+        settings.breaker_max_calls,
+        timedelta(minutes=settings.breaker_window_minutes),
+        daily_max_calls=settings.ocr_daily_max_pages,
     )
 
     # Same process, own breaker (plan 2026-11-20-kirjakaveri-reader, "Старт П1").
@@ -129,6 +140,7 @@ async def run(settings: Settings) -> None:
             session_factory=session_factory,
             settings=settings,
             breaker=breaker,
+            ocr_breaker=ocr_breaker,
             translator=translator,
         )
     finally:
