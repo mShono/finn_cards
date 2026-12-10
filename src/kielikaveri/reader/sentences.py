@@ -135,10 +135,6 @@ def _strip(text: str, start: int, end: int) -> tuple[int, int]:
     return start, end
 
 
-def sentences(text: str) -> list[str]:
-    return [text[s:e] for s, e in split_sentences(text)]
-
-
 def word_span(text: str, index: int) -> tuple[int, int] | None:
     """Offsets of words(text)[index] - computed from split_words(), so it is
     exactly the word the reader's data-i names. None if there is no such word."""

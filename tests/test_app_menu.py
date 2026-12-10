@@ -40,7 +40,6 @@ from kielikaveri.bot.handlers import (
     MAIN_KEYBOARD,
     OLD_PICKER_TEXT,
     READER_NOT_CONFIGURED_TEXT,
-    SEND_TEXT_HINT,
     UNKNOWN_COMMAND_TEXT,
     help_,
     with_query_param,
@@ -196,9 +195,7 @@ SEARCH_URL = READER_URL + "?screen=search"
         (APP_BUTTON_TEXT, APP_ENTRY_TEXT, (APP_BUTTON, READER_URL)),
         ("/read", "Открываю читалку:", ("📖 Открыть читалку", READER_URL)),
         ("/learn", LEARN_ENTRY_TEXT, ("📚 Учить", LEARN_URL)),
-        ("📚 Учить", LEARN_ENTRY_TEXT, ("📚 Учить", LEARN_URL)),
         ("/decks", DECKS_ENTRY_TEXT, ("🗂 Колоды", DECKS_URL)),
-        ("🗂 Колоды", DECKS_ENTRY_TEXT, ("🗂 Колоды", DECKS_URL)),
         ("/delete", DELETE_ENTRY_TEXT, ("🔎 Найти слово", SEARCH_URL)),
         ("/delete hakea", DELETE_ENTRY_TEXT, ("🔎 Найти слово", SEARCH_URL + "&q=hakea")),
     ],
@@ -213,8 +210,8 @@ async def test_entries_answer_with_an_inline_web_app_button_to_their_screen(
     assert routed["openai"].requests == []
 
 
-# One per handler: a command and its keyboard text share it.
-@pytest.mark.parametrize("text", ["/app", "/read", "📚 Учить", "🗂 Колоды", "/delete x"])
+# One per handler.
+@pytest.mark.parametrize("text", ["/app", "/read", "/learn", "/decks", "/delete x"])
 async def test_entries_without_reader_url_say_not_configured(routed, text):
     sent = await routed["send"](text, reader_url="")
 
@@ -242,7 +239,7 @@ async def test_typed_delete_url_encodes_the_word(routed, text, q):
 
 
 async def test_learn_entry_url_keeps_a_query_already_in_reader_url(routed):
-    sent = await routed["send"]("📚 Учить", reader_url="https://reader.example/?v=2")
+    sent = await routed["send"]("/learn", reader_url="https://reader.example/?v=2")
 
     ((_button, url),) = web_app_buttons(sent[0])
     assert parse_qs(urlsplit(url).query) == {"v": ["2"], "screen": ["learn"]}
@@ -264,7 +261,7 @@ def test_with_query_param_keeps_the_rest_of_the_url(url, expected):
 
 async def test_decks_entry_creates_no_deck(routed):
     # The bot's old list created «Общая» - now the reader's GET /api/decks does
-    await routed["send"]("🗂 Колоды")
+    await routed["send"]("/decks")
 
     async with routed["session_factory"]() as session:
         assert (await session.scalars(select(Deck))).all() == []
@@ -330,12 +327,3 @@ async def test_known_commands_are_not_unknown(routed, text):
 
     assert replies
     assert UNKNOWN_COMMAND_TEXT not in replies
-
-
-# --- the old keyboard's 💬 Добавить --------------------------------------------
-
-
-async def test_old_add_button_hints(routed):
-    sent = await routed["send"]("💬 Добавить")
-
-    assert [m.text for m in sent] == [SEND_TEXT_HINT]
