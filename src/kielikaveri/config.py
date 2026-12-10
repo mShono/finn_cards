@@ -43,6 +43,18 @@ class Settings(BaseSettings):
     # 60 s a reply in the chat gets.
     translate_timeout_seconds: float = 300.0
 
+    # Photos of Finnish text (ocr.py, П11 Т3): one call per page. Empty
+    # model - openai_text_model (gpt-5.6-terra takes images, checked
+    # 10.12.2026). Own breaker: the bot's window, and a daily cap in
+    # pages (retries count too - each is paid), ~$0.015 a page.
+    openai_ocr_model: str = ""
+    ocr_daily_max_pages: int = 60
+    # A page is read in tens of seconds; the SDK itself never retries
+    # (ocr.py retries once, under the breaker).
+    ocr_timeout_seconds: float = 120.0
+    # An image sent as a file; a photo is never this big.
+    ocr_max_image_bytes: int = 10_000_000
+
     # The reader (word lookup, TTS) has its own breaker too (plan
     # 2026-11-20-kirjakaveri-reader, И6): a learner easily taps 60 words in
     # 10 minutes at reading pace, and that must not starve the bot's own
