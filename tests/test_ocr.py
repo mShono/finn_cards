@@ -265,8 +265,10 @@ async def test_the_text_never_reaches_the_log(session_factory, caplog):
         await run(session_factory, fake, ["en"])
 
     lines = [r.getMessage() for r in caplog.records if r.name.startswith("kielikaveri")]
-    assert any("event=ocr.done outcome=saved pages=2 calls=3" in line for line in lines)
-    assert any("event=ocr.done outcome=other" in line for line in lines)
+    assert any(
+        "event=ocr.done user_id=None outcome=saved pages=2 calls=3" in line for line in lines
+    )
+    assert any("event=ocr.done user_id=None outcome=other" in line for line in lines)
     for line in lines:
         for secret in ("Kalle", "rannalla", "pullon", "Secret", TITLE, "base64", "cDE"):
             assert secret not in line, (secret, line)

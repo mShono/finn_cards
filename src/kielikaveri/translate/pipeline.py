@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from openai import AsyncOpenAI
 
 from kielikaveri.llm.breaker import CallBreaker
+from kielikaveri.logging_context import user_id_var
 from kielikaveri.translate.chapters import Book, Chapter
 from kielikaveri.translate.fst_check import likely_names, unknown_words
 
@@ -335,7 +336,9 @@ async def _call(
     seconds = time.monotonic() - start
     usage.add(response, seconds)
     logger.info(
-        "event=llm.response op=%s model=%s duration_ms=%d input_tokens=%d output_tokens=%d",
+        "event=llm.response user_id=%s op=%s model=%s duration_ms=%d input_tokens=%d "
+        "output_tokens=%d",
+        user_id_var.get(),
         op,
         model,
         int(seconds * 1000),

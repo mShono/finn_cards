@@ -17,7 +17,6 @@ from aiogram.types import Chat, Document, InlineKeyboardMarkup, Update
 from aiogram.types import Message as TgMessage
 from bot_helpers import (
     RecordingSession,
-    make_breaker,
     make_settings,
     routed_dispatcher,
     tg_callback_update,
@@ -49,6 +48,7 @@ from kielikaveri.instructions import (
     RENAME,
     TEXT_ACTION,
 )
+from kielikaveri.llm.breaker import UserBreakers
 from kielikaveri.reader.fi_lookup import FI_LOOKUP_SCHEMA_NAME
 from kielikaveri.reader.fi_phrase import FI_PHRASE_SCHEMA_NAME
 from kielikaveri.texts_core import TITLE_SCHEMA_NAME
@@ -192,6 +192,7 @@ async def routed(session_factory, monkeypatch):
     bot = Bot(token="42:TEST", session=telegram)
     translator = MagicMock()
     settings = {"value": make_settings(reader_url=READER_URL)}
+    breakers = UserBreakers(60, timedelta(minutes=10))
 
     async def feed(update) -> list[SendMessage]:
         since = len(telegram.sent)
@@ -200,7 +201,8 @@ async def routed(session_factory, monkeypatch):
             update,
             session_factory=session_factory,
             settings=settings["value"],
-            breaker=make_breaker(),
+            # As bot/main.py passes it: per user (Р1).
+            breakers=breakers,
             translator=translator,
         )
         return [m for m in telegram.sent[since:] if isinstance(m, SendMessage)]
@@ -572,7 +574,7 @@ async def test_the_users_text_never_reaches_the_log(routed, caplog):
         and (r.name.startswith(("kielikaveri", "finn_cards")) or r.levelno >= logging.INFO)
     ]
     assert any("event=texts.create" in line for line in lines)
-    assert any("event=texts.chat_card status=saved" in line for line in lines)
+    assert any("event=texts.chat_card user_id=1 status=saved" in line for line in lines)
     secrets = [
         "Huomenna",
         "lunta",
@@ -753,7 +755,7 @@ async def test_an_instructions_text_never_reaches_the_log(routed, caplog, monkey
     assert any(
         "event=instructions.text_action action=move_to_folder done=True" in line for line in lines
     )
-    assert any("event=texts.chat_card status=saved" in line for line in lines)
+    assert any("event=texts.chat_card user_id=1 status=saved" in line for line in lines)
     for line in lines:
         for secret in ("дома", "Kela", "talo", "Olen", "himas", "Обратно", LONG_FI_TITLE):
             assert secret not in line, (secret, line)

@@ -48,6 +48,7 @@ from kielikaveri.db.models import BookChapter, LookupCache
 from kielikaveri.import_cards import SCHEMA_PATH
 from kielikaveri.ingest import resolve_note_lemma
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
+from kielikaveri.logging_context import user_id_var
 from kielikaveri.reader.sentences import sentence_of_word, split_sentences, word_span
 from kielikaveri.reader.warmup import Warmup
 
@@ -420,9 +421,10 @@ async def lookup(
         usage.input += tokens.input
         usage.output += tokens.output
     logger.info(
-        "event=reader.lookup chapter_id=%s paragraph=%d token=%d cached=%s "
+        "event=reader.lookup user_id=%s chapter_id=%s paragraph=%d token=%d cached=%s "
         "input_tokens=%d output_tokens=%d in_dictionary=%s fst_flagged=%s puhekieli=%s "
         "llm_ms=%d resolve_ms=%d choose_lemma=%d idle_s=%d warm=%d duration_ms=%d",
+        user_id_var.get(),
         target.chapter_id,
         target.paragraph,
         target.token,

@@ -12,6 +12,11 @@ the optional daily cap (a rolling 24 hours) bounds the total, which matters
 for the book translator, where every chapter is real money. The daily
 window lives in memory, so after a restart the translator seeds it with the
 calls of the chapters it finished in the last 24 hours (seed_daily).
+
+Per user (plan 2026-11-20-kirjakaveri-reader, Р1): every limit - the rate
+window and the daily cap - is counted for each user on their own, with the
+same numbers for everyone (UserBreakers). One user's loop or spent day
+never stops another's calls.
 """
 
 from __future__ import annotations
@@ -36,9 +41,15 @@ class BudgetExceededError(CircuitOpenError):
 
 class CallBreaker:
     def __init__(
-        self, max_calls: int, window: timedelta, daily_max_calls: int | None = None
+        self,
+        max_calls: int,
+        window: timedelta,
+        daily_max_calls: int | None = None,
+        user_id: int | None = None,
     ) -> None:
         self._max_calls = max_calls
+        # Only for the log lines: whose limit tripped.
+        self._user_id = user_id
         self._window = window
         self._daily_max_calls = daily_max_calls
         self._calls: deque[datetime] = deque()
@@ -57,15 +68,20 @@ class CallBreaker:
         _prune(self._day_calls, now - DAY)
         # Daily first: when both are over, "try tomorrow" is the true answer.
         if self._daily_max_calls is not None and len(self._day_calls) >= self._daily_max_calls:
-            logger.warning("event=breaker.daily_trip daily_max_calls=%d", self._daily_max_calls)
+            logger.warning(
+                "event=breaker.daily_trip daily_max_calls=%d user_id=%s",
+                self._daily_max_calls,
+                self._user_id,
+            )
             raise BudgetExceededError(
                 f"more than {self._daily_max_calls} OpenAI calls in 24 hours - stopped"
             )
         if len(self._calls) >= self._max_calls:
             logger.warning(
-                "event=breaker.trip max_calls=%d window_minutes=%s",
+                "event=breaker.trip max_calls=%d window_minutes=%s user_id=%s",
                 self._max_calls,
                 self._window,
+                self._user_id,
             )
             raise CircuitOpenError(
                 f"more than {self._max_calls} OpenAI calls in {self._window} - stopped"
@@ -94,6 +110,30 @@ class CallBreaker:
         merged = sorted([*self._day_calls, *(t for t in times if t >= cutoff)])
         self._day_calls = deque(merged)
         return len(self._day_calls)
+
+
+class UserBreakers:
+    """One CallBreaker per user, made on the user's first call, all with
+    the same limits. Lives as long as the process, like a single breaker
+    did: a fresh one per request could never trip. Only whitelisted users
+    get this far, so the dict stays as small as the whitelist."""
+
+    def __init__(
+        self, max_calls: int, window: timedelta, daily_max_calls: int | None = None
+    ) -> None:
+        self._max_calls = max_calls
+        self._window = window
+        self._daily_max_calls = daily_max_calls
+        self._by_user: dict[int, CallBreaker] = {}
+
+    def for_user(self, user_id: int) -> CallBreaker:
+        breaker = self._by_user.get(user_id)
+        if breaker is None:
+            breaker = CallBreaker(
+                self._max_calls, self._window, self._daily_max_calls, user_id=user_id
+            )
+            self._by_user[user_id] = breaker
+        return breaker
 
 
 def _prune(calls: deque[datetime], cutoff: datetime) -> None:

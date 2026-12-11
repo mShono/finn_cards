@@ -15,7 +15,12 @@ from test_books import (  # noqa: F401 - fixtures are used by name
 from kielikaveri.bot.books import failure_reason, send_chapter_event
 from kielikaveri.config import Settings
 from kielikaveri.db.models import ChapterStatus
-from kielikaveri.llm.breaker import BudgetExceededError, CallBreaker, CircuitOpenError
+from kielikaveri.llm.breaker import (
+    BudgetExceededError,
+    CallBreaker,
+    CircuitOpenError,
+    UserBreakers,
+)
 from kielikaveri.llm.client import make_client
 from kielikaveri.translate.worker import Translator
 
@@ -95,7 +100,7 @@ async def test_daily_cap_fails_the_chapter_with_its_own_reason(session_factory):
         session_factory,
         lambda: client,
         "m",
-        CallBreaker(100, timedelta(minutes=10), daily_max_calls=0),
+        UserBreakers(100, timedelta(minutes=10), daily_max_calls=0),
         notify,
     )
 

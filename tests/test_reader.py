@@ -22,7 +22,7 @@ from sqlalchemy import update
 from kielikaveri.db.books import chapter_by_number, store_book
 from kielikaveri.db.models import BookChapter, Card, CardType, ChapterStatus, Deck, Note, NoteKind
 from kielikaveri.llm.breaker import BudgetExceededError, CircuitOpenError
-from kielikaveri.reader.app import READER_BREAKER, WARMUP, make_app
+from kielikaveri.reader.app import READER_BREAKERS, WARMUP, make_app
 from kielikaveri.reader.auth import AuthError, user_id_from_header
 from kielikaveri.translate.chapters import split_book
 from kielikaveri.translate.fst_check import split_words, words
@@ -110,7 +110,8 @@ def test_refused_init_data(make_value, reason, token):
 def test_the_readers_breaker_has_its_own_default_limits():
     """150 OpenAI calls in 10 minutes and 400 a day: the reader's own
     limits from Settings' defaults (the bot's breaker stops at 60)."""
-    breaker = make_app(MagicMock(), make_settings(bot_token=TOKEN), MagicMock())[READER_BREAKER]
+    app = make_app(MagicMock(), make_settings(bot_token=TOKEN), MagicMock())
+    breaker = app[READER_BREAKERS].for_user(1)
     start = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
     for _ in range(150):
         breaker.check(start)
@@ -411,7 +412,7 @@ async def test_a_spent_breaker_is_503_before_any_call(
 ):
     fake, tts = FakeOpenAI({}), speech_client()
     app = build_app(session_factory, tmp_path, client=fake, tts=tts, **{limit: 1})
-    app[READER_BREAKER].check(datetime.now(UTC))  # the one call is spent
+    app[READER_BREAKERS].for_user(OWNER).check(datetime.now(UTC))  # the one call is spent
     async with TestClient(TestServer(app)) as client:
         for path, r in await ask_everything_that_needs_openai(client, chapters.done):
             assert (r.status, await r.json()) == (503, {"reason": reason}), path

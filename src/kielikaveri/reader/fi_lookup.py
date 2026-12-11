@@ -42,6 +42,7 @@ from kielikaveri.cards_save import Usage
 from kielikaveri.db.models import BookChapter, LookupCache
 from kielikaveri.ingest import resolve_note_lemma
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
+from kielikaveri.logging_context import user_id_var
 from kielikaveri.reader.lookup import (
     LOOKUP_SCHEMA,
     MARK_CLOSE,
@@ -368,9 +369,10 @@ async def lookup_fi(
         usage.input += tokens.input
         usage.output += tokens.output
     logger.info(
-        "event=reader.lookup_fi chapter_id=%s paragraph=%d token=%d cached=%s "
+        "event=reader.lookup_fi user_id=%s chapter_id=%s paragraph=%d token=%d cached=%s "
         "sentence_cached=%s input_tokens=%d output_tokens=%d in_dictionary=%s "
         "fst_flagged=%s duration_ms=%d",
+        user_id_var.get(),
         target.chapter_id,
         target.paragraph,
         target.token,
