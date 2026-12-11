@@ -319,7 +319,14 @@ class _Zip:
         try:
             self._zip = zipfile.ZipFile(io.BytesIO(raw))
             infos = self._zip.infolist()
-        except (zipfile.BadZipFile, zipfile.LargeZipFile, ValueError, EOFError, OSError):
+        except (
+            zipfile.BadZipFile,
+            zipfile.LargeZipFile,
+            struct.error,
+            ValueError,
+            EOFError,
+            OSError,
+        ):
             raise BrokenBookError("bad_zip") from None
         if len(infos) > MAX_ZIP_FILES:
             raise TooLargeError("zip_files")
@@ -347,7 +354,16 @@ class _Zip:
                 # Never more than the directory promised: ZipExtFile stops
                 # at file_size, and the +1 tells a lying entry apart.
                 data = member.read(info.file_size + 1)
-        except (zipfile.BadZipFile, zlib.error, EOFError, OSError, NotImplementedError):
+        except (
+            zipfile.BadZipFile,
+            zlib.error,
+            struct.error,
+            ValueError,
+            EOFError,
+            OSError,
+            NotImplementedError,
+            RuntimeError,
+        ):
             raise BrokenBookError("bad_zip") from None
         if len(data) > info.file_size:
             raise BrokenBookError("bad_zip")
@@ -497,17 +513,18 @@ def _fb2_drafts(
         title = _fb2_title(section)
         if len(ancestors) + 1 < levels and _fb2_has_titled_sections(section):
             # A part: what stands before its first section (its epigraph)
-            # opens its first chapter.
+            # opens its first chapter, text after a section continues it.
             intro: list[str] = []
-            for child in section:
-                if _local(child.tag) == "section":
-                    break
-                if _local(child.tag) != "title":
-                    _fb2_paragraphs_of(child, intro)
             start = len(drafts)
-            _fb2_drafts(_children(section, "section"), levels, (*ancestors, title or "…"), drafts)
-            if len(drafts) > start:
-                drafts[start].paragraphs[:0] = intro
+            for child in section:
+                tag = _local(child.tag)
+                if tag == "section":
+                    _fb2_drafts([child], levels, (*ancestors, title or "…"), drafts)
+                elif tag != "title":
+                    _fb2_paragraphs_of(
+                        child, drafts[-1].paragraphs if len(drafts) > start else intro
+                    )
+            drafts[start].paragraphs[:0] = intro
             continue
         paragraphs: list[str] = []
         for child in section:

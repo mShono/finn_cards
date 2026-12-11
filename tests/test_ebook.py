@@ -72,6 +72,7 @@ def test_fb2_parts_hold_chapters_and_inner_untitled_sections_stay_inside():
             "<epigraph><p>Эпиграф части.</p></epigraph>",
             section("Глава 1", p("Первая."), section(None, p("Сцена внутри главы."))),
             section("Глава 2", p("Вторая.")),
+            p("После глав части."),
         )
         + section("Часть вторая", section("Глава 3", p("Третья.")))
     )
@@ -86,9 +87,10 @@ def test_fb2_parts_hold_chapters_and_inner_untitled_sections_stay_inside():
         (2, "Часть первая", "Глава 2"),
         (3, "Часть вторая", "Глава 3"),
     ]
-    # The part's epigraph opens its first chapter; an untitled inner section
-    # is part of the chapter.
+    # The part's epigraph opens its first chapter, its text after a chapter
+    # continues it; an untitled inner section is part of the chapter.
     assert chapters[0].paragraphs == ["Эпиграф части.", "Первая.", "Сцена внутри главы."]
+    assert chapters[1].paragraphs == ["Вторая.", "После глав части."]
     assert parsed.book.front_matter == [
         "Аннотация книги.",
         "Автор",
