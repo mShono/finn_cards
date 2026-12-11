@@ -132,7 +132,7 @@ async def edit_lemma(
         except (CircuitOpenError, openai.APIError):
             resolved = None
     async with session_factory() as session:
-        return await save_lemma(session, note_id, new_lemma, resolved, NOW)
+        return await save_lemma(session, OWNER, note_id, new_lemma, resolved, NOW)
 
 
 # --- the deck list ---------------------------------------------------------------------
@@ -436,7 +436,7 @@ async def test_the_same_lemma_saved_without_forms_keeps_its_forms(session_factor
     await add_note(session_factory, lemma="mennä", translation_ru="идти", meta=dict(meta))
 
     async with session_factory() as session:
-        await save_lemma(session, "n1", "mennä", None, NOW)
+        await save_lemma(session, OWNER, "n1", "mennä", None, NOW)
 
     note = await load(session_factory)
     assert (note.lemma, note.meta) == ("mennä", meta)
@@ -547,9 +547,20 @@ async def test_a_clash_under_the_resolved_pos_keeps_the_old_note(session_factory
     assert (note.lemma, note.pos, note.meta) == ("hakea", "verbi", hakea_meta)
 
 
+async def test_save_lemma_of_someone_elses_note_is_none_and_changes_nothing(session_factory):
+    """Р1: checked in save_lemma itself, not only by the reader before it."""
+    await add_note(session_factory, lemma="talo", translation_ru="дом")
+
+    async with session_factory() as session:
+        assert await save_lemma(session, STRANGER, "n1", "kissa", None, NOW) is None
+        await session.commit()
+
+    assert (await load(session_factory)).lemma == "talo"
+
+
 async def test_save_lemma_of_a_deleted_note_is_none(session_factory):
     async with session_factory() as session:
-        assert await save_lemma(session, "gone", "talo", None, NOW) is None
+        assert await save_lemma(session, OWNER, "gone", "talo", None, NOW) is None
 
 
 # --- deleting a word -------------------------------------------------------------------

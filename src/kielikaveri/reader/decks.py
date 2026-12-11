@@ -361,7 +361,9 @@ async def _set_lemma(
 
     async with session_factory() as db:
         try:
-            saved = await decks_core.save_lemma(db, note_id, new_lemma, resolved, datetime.now(UTC))
+            saved = await decks_core.save_lemma(
+                db, user_id, note_id, new_lemma, resolved, datetime.now(UTC)
+            )
         except DuplicateNoteError:
             logger.info("event=decks.lemma_clash_race note_id=%s source=reader", note_id)
             raise ConflictError("duplicate", {"lemma": new_lemma}) from None

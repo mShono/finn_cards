@@ -87,8 +87,11 @@ def _is_chapter_deck_duplicate_error(error: IntegrityError) -> bool:
     return "decks.chapter_id" in str(error.orig)
 
 
-async def _find_chapter_deck(session: AsyncSession, chapter_id: str) -> Deck | None:
-    return await session.scalar(select(Deck).where(Deck.chapter_id == chapter_id))
+async def _find_chapter_deck(session: AsyncSession, user_id: int, chapter_id: str) -> Deck | None:
+    # user_id too, though a chapter has one owner: defence in depth (Р1).
+    return await session.scalar(
+        select(Deck).where(Deck.chapter_id == chapter_id, Deck.user_id == user_id)
+    )
 
 
 async def get_or_create_chapter_deck(
@@ -108,7 +111,7 @@ async def get_or_create_chapter_deck(
     intact), and the winner's deck is selected again. Any other
     IntegrityError is re-raised.
     """
-    deck = await _find_chapter_deck(session, chapter.id)
+    deck = await _find_chapter_deck(session, user_id, chapter.id)
     if deck is not None:
         return deck
     try:
@@ -118,7 +121,7 @@ async def get_or_create_chapter_deck(
     except IntegrityError as error:
         if not _is_chapter_deck_duplicate_error(error):
             raise
-        deck = await _find_chapter_deck(session, chapter.id)
+        deck = await _find_chapter_deck(session, user_id, chapter.id)
         if deck is None:
             raise
     return deck

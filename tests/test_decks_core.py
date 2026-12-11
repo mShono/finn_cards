@@ -201,7 +201,7 @@ async def test_a_note_deleted_with_its_deck_meanwhile_is_none(session_factory, c
         elif case == "translation":
             result = await set_translation(session, OWNER, "n", "дом")
         else:
-            result = await save_lemma(session, "n", "kissa", None, NOW)
+            result = await save_lemma(session, OWNER, "n", "kissa", None, NOW)
     assert result is None
     assert await count(session_factory, Note) == 0
 
