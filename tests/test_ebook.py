@@ -102,7 +102,8 @@ def test_fb2_parts_hold_chapters_and_inner_untitled_sections_stay_inside():
 def test_fb2_drops_footnotes_pictures_and_binaries():
     body = section(
         "Глава 1",
-        '<p>Текст<a l:href="#n1" type="note">[1]</a> дальше.<image l:href="#pic"/></p>',
+        '<p>Текст<a l:href="#n1" type="note">[1]</a> <emphasis>дальше</emphasis>.'
+        '<image l:href="#pic"/></p>',
         '<image l:href="#pic"/>',
         "<table><tr><td>Ячейка</td></tr></table>",
         "<p>Мягкий пере­нос и неразрывный пробел.</p>",
@@ -185,7 +186,7 @@ def _two_in_one_book(**kwargs) -> bytes:
     third in its own, then endnotes."""
     chapters = xhtml(
         '<h2 id="c1">Глава 1</h2>'
-        '<p>Начало<a epub:type="noteref" href="notes.xhtml#n1">1</a> главы.</p>'
+        '<p>Начало<a epub:type="noteref" href="notes.xhtml#n1">1</a> <em>главы</em>.</p>'
         "<p>Строка стиха<br/>вторая строка</p>"
         '<aside epub:type="footnote" id="fn"><p>Сноска внизу.</p></aside>'
         '<div class="text"><p>Мягкий пере&shy;нос и&nbsp;пробел.</p></div>'
@@ -299,6 +300,16 @@ def test_encrypted_epub_is_drm_but_font_obfuscation_is_not(algorithm, refused):
         assert parse_ebook(raw).book.chapters
 
 
+def test_password_protected_zip_is_drm():
+    raw = bytearray(zipped({"kirja.fb2": fb2(section("Глава 1", p()))}))
+    # Bit 0 of the flags, local header and central directory: "encrypted".
+    raw[raw.find(b"PK\x03\x04") + 6] |= 0x1
+    raw[raw.find(b"PK\x01\x02") + 8] |= 0x1
+
+    with pytest.raises(DrmError):
+        parse_ebook(bytes(raw))
+
+
 # --- hostile and broken files ------------------------------------------------------
 
 
@@ -401,8 +412,9 @@ def test_huge_xml_is_refused_while_parsing(monkeypatch, cap, reason):
         fb2(section("Глава 1", p()))[:-40],  # cut short
         zipped({"readme.txt": "no book here"}),
         b"%PDF-1.7\n" + b"\x00" * 100,
+        b'<?xml version="1.0"?><html><body><p>x</p></body></html>',
     ],
-    ids=["broken_zip", "broken_xml", "zip_without_book", "not_a_book"],
+    ids=["broken_zip", "broken_xml", "zip_without_book", "not_a_book", "xml_not_fb2"],
 )
 def test_broken_file_is_a_broken_book_not_a_traceback(raw):
     with pytest.raises(BrokenBookError):
