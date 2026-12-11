@@ -5,6 +5,7 @@ text is copied word for word is not tested here - the request, the joins,
 the refusals, the daily cap and the logs are. The FST is real."""
 
 import base64
+import json
 import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
@@ -132,12 +133,35 @@ async def test_an_album_is_read_page_by_page_into_one_text(session_factory):
         (["Hän sanoi: »Tule.»"], ["ja lähti."], ["Hän sanoi: »Tule.»", "ja lähti."]),
         # A capital letter: a new paragraph (a heading, a new sentence).
         (["Luku 1"], ["Kalle asui talossa."], ["Luku 1", "Kalle asui talossa."]),
+        # After a comma the next page goes on even with a name (11.12.2026:
+        # "…Inarissa," + "Enontekiöllä …" were two paragraphs).
+        (
+            ["Utsjoella, Inarissa,"],
+            ["Enontekiöllä saame on virallinen kieli."],
+            ["Utsjoella, Inarissa, Enontekiöllä saame on virallinen kieli."],
+        ),
+        # A hyphen before a capital is the word's own: kept, no space.
+        (["Hän asuu Pohjois-"], ["Suomessa."], ["Hän asuu Pohjois-Suomessa."]),
         # An empty page joins nothing.
         (["ja hän"], [], ["ja hän"]),
     ],
 )
 def test_pages_are_joined_by_code_across_the_page_break(first, second, joined):
     assert ocr.join_pages([first, second]) == joined
+
+
+@pytest.mark.parametrize(
+    ("raw", "clean"),
+    [
+        # Two lines the model glued (11.12.2026): the space is put back.
+        ("Norjan Lapissa.Saamelaisalueilla eli", "Norjan Lapissa. Saamelaisalueilla eli"),
+        ("Tule!Nyt heti?Kyllä", "Tule! Nyt heti? Kyllä"),
+        # Not a glued sentence: an address, an abbreviation, a time.
+        ("Katso kela.fi tai U.S.A klo 12.30", "Katso kela.fi tai U.S.A klo 12.30"),
+    ],
+)
+def test_a_sentence_glued_to_the_next_gets_its_space(raw, clean):
+    assert ocr.parse_page(json.dumps(fi([raw]))).paragraphs == [clean]
 
 
 @pytest.mark.parametrize(
