@@ -76,6 +76,7 @@ from finn_cards.morphology import analyze, lemmatize, reading_lemma
 from kielikaveri.cards_save import DedupState, Usage, save_candidate
 from kielikaveri.db.models import Book, BookChapter, LookupCache, NoteKind
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
+from kielikaveri.logging_context import user_id_var
 from kielikaveri.reader.cards import CardResult, save_in_chapter_deck
 from kielikaveri.reader.lookup import (
     MARK_CLOSE,
@@ -738,9 +739,10 @@ async def phrase(
         usage.input += tokens.input
         usage.output += tokens.output
     logger.info(
-        "event=reader.phrase %s words=%d cached=%s input_tokens=%d output_tokens=%d "
+        "event=reader.phrase user_id=%s %s words=%d cached=%s input_tokens=%d output_tokens=%d "
         "is_idiom=%s unknown_words=%d breakdown=%d no_lemma=%d note=%s suggestion=%s "
         "duration_ms=%d",
+        user_id_var.get(),
         target.ids,
         target.end - target.start + 1,
         cached is not None,
@@ -848,7 +850,9 @@ async def add_phrase_card(
     finally:
         _book_text_in_flight.reset(flag)
         logger.info(
-            "event=reader.phrase_card %s status=%s input_tokens=%d output_tokens=%d duration_ms=%d",
+            "event=reader.phrase_card user_id=%s %s status=%s input_tokens=%d output_tokens=%d "
+            "duration_ms=%d",
+            user_id_var.get(),
             target.ids,
             status,
             usage.input,

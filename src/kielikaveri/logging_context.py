@@ -23,6 +23,14 @@ from contextvars import ContextVar
 
 trace_id_var: ContextVar[str] = ContextVar("trace_id", default="-")
 
+# Whose request this is (plan 2026-11-20-kirjakaveri-reader, Р1): set by
+# the bot's RequestLoggingMiddleware, the reader's check_init_data and the
+# translator per chapter, read by every line about OpenAI tokens - so the
+# spend per user comes out of the journal with one grep. A task started
+# inside a request (the reader's warm-up, the photo album's collector)
+# inherits it with the rest of the context.
+user_id_var: ContextVar[int | None] = ContextVar("user_id", default=None)
+
 
 def new_trace_id() -> str:
     return uuid.uuid4().hex[:8]

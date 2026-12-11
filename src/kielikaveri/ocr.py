@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from kielikaveri import texts_core
 from kielikaveri.db.models import BookChapter
 from kielikaveri.llm.breaker import BudgetExceededError, CallBreaker
+from kielikaveri.logging_context import user_id_var
 from kielikaveri.translate.fst_check import words
 
 logger = logging.getLogger(__name__)
@@ -357,8 +358,10 @@ async def photo_text(
         raise
     finally:
         logger.info(
-            "event=ocr.done outcome=%s pages=%d calls=%d input_tokens=%d output_tokens=%d "
+            "event=ocr.done user_id=%s outcome=%s pages=%d calls=%d input_tokens=%d "
+            "output_tokens=%d "
             "duration_ms=%d",
+            user_id_var.get(),
             outcome,
             len(images),
             usage.calls,

@@ -8,7 +8,7 @@ import asyncio
 import base64
 import io
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -20,7 +20,7 @@ from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import DeleteMessage, EditMessageText, SendMessage
 from aiogram.types import Chat, Document, InlineKeyboardMarkup, PhotoSize, Update
 from aiogram.types import Message as TgMessage
-from bot_helpers import RecordingSession, make_breaker, make_settings, routed_dispatcher, tg_user
+from bot_helpers import RecordingSession, make_settings, routed_dispatcher, tg_user
 from conftest import add_users, copy_db
 from reader_helpers import FakeOpenAI
 from sqlalchemy import select
@@ -34,6 +34,7 @@ from kielikaveri.bot.handlers import HELP_TEXT
 from kielikaveri.db.engine import make_engine, make_session_factory
 from kielikaveri.db.models import Book, BookChapter, Folder
 from kielikaveri.instructions import INTENT_SCHEMA_NAME, MOVE, TEXT_ACTION
+from kielikaveri.llm.breaker import UserBreakers
 from kielikaveri.texts_core import TITLE_SCHEMA_NAME
 
 READER_URL = "https://reader.example/app?v=3"
@@ -94,7 +95,9 @@ async def bot(session_factory, monkeypatch):
     tg_bot = Bot(token="42:TEST", session=telegram)
     state = SimpleNamespace(
         settings=make_settings(reader_url=READER_URL),
-        ocr_breaker=make_breaker(daily_max_calls=60),
+        # As bot/main.py passes them: per user (Р1).
+        breakers=UserBreakers(60, timedelta(minutes=10)),
+        ocr_breakers=UserBreakers(60, timedelta(minutes=10), daily_max_calls=60),
     )
     counter = {"id": 0}
 
@@ -107,8 +110,8 @@ async def bot(session_factory, monkeypatch):
                     Update(update_id=m.message_id, message=m),
                     session_factory=session_factory,
                     settings=state.settings,
-                    breaker=make_breaker(),
-                    ocr_breaker=state.ocr_breaker,
+                    breakers=state.breakers,
+                    ocr_breakers=state.ocr_breakers,
                     translator=None,
                 )
                 for m in messages
@@ -295,7 +298,7 @@ async def test_a_page_failing_twice_asks_to_send_again(bot, session_factory):
 
 
 async def test_the_daily_cap_is_said_and_an_album_over_it_is_refused_whole(bot, session_factory):
-    bot.state.ocr_breaker = make_breaker(daily_max_calls=2)
+    bot.state.ocr_breakers = UserBreakers(60, timedelta(minutes=10), daily_max_calls=2)
     bot.state.settings = make_settings(reader_url=READER_URL, ocr_daily_max_pages=2)
     await bot.feed(bot.photo("p3"))
 
@@ -352,8 +355,8 @@ async def test_the_text_caption_and_file_ids_never_reach_the_log(bot, session_fa
         if "event=update_received.detail" not in r.getMessage()
         and (r.name.startswith(("kielikaveri", "finn_cards")) or r.levelno >= logging.INFO)
     ]
-    assert any("event=ocr.done outcome=saved pages=1" in line for line in lines)
-    assert any("event=ocr.done outcome=other" in line for line in lines)
+    assert any("event=ocr.done user_id=1 outcome=saved pages=1" in line for line in lines)
+    assert any("event=ocr.done user_id=1 outcome=other" in line for line in lines)
     for line in lines:
         for secret in ("Kalle", "rannalla", "Hello", TITLE, "Секрет", "YKI", "p1", "p2"):
             assert secret not in line, (secret, line)

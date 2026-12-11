@@ -61,6 +61,7 @@ from kielikaveri.instructions import save_in_common
 from kielikaveri.lang_detect import FINNISH, OTHER, SHORT_WORDS, message_lang
 from kielikaveri.llm.breaker import CallBreaker, CircuitOpenError
 from kielikaveri.llm.client import make_client
+from kielikaveri.logging_context import user_id_var
 from kielikaveri.reader import fi_lookup, fi_phrase
 from kielikaveri.reader.lookup import (
     MARK_CLOSE,
@@ -478,7 +479,9 @@ async def _explain_in_chat(
         _book_text_in_flight.reset(flag)
     key = PENDING.put(message.from_user.id, breakdown)
     logger.info(
-        "event=texts.explain words=%d pluses=%d input_tokens=%d output_tokens=%d duration_ms=%d",
+        "event=texts.explain user_id=%s words=%d pluses=%d input_tokens=%d output_tokens=%d "
+        "duration_ms=%d",
+        user_id_var.get(),
         count,
         len(breakdown.pluses),
         usage.input,
@@ -543,7 +546,9 @@ async def add_from_chat(
     finally:
         _book_text_in_flight.reset(flag)
         logger.info(
-            "event=texts.chat_card status=%s input_tokens=%d output_tokens=%d duration_ms=%d",
+            "event=texts.chat_card user_id=%s status=%s input_tokens=%d output_tokens=%d "
+            "duration_ms=%d",
+            user_id_var.get(),
             status,
             usage.input,
             usage.output,

@@ -34,8 +34,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from kielikaveri.db.books import claim_next, is_translatable, reset_interrupted
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus
-from kielikaveri.llm.breaker import DAY, BudgetExceededError, CallBreaker, CircuitOpenError
-from kielikaveri.logging_context import scrubbed
+from kielikaveri.llm.breaker import DAY, BudgetExceededError, CircuitOpenError, UserBreakers
+from kielikaveri.logging_context import scrubbed, user_id_var
 from kielikaveri.translate import chapters as parsed
 from kielikaveri.translate.pipeline import (
     BookGuide,
@@ -138,13 +138,16 @@ class Translator:
         session_factory: async_sessionmaker[AsyncSession],
         client_factory: Callable[[], AsyncOpenAI],
         model: str,
-        breaker: CallBreaker,
+        breakers: UserBreakers,
         notify: Callable[[ChapterEvent], Awaitable[None]],
     ) -> None:
         self._session_factory = session_factory
         self._client_factory = client_factory
         self._model = model
-        self._breaker = breaker
+        # The book owner's limits (Р1): a user past their daily cap gets
+        # their chapters failed with "try tomorrow", as before, and the
+        # queue goes on with everyone else's.
+        self._breakers = breakers
         self._notify = notify
         self._wake = asyncio.Event()
         # Written before the next chapter is claimed: while a result waits
@@ -168,20 +171,21 @@ class Translator:
             now = datetime.now(UTC)
             finished = (
                 await session.execute(
-                    select(BookChapter.finished_at, BookChapter.calls).where(
-                        BookChapter.finished_at >= now - DAY, BookChapter.calls > 0
-                    )
+                    select(Book.user_id, BookChapter.finished_at, BookChapter.calls)
+                    .join(Book)
+                    .where(BookChapter.finished_at >= now - DAY, BookChapter.calls > 0)
                 )
             ).all()
         if reset:
             logger.info("event=translate.requeued chapters=%d", reset)
         # The daily cap lives in memory: without this every restart (a
         # deploy, a crash loop) would hand out a fresh day's budget.
-        seeded = self._breaker.seed_daily(
-            (finished_at for finished_at, calls in finished for _ in range(calls)), now
-        )
-        if seeded:
-            logger.info("event=translate.daily_seeded calls=%d", seeded)
+        times: dict[int, list[datetime]] = {}
+        for user_id, finished_at, calls in finished:
+            times.setdefault(user_id, []).extend([finished_at] * calls)
+        for user_id, user_times in times.items():
+            seeded = self._breakers.for_user(user_id).seed_daily(user_times, now)
+            logger.info("event=translate.daily_seeded user_id=%s calls=%d", user_id, seeded)
         while True:
             if self._unstored is not None:
                 try:
@@ -212,6 +216,15 @@ class Translator:
                 await asyncio.sleep(_LOOP_ERROR_PAUSE_SECONDS)
 
     async def translate_one(self, chapter_id: str) -> None:
+        """_translate_one with the book owner's id on its log lines
+        (user_id_var), cleared again after the chapter."""
+        token = user_id_var.set(None)
+        try:
+            await self._translate_one(chapter_id)
+        finally:
+            user_id_var.reset(token)
+
+    async def _translate_one(self, chapter_id: str) -> None:
         """Translate a chapter already moved to `translating`. A chapter or
         book deleted meanwhile is skipped. Only a DB error while reading the
         chapter escapes (run() catches it) - and cancellation. A final write
@@ -257,21 +270,24 @@ class Translator:
                 chapter.number, chapter.part, chapter.title, chapter.source_paragraphs
             )
 
+        breaker = self._breakers.for_user(book.user_id)
+        user_id_var.set(book.user_id)
         logger.info(
-            "event=translate.chapter_start book_id=%s chapter=%d paragraphs=%d chars=%d",
+            "event=translate.chapter_start book_id=%s user_id=%s chapter=%d paragraphs=%d chars=%d",
             book.id,
+            book.user_id,
             source.number,
             len(source.paragraphs),
             source.chars,
         )
         usage = Usage()
         # Calls let through by the breaker for this chapter, guide included.
-        passed_before = self._breaker.passed
+        passed_before = breaker.passed
         try:
             client = self._client_factory()
             if guide is None:
                 guide = await prepare_guide(
-                    client, self._breaker, self._model, usage, whole, full_chapters=[]
+                    client, breaker, self._model, usage, whole, full_chapters=[]
                 )
                 async with self._session_factory() as session:
                     stored = await session.get(Book, book.id)
@@ -287,7 +303,7 @@ class Translator:
                     len(guide.terms),
                 )
             result = await translate_chapter(
-                client, self._breaker, self._model, usage, guide, source, review=True, edit=False
+                client, breaker, self._model, usage, guide, source, review=True, edit=False
             )
         except asyncio.CancelledError:
             raise
@@ -316,9 +332,10 @@ class Translator:
         # Before the write: the tokens are spent whether or not it succeeds.
         steps = usage.steps.values()
         logger.info(
-            "event=translate.chapter_end book_id=%s chapter=%d status=%s calls=%d "
+            "event=translate.chapter_end book_id=%s user_id=%s chapter=%d status=%s calls=%d "
             "input_tokens=%d output_tokens=%d seconds=%d",
             book.id,
+            book.user_id,
             source.number,
             event.status.value,
             sum(s.calls for s in steps),
@@ -330,7 +347,7 @@ class Translator:
         values: dict = {
             "status": event.status,
             "error": event.error,
-            "calls": self._breaker.passed - passed_before,
+            "calls": breaker.passed - passed_before,
             "finished_at": datetime.now(UTC),
         }
         if event.status is ChapterStatus.done:

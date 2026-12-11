@@ -13,7 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from kielikaveri.db.models import User
-from kielikaveri.logging_context import new_trace_id, scrubbed, trace_id_var
+from kielikaveri.logging_context import new_trace_id, scrubbed, trace_id_var, user_id_var
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +93,19 @@ def _update_preview(event: TelegramObject) -> str:
 # blocked by the ordinary not-in-whitelist branch above instead.
 _NO_SENDER_UPDATE_FIELDS = ("channel_post", "edited_channel_post")
 
+# Per-user limits (plan 2026-11-20-kirjakaveri-reader, Р1): the dispatcher's
+# data holds a UserBreakers per kind (bot/main.py), a handler takes the
+# sender's own breaker under the old name. Without a registry in the data
+# (tests pass a plain breaker), nothing is replaced.
+_USER_BREAKERS = {"breakers": "breaker", "ocr_breakers": "ocr_breaker"}
+
+
+def _use_user_breakers(data: dict[str, Any], user_id: int) -> None:
+    for registry, name in _USER_BREAKERS.items():
+        breakers = data.get(registry)
+        if breakers is not None:
+            data[name] = breakers.for_user(user_id)
+
 
 class RequestLoggingMiddleware(BaseMiddleware):
     """Registered first among outer middlewares (before WhitelistMiddleware) -
@@ -115,6 +128,7 @@ class RequestLoggingMiddleware(BaseMiddleware):
         token = trace_id_var.set(new_trace_id())
         start = time.monotonic()
         user = data.get("event_from_user")
+        user_token = user_id_var.set(user.id if user else None)
         kind = _update_kind(event)
         logger.info("event=update_received user_id=%s kind=%s", user.id if user else None, kind)
         owner = is_owner(user.id if user else None, data)
@@ -155,6 +169,7 @@ class RequestLoggingMiddleware(BaseMiddleware):
         finally:
             duration_ms = int((time.monotonic() - start) * 1000)
             logger.info("event=request_completed status=%s duration_ms=%d", status, duration_ms)
+            user_id_var.reset(user_token)
             trace_id_var.reset(token)
 
 
@@ -169,7 +184,8 @@ class WhitelistMiddleware(BaseMiddleware):
 
     Also creates the whitelisted user's `users` row on their first update,
     which is why it needs `session_factory` in the dispatcher's data
-    (dp.start_polling(..., session_factory=...)).
+    (dp.start_polling(..., session_factory=...)), and hands the handler the
+    user's own breakers (_use_user_breakers).
     """
 
     def __init__(self, whitelist: set[int]) -> None:
@@ -214,6 +230,7 @@ class WhitelistMiddleware(BaseMiddleware):
             if user.id in self._whitelist:
                 # Strictly after the whitelist check: a stranger gets no row.
                 await self._ensure_user_row(data["session_factory"], user.id)
+                _use_user_breakers(data, user.id)
                 return await handler(event, data)
             logger.warning("event=route.blocked reason=whitelist user_id=%s", user.id)
             data["_route_blocked"] = True

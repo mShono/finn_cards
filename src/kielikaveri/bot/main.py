@@ -18,7 +18,7 @@ from kielikaveri.bot.photos import router as photos_router
 from kielikaveri.bot.texts import router as texts_router
 from kielikaveri.config import Settings, load_settings
 from kielikaveri.db.engine import make_engine, make_session_factory
-from kielikaveri.llm.breaker import CallBreaker
+from kielikaveri.llm.breaker import UserBreakers
 from kielikaveri.llm.client import make_client
 from kielikaveri.logging_config import setup_logging
 from kielikaveri.reader.app import make_app
@@ -96,14 +96,16 @@ async def run(settings: Settings) -> None:
     engine = make_engine(settings.database_url)
     session_factory = make_session_factory(engine)
 
-    # One breaker for the bot's whole lifetime (plan 3.8, point 3) - it must
-    # not reset per handler call, or it could never trip.
-    breaker = CallBreaker(
+    # Breakers for the bot's whole lifetime (plan 3.8, point 3) - they must
+    # not reset per handler call, or they could never trip. One per user
+    # (Р1): WhitelistMiddleware hands a handler the sender's own as
+    # `breaker` and `ocr_breaker`.
+    breakers = UserBreakers(
         settings.breaker_max_calls, timedelta(minutes=settings.breaker_window_minutes)
     )
 
     # Photos of text (ocr.py): the bot's window, a daily cap in pages.
-    ocr_breaker = CallBreaker(
+    ocr_breakers = UserBreakers(
         settings.breaker_max_calls,
         timedelta(minutes=settings.breaker_window_minutes),
         daily_max_calls=settings.ocr_daily_max_pages,
@@ -119,7 +121,7 @@ async def run(settings: Settings) -> None:
             max_retries=settings.translate_max_retries,
         ),
         settings.openai_text_model,
-        CallBreaker(
+        UserBreakers(
             settings.translate_breaker_max_calls,
             timedelta(minutes=settings.translate_breaker_window_minutes),
             daily_max_calls=settings.translate_daily_max_calls,
@@ -139,8 +141,8 @@ async def run(settings: Settings) -> None:
             bot,
             session_factory=session_factory,
             settings=settings,
-            breaker=breaker,
-            ocr_breaker=ocr_breaker,
+            breakers=breakers,
+            ocr_breakers=ocr_breakers,
             translator=translator,
         )
     finally:

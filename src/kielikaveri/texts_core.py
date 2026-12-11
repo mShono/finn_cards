@@ -58,6 +58,7 @@ from kielikaveri.db.models import (
     Folder,
 )
 from kielikaveri.llm.breaker import CallBreaker
+from kielikaveri.logging_context import user_id_var
 from kielikaveri.translate.chapters import MAX_CHAPTER_CHARS, chunk_paragraphs
 from kielikaveri.translate.fst_check import likely_names, unknown_words, words
 
@@ -186,7 +187,8 @@ async def model_title(client: AsyncOpenAI, breaker: CallBreaker, model: str, tex
     if not title or len(title) > TITLE_CHARS:
         raise ValueError("unusable title")
     logger.info(
-        "event=texts.title input_tokens=%d output_tokens=%d",
+        "event=texts.title user_id=%s input_tokens=%d output_tokens=%d",
+        user_id_var.get(),
         response.usage.input_tokens,
         response.usage.output_tokens,
     )

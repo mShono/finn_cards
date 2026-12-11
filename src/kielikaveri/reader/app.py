@@ -58,9 +58,9 @@ from kielikaveri.db.books import chapter_by_number, mark_opened
 from kielikaveri.db.folders import TextGoneError
 from kielikaveri.db.models import FINNISH, Book, BookChapter, ChapterStatus
 from kielikaveri.learn_core import LearnSide
-from kielikaveri.llm.breaker import BudgetExceededError, CallBreaker, CircuitOpenError
+from kielikaveri.llm.breaker import BudgetExceededError, CallBreaker, CircuitOpenError, UserBreakers
 from kielikaveri.llm.client import make_client
-from kielikaveri.logging_context import new_trace_id, scrubbed, trace_id_var
+from kielikaveri.logging_context import new_trace_id, scrubbed, trace_id_var, user_id_var
 from kielikaveri.reader import decks, learn
 from kielikaveri.reader.auth import AuthError, user_id_from_header
 from kielikaveri.reader.cards import add_card, in_chapter_deck
@@ -97,9 +97,10 @@ STATIC_DIR = Path(__file__).parent / "static"
 SESSION_FACTORY = web.AppKey("session_factory", async_sessionmaker[AsyncSession])
 SETTINGS = web.AppKey("settings", Settings)
 TRANSLATOR = web.AppKey("translator", Translator)
-# The reader's own breaker (plan 2026-11-20-kirjakaveri-reader, И6): word
-# lookup and TTS at reading pace must not trip the bot's shared one.
-READER_BREAKER = web.AppKey("reader_breaker", CallBreaker)
+# The reader's own breakers (plan 2026-11-20-kirjakaveri-reader, И6): word
+# lookup and TTS at reading pace must not trip the bot's. One per user (Р1):
+# a handler takes the caller's own (_breaker).
+READER_BREAKERS = web.AppKey("reader_breakers", UserBreakers)
 # The routes anyone may fetch without initData (the page, its static
 # files and /favicon.ico). Matched by the resource routing chose, not by the path string, so
 # no spelling of a path (dot segments, percent-encoding) can reach an /api
@@ -206,7 +207,14 @@ async def check_init_data(request: web.Request, handler: Handler) -> web.StreamR
     except AuthError as exc:
         logger.warning("event=reader.auth_failed reason=%s", exc)
         raise web.HTTPUnauthorized() from None
+    # A request is a task of its own: nothing to reset (like the trace id).
+    user_id_var.set(request[USER_ID])
     return await handler(request)
+
+
+def _breaker(request: web.Request) -> CallBreaker:
+    """The caller's own reader breaker: their rate window and daily cap."""
+    return request.app[READER_BREAKERS].for_user(request[USER_ID])
 
 
 def _is_public(request: web.Request) -> bool:
@@ -420,7 +428,7 @@ async def lookup_word(request: web.Request) -> web.Response:
         body = await explain(
             app[SESSION_FACTORY],
             app[LOOKUP_CLIENT],
-            app[READER_BREAKER],
+            _breaker(request),
             app[SETTINGS].openai_text_model,
             app[LOOKUP_LOCKS],
             target,
@@ -473,7 +481,7 @@ async def save_word(request: web.Request) -> web.Response:
         result = await add_card(
             app[SESSION_FACTORY],
             app[LOOKUP_CLIENT],
-            app[READER_BREAKER],
+            _breaker(request),
             app[SETTINGS].openai_text_model,
             app[LOOKUP_LOCKS],
             app[CARD_LOCKS],
@@ -516,7 +524,7 @@ async def speak_word(request: web.Request) -> web.Response:
     try:
         audio = await speak(
             app[TTS_CLIENT],
-            app[READER_BREAKER],
+            _breaker(request),
             settings.reader_tts_model,
             settings.reader_tts_speed,
             Path(settings.reader_tts_cache_dir),
@@ -674,7 +682,7 @@ async def learn_tts(request: web.Request) -> web.Response:
     try:
         audio = await speak_text(
             app[TTS_CLIENT],
-            app[READER_BREAKER],
+            _breaker(request),
             settings.reader_tts_model,
             settings.reader_tts_speed,
             Path(settings.reader_tts_cache_dir),
@@ -830,7 +838,7 @@ async def notes_edit(request: web.Request) -> web.Response:
     call = decks.set_lemma(
         app[SESSION_FACTORY],
         app[LOOKUP_CLIENT],
-        app[READER_BREAKER],
+        _breaker(request),
         app[SETTINGS].openai_text_model,
         bool(app[SETTINGS].openai_api_key),
         app[DECK_LOCKS],
@@ -883,7 +891,7 @@ async def notes_tts(request: web.Request) -> web.Response:
     try:
         audio = await speak_text(
             app[TTS_CLIENT],
-            app[READER_BREAKER],
+            _breaker(request),
             settings.reader_tts_model,
             settings.reader_tts_speed,
             Path(settings.reader_tts_cache_dir),
@@ -923,12 +931,13 @@ async def _phrase_in_chapter(request: web.Request) -> tuple[PhraseTarget, BookCh
     return target, chapter, book
 
 
-async def _phrase_answer(app: web.Application, target: PhraseTarget, book: Book) -> dict:
+async def _phrase_answer(request: web.Request, target: PhraseTarget, book: Book) -> dict:
+    app = request.app
     explain = phrase_fi if book.source_lang == FINNISH else phrase
     return await explain(
         app[SESSION_FACTORY],
         app[LOOKUP_CLIENT],
-        app[READER_BREAKER],
+        _breaker(request),
         app[SETTINGS].openai_text_model,
         app[PHRASE_LOCKS],
         target,
@@ -946,7 +955,7 @@ async def lookup_phrase(request: web.Request) -> web.Response:
     if (refused := _no_openai(app)) is not None:
         return refused
     try:
-        answer = await _phrase_answer(app, target, book)
+        answer = await _phrase_answer(request, target, book)
     except (CircuitOpenError, LookupFailedError, OpenAIError) as exc:
         return _call_failed("reader.phrase_failed", target.ids, exc)
     del answer["cached"]
@@ -969,7 +978,7 @@ async def save_phrase(request: web.Request) -> web.Response:
         result = await add(
             app[SESSION_FACTORY],
             app[LOOKUP_CLIENT],
-            app[READER_BREAKER],
+            _breaker(request),
             app[SETTINGS].openai_text_model,
             app[PHRASE_LOCKS],
             app[CARD_LOCKS],
@@ -1007,10 +1016,10 @@ async def speak_phrase(request: web.Request) -> web.Response:
     settings = app[SETTINGS]
     ids = f"{target.ids} source=phrase"
     try:
-        answer = await _phrase_answer(app, target, book)
+        answer = await _phrase_answer(request, target, book)
         audio = await speak_text(
             app[TTS_CLIENT],
-            app[READER_BREAKER],
+            _breaker(request),
             settings.reader_tts_model,
             settings.reader_tts_speed,
             Path(settings.reader_tts_cache_dir),
@@ -1114,7 +1123,7 @@ async def texts_create(request: web.Request) -> web.Response:
     # The reader's client and breaker; without a key the text is named by
     # its first words and no call is made.
     make_title = (
-        texts_core.title_maker(app[LOOKUP_CLIENT], app[READER_BREAKER], settings.openai_text_model)
+        texts_core.title_maker(app[LOOKUP_CLIENT], _breaker(request), settings.openai_text_model)
         if settings.openai_api_key
         else None
     )
@@ -1213,7 +1222,7 @@ def make_app(
     app[SESSION_FACTORY] = session_factory
     app[SETTINGS] = settings
     app[TRANSLATOR] = translator
-    app[READER_BREAKER] = CallBreaker(
+    app[READER_BREAKERS] = UserBreakers(
         settings.reader_breaker_max_calls,
         timedelta(minutes=settings.reader_breaker_window_minutes),
         daily_max_calls=settings.reader_daily_max_calls,

@@ -40,6 +40,7 @@ from pathlib import Path
 from openai import AsyncOpenAI
 
 from kielikaveri.llm.breaker import CallBreaker
+from kielikaveri.logging_context import user_id_var
 from kielikaveri.reader.lookup import KeyedLocks, Target
 from kielikaveri.tts import TTS_VOICE, synthesize_speech
 
@@ -160,7 +161,8 @@ async def speak_text(
             audio = await _synthesize(client, breaker, model, speed, text, ids)
             await asyncio.to_thread(_write_atomically, path, audio)
     logger.info(
-        "event=reader.tts %s cached=%s bytes=%d duration_ms=%d",
+        "event=reader.tts user_id=%s %s cached=%s bytes=%d duration_ms=%d",
+        user_id_var.get(),
         ids,
         cached,
         len(audio),

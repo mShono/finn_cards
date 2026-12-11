@@ -47,6 +47,7 @@ from finn_cards.morphology import (
 )
 from kielikaveri.db.models import Note
 from kielikaveri.llm.breaker import CallBreaker
+from kielikaveri.logging_context import user_id_var
 
 logger = logging.getLogger(__name__)
 
@@ -126,8 +127,10 @@ def _log_llm_response(
     specific to one op (e.g. lemma, needs_clarification)."""
     suffix = "".join(f" {key}={value}" for key, value in extra.items())
     logger.info(
-        "event=llm.response op=%s model=%s duration_ms=%d input_tokens=%d output_tokens=%d "
+        "event=llm.response user_id=%s op=%s model=%s duration_ms=%d input_tokens=%d "
+        "output_tokens=%d "
         "total_tokens=%d%s",
+        user_id_var.get(),
         op,
         model,
         duration_ms,
