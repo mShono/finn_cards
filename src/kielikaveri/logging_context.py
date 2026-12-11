@@ -41,3 +41,46 @@ def _trace_id_record_factory(*args: object, **kwargs: object) -> logging.LogReco
 # is harmless) so it's active for every entry point that ever imports this
 # module, tests included, regardless of whether setup_logging() has run yet.
 logging.setLogRecordFactory(_trace_id_record_factory)
+
+
+# --- an exception without its text ---------------------------------------------------
+
+# Classes listed for an exception's __cause__/__context__ chain, at most.
+_CHAIN_DEPTH = 10
+
+
+class LoggedError(Exception):
+    """Stands in for a logged exception: carries the real one's stack, but
+    only the class names of it and its chain as the message."""
+
+
+def _class_name(exc: BaseException) -> str:
+    cls = type(exc)
+    if cls.__module__ == "builtins":
+        return cls.__qualname__
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def _chain_names(exc: BaseException) -> str:
+    """ "KeyError <- ValueError": the exception, then what it was raised
+    from (or while handling) - names only, never str() of any of them."""
+    names: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(names) < _CHAIN_DEPTH:
+        seen.add(id(current))
+        names.append(_class_name(current))
+        if current.__cause__ is not None:
+            current = current.__cause__
+        elif current.__suppress_context__:
+            current = None
+        else:
+            current = current.__context__
+    return " <- ".join(names)
+
+
+def scrubbed(exc: BaseException) -> LoggedError:
+    """A stand-in for `exc` to log or re-raise: the real traceback, but only
+    the class names of it and its chain as the message - str() of the
+    exception, its chain and its __notes__ can quote the user's text."""
+    return LoggedError(_chain_names(exc)).with_traceback(exc.__traceback__)

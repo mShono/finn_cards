@@ -60,7 +60,7 @@ from kielikaveri.db.models import FINNISH, Book, BookChapter, ChapterStatus
 from kielikaveri.learn_core import LearnSide
 from kielikaveri.llm.breaker import BudgetExceededError, CallBreaker, CircuitOpenError
 from kielikaveri.llm.client import make_client
-from kielikaveri.logging_context import new_trace_id, trace_id_var
+from kielikaveri.logging_context import new_trace_id, scrubbed, trace_id_var
 from kielikaveri.reader import decks, learn
 from kielikaveri.reader.auth import AuthError, user_id_from_header
 from kielikaveri.reader.cards import add_card, in_chapter_deck
@@ -170,6 +170,14 @@ async def log_requests(request: web.Request, handler: Handler) -> web.StreamResp
     except web.HTTPException as exc:
         status = exc.status
         raise
+    except Exception as exc:
+        # aiohttp logs it with its message, which can quote the user's
+        # text: only the owner's goes on as it is (Р1), anyone else's as a
+        # stand-in with the stack and the class names alone.
+        owner = request.app[SETTINGS].owner_user_id
+        if owner and request.get(USER_ID) == owner:
+            raise
+        raise scrubbed(exc) from None
     finally:
         logger.info(
             "event=reader.request method=%s path=%s status=%d user_id=%s ms=%d",

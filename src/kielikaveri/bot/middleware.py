@@ -13,7 +13,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from kielikaveri.db.models import User
-from kielikaveri.logging_context import new_trace_id, trace_id_var
+from kielikaveri.logging_context import new_trace_id, scrubbed, trace_id_var
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,15 @@ def _update_kind(event: TelegramObject) -> str:
     if event.edited_channel_post is not None:
         return "edited_channel_post"
     return "other"
+
+
+def is_owner(user_id: int | None, data: dict[str, Any]) -> bool:
+    """Whether this user's text may reach the log (plan
+    2026-11-20-kirjakaveri-reader, Р1): only OWNER_USER_ID's - for anyone
+    else only events, ids and counts. Unset (0) - nobody's."""
+    settings = data.get("settings")
+    owner = getattr(settings, "owner_user_id", 0)
+    return bool(owner) and user_id == owner
 
 
 def _update_preview(event: TelegramObject) -> str:
@@ -108,7 +117,9 @@ class RequestLoggingMiddleware(BaseMiddleware):
         user = data.get("event_from_user")
         kind = _update_kind(event)
         logger.info("event=update_received user_id=%s kind=%s", user.id if user else None, kind)
-        preview = _update_preview(event)
+        owner = is_owner(user.id if user else None, data)
+        # The owner's only: another user's message is never quoted (Р1).
+        preview = _update_preview(event) if owner else ""
         if preview:
             logger.debug("event=update_received.detail %s", preview)
 
@@ -128,10 +139,19 @@ class RequestLoggingMiddleware(BaseMiddleware):
             # status=success for a request that never actually finished.
             status = "cancelled"
             raise
-        except Exception:
+        except Exception as exc:
             status = "error"
-            logger.exception("event=request_completed.error")
-            raise
+            if owner:
+                logger.exception("event=request_completed.error")
+                raise
+            # Anyone else's: the stack, but not str() of the error or its
+            # chain - it can quote their text. Raised on in its place, so
+            # aiogram's own "Cause exception" line can't quote it either.
+            stand_in = scrubbed(exc)
+            logger.error(
+                "event=request_completed.error error=%s", type(exc).__name__, exc_info=stand_in
+            )
+            raise stand_in from None
         finally:
             duration_ms = int((time.monotonic() - start) * 1000)
             logger.info("event=request_completed status=%s duration_ms=%d", status, duration_ms)
