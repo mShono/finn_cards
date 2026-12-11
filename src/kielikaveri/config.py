@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -118,6 +119,13 @@ class Settings(BaseSettings):
     # instead of dumping it all into one session.
     debt_threshold: int = 100
     debt_postpone_days: int = 7
+
+    @field_validator("owner_user_id", mode="before")
+    @classmethod
+    def _empty_owner_is_nobody(cls, value: object) -> object:
+        # .env.example ships "OWNER_USER_ID=" empty: that is "nobody", not
+        # a reason for the bot to refuse to start.
+        return 0 if isinstance(value, str) and not value.strip() else value
 
     @property
     def whitelist(self) -> set[int]:
