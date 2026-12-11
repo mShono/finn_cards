@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import re
 
-from kielikaveri.translate.fst_check import unknown_words, words
+from kielikaveri.translate.fst_check import first_words, unknown_words, words
 
 RUSSIAN = "ru"
 FINNISH = "fi"
@@ -122,13 +122,21 @@ ENGLISH_MARKERS = frozenset(
 )
 
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
-_LATIN_RE = re.compile(r"[A-Za-zÅÄÖåäöŠšŽžÉé]")
+_CYRILLIC_RUN_RE = re.compile(r"[А-Яа-яЁё]+")
+_LATIN_RUN_RE = re.compile(r"[A-Za-zÅÄÖåäöŠšŽžÉé]+")
+
+
+def _letters(run_re: re.Pattern[str], text: str) -> int:
+    """How many letters of a kind: summed over runs, one match at a time -
+    findall would list every letter of a whole book as its own string
+    (~0.5 GB for 9M chars, Ф1)."""
+    return sum(match.end() - match.start() for match in run_re.finditer(text))
 
 
 def finnish_share(text: str) -> float | None:
     """The share of the words of `text` (the first SAMPLE_WORDS) the
     Finnish FST knows, counted per occurrence. None - no words at all."""
-    found = words(text)[:SAMPLE_WORDS]
+    found = first_words(text, SAMPLE_WORDS)
     if not found:
         return None
     unknown = set(unknown_words(" ".join(found)))
@@ -169,8 +177,8 @@ def file_lang(text: str) -> str:
     """A .txt: "ru" when Cyrillic letters are at least as many as Latin
     ones (books.detect_lang's rule - a Russian book quotes Latin names),
     otherwise "fi" or "en" by the FST share."""
-    cyrillic = len(_CYRILLIC_RE.findall(text))
-    latin = len(_LATIN_RE.findall(text))
+    cyrillic = _letters(_CYRILLIC_RUN_RE, text)
+    latin = _letters(_LATIN_RUN_RE, text)
     if cyrillic >= latin:
         return RUSSIAN
     share = finnish_share(text)

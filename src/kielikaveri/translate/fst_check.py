@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
+from itertools import islice
 
 from finn_cards.morphology import lemmatize
 
@@ -26,6 +27,11 @@ _SPLIT_RE = re.compile(f"({_WORD_RE.pattern})")
 
 def words(text: str) -> list[str]:
     return _WORD_RE.findall(text)
+
+
+def first_words(text: str, limit: int) -> list[str]:
+    """words(text)[:limit] without listing every word of a whole book."""
+    return [match.group() for match in islice(_WORD_RE.finditer(text), limit)]
 
 
 def split_words(text: str) -> list[str]:
