@@ -128,7 +128,8 @@ TRANSLATE_DECLINED = "Хорошо, не перевожу."
 
 class PendingStore:
     """What a message's buttons act on, by a short key, for its user only.
-    Bounded: the oldest entries go first."""
+    Bounded per user (Р1): past `size` a user's own oldest entries go, so
+    one user's many messages never push out another's buttons."""
 
     def __init__(self, size: int = 200) -> None:
         self._size = size
@@ -137,8 +138,9 @@ class PendingStore:
     def put(self, user_id: int, value: object) -> str:
         key = uuid.uuid4().hex[:_KEY_CHARS]
         self._items[key] = (user_id, value)
-        while len(self._items) > self._size:
-            self._items.popitem(last=False)
+        own = [k for k, (owner, _) in self._items.items() if owner == user_id]
+        for old in own[: max(0, len(own) - self._size)]:
+            del self._items[old]
         return key
 
     def get(self, user_id: int, key: str) -> object | None:

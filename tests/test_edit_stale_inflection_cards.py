@@ -196,7 +196,7 @@ async def edit_lemma(session_factory, value: str, breaker: CallBreaker | None = 
         except (CircuitOpenError, openai.APIError):
             resolved = None
     async with session_factory() as session:
-        assert await save_lemma(session, "n1", new_lemma, resolved, now) is not None
+        assert await save_lemma(session, 1, "n1", new_lemma, resolved, now) is not None
     return resolved is not None
 
 

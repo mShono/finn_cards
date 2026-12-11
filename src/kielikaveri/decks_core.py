@@ -205,6 +205,7 @@ class LemmaSaved:
 
 async def save_lemma(
     session: AsyncSession,
+    user_id: int,
     note_id: str,
     new_lemma: str,
     resolved: ResolvedForms | None,
@@ -213,10 +214,11 @@ async def save_lemma(
     """Write the new lemma and its forms, and match the inflection cards to
     them. Commits. `resolved` - the forms resolve_note_forms gave for the
     new lemma; None when they weren't recomputed (no LLM for this note, or
-    the call failed). None back - the note is gone, or went while this ran. Raises
+    the call failed). None back - the note is gone, went while this ran, or
+    is not the user's (Р1: checked here too, not only by the caller). Raises
     DuplicateNoteError when a concurrent change took the lemma in the
     meantime (the note keeps its old one)."""
-    note = await session.get(Note, note_id)
+    note = await own_note(session, user_id, note_id)
     if note is None:
         return None
     old_lemma = note.lemma

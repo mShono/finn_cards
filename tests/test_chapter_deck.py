@@ -72,10 +72,10 @@ async def test_concurrent_calls_create_exactly_one_deck(make_db, monkeypatch):
     first_lookup_done: set[int] = set()
     lookups = 0
 
-    async def lookup_at_the_barrier(session, chapter_id):
+    async def lookup_at_the_barrier(session, user_id, chapter_id):
         nonlocal lookups
         lookups += 1
-        result = await original(session, chapter_id)
+        result = await original(session, user_id, chapter_id)
         if id(session) not in first_lookup_done:
             first_lookup_done.add(id(session))
             assert result is None
@@ -114,10 +114,10 @@ async def test_loser_keeps_its_outer_transaction(make_db, monkeypatch):
         original = decks._find_chapter_deck
         calls = 0
 
-        async def miss_once(s, chapter_id):
+        async def miss_once(s, user_id, chapter_id):
             nonlocal calls
             calls += 1
-            return None if calls == 1 else await original(s, chapter_id)
+            return None if calls == 1 else await original(s, user_id, chapter_id)
 
         monkeypatch.setattr(decks, "_find_chapter_deck", miss_once)
         deck = await get_or_create_chapter_deck(session, USER_ID, chapter, "B")

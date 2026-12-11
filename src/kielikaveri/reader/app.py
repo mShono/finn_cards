@@ -436,9 +436,12 @@ async def lookup_word(request: web.Request) -> web.Response:
         )
     except (CircuitOpenError, LookupFailedError, OpenAIError) as exc:
         return _call_failed("reader.lookup_failed", target, exc)
+    # The cache is shared by everyone (Р1): "cached" would tell a user that
+    # someone else has looked this word up in the same text. The log has it.
+    del body["cached"]
     # Asked every time, cached answer or not: ➕ changes it.
     body["in_deck"] = await in_chapter_deck(
-        app[SESSION_FACTORY], target.chapter_id, body["lemma"], body["pos"]
+        app[SESSION_FACTORY], request[USER_ID], target.chapter_id, body["lemma"], body["pos"]
     )
     return web.json_response(body)
 
@@ -961,7 +964,7 @@ async def lookup_phrase(request: web.Request) -> web.Response:
     del answer["cached"]
     # Asked every time, cached answer or not: ➕ changes it.
     answer["in_deck"] = await in_chapter_deck(
-        app[SESSION_FACTORY], target.chapter_id, answer["phrase_fi"], None
+        app[SESSION_FACTORY], request[USER_ID], target.chapter_id, answer["phrase_fi"], None
     )
     return web.json_response(answer)
 

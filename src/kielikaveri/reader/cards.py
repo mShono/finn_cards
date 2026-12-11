@@ -70,6 +70,7 @@ def deck_name(book: Book, chapter: BookChapter) -> str:
 
 async def in_chapter_deck(
     session_factory: async_sessionmaker[AsyncSession],
+    user_id: int,
     chapter_id: str,
     lemma: str,
     pos: str | None,
@@ -90,6 +91,9 @@ async def in_chapter_deck(
             .join(Deck, Note.deck_id == Deck.id)
             .where(
                 or_(Deck.chapter_id == chapter_id, Deck.id == folder_deck),
+                # The chapter is the caller's already; this keeps it so
+                # however the decks were reached (Р1, defence in depth).
+                Note.user_id == user_id,
                 Note.lemma == lemma,
                 Note.pos == pos,
             )

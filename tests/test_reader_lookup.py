@@ -152,7 +152,6 @@ async def test_lookup_answers_the_contract(client, book, fake):
         "translation_ru": "дом",
         "sentence_ru": "— Я в доме, — сказал он.",
         "puhekieli": None,
-        "cached": False,
         "in_deck": False,
     }
 
@@ -219,9 +218,10 @@ async def test_second_lookup_comes_from_the_cache(client, book, fake, session_fa
     second = await (await post(client, body(chapter_id))).json()
 
     assert len(fake.requests) == 1
-    assert first["cached"] is False
-    assert second["cached"] is True
-    assert {**second, "cached": False} == first
+    # The same answer, and nothing says it came from the cache: the cache
+    # is shared, so that would tell about other users' lookups (Р1).
+    assert second == first
+    assert "cached" not in first
     async with session_factory() as session:
         row = (await session.scalars(select(LookupCache))).one()
     assert row.chapter_id == chapter_id
@@ -240,10 +240,10 @@ async def test_double_tap_makes_one_call(session_factory, book, tmp_path):
         await until(lambda: len(fake.requests) == 2 or holders(app[LOOKUP_LOCKS]) == 2)
         gate.set()
         first, second = await asyncio.gather(*taps)
-        answers = sorted([(await first.json())["cached"], (await second.json())["cached"]])
+        answers = [await first.json(), await second.json()]
 
     assert len(fake.requests) == 1
-    assert answers == [False, True]
+    assert answers[0] == answers[1]
     assert len(app[LOOKUP_LOCKS]) == 0  # no lock left behind
 
 

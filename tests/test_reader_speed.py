@@ -299,7 +299,6 @@ async def test_in_deck_after_plus_even_for_a_cached_lookup(client, book, fake):
     other = await (await post(client, "/api/lookup", body(chapter_id, token=KAUKANA))).json()
 
     assert before["in_deck"] is False
-    assert after["cached"] is True
     assert after["in_deck"] is True
     assert other["in_deck"] is False
 
