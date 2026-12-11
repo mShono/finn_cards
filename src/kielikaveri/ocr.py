@@ -28,6 +28,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -62,6 +63,12 @@ UNCERTAIN_SHARE = 0.10
 # bracket.
 _SENTENCE_END = ".!?…:;"
 _CLOSERS = "\"'»”’)]"
+# A paragraph cut after these goes on whatever letter the next page starts
+# with: "…Utsjoella, Inarissa," + "Enontekiöllä …" (a name) is one sentence.
+_CONTINUES = ",-\u00ad"
+# A sentence end glued to the next sentence when the model joined two
+# lines: "Lapissa.Saamelaisalueilla". A word on both sides, not a digit.
+_GLUED = re.compile(r"([^\W\d_])([.!?…])([^\W\d_])")
 
 SCHEMA_NAME = "photo_text"
 SCHEMA = {
@@ -161,8 +168,17 @@ def _request(image: Image) -> list[dict]:
     ]
 
 
+def _unglue(match: re.Match) -> str:
+    before, mark, after = match.groups()
+    # Only a small letter, then a capital: "U.S.A", "kela.fi", "klo 12.30"
+    # stay as they are.
+    if before.islower() and after.isupper():
+        return f"{before}{mark} {after}"
+    return match.group(0)
+
+
 def _clean(paragraph: object) -> str:
-    return " ".join(str(paragraph).split())
+    return _GLUED.sub(_unglue, " ".join(str(paragraph).split()))
 
 
 def parse_page(raw: str) -> Page:
@@ -227,19 +243,30 @@ def _ends_sentence(paragraph: str) -> bool:
     return bool(tail) and tail[-1] in _SENTENCE_END
 
 
+def _goes_on(last: str, head: str) -> bool:
+    if _ends_sentence(last):
+        return False
+    return head[:1].islower() or last.endswith(tuple(_CONTINUES))
+
+
 def join_pages(pages: list[list[str]]) -> list[str]:
-    """The pages' paragraphs in order; a paragraph cut by the page break
-    (no sentence end, the next page starting with a small letter) is one."""
+    """The pages' paragraphs in order; a paragraph cut by the page break is
+    one: no sentence end and the next page starting with a small letter, or
+    a comma or hyphen at the end whatever the next letter (a name)."""
     joined: list[str] = []
     for paragraphs in pages:
         rest = list(paragraphs)
-        if joined and rest and not _ends_sentence(joined[-1]) and rest[0][:1].islower():
+        if joined and rest and _goes_on(joined[-1], rest[0]):
             head = rest.pop(0)
             last = joined[-1]
-            if last.endswith(("-", "­")) and last[-2:-1].isalpha():
+            if not (last.endswith(("-", "\u00ad")) and last[-2:-1].isalpha()):
+                joined[-1] = f"{last} {head}"
+            elif head[:1].islower():
+                # "kä-" + "veli": a word broken by the page.
                 joined[-1] = last[:-1] + head
             else:
-                joined[-1] = f"{last} {head}"
+                # "Pohjois-" + "Suomi": the hyphen is the word's own.
+                joined[-1] = f"{last[:-1]}-{head}"
         joined.extend(rest)
     return joined
 
