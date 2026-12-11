@@ -231,24 +231,48 @@ def test_epub_chapters_follow_the_contents_and_anchors():
 
 
 def test_epub2_ncx_parts_and_no_contents_in_the_spine():
-    part = xhtml("<h1>Часть первая</h1><p>Вступление к части.</p>")
-    one = xhtml(f"<h2>Глава 1</h2><p>{PARAGRAPH}</p>")
-    two = xhtml(f"<h2>Глава 2</h2><p>{PARAGRAPH}</p>")
+    documents = {
+        "part1.xhtml": xhtml("<h1>Часть первая</h1><p>Вступление к части.</p>"),
+        "one.xhtml": xhtml(f"<h2>Глава 1</h2><p>{PARAGRAPH}</p>"),
+        "part2.xhtml": xhtml("<h1>Часть вторая</h1>"),
+        "two.xhtml": xhtml(f"<h2>Глава 2</h2><p>{PARAGRAPH}</p>"),
+    }
     points = nav_point(
-        "Часть первая",
-        "text/part.xhtml",
-        nav_point("Глава 1", "text/one.xhtml") + nav_point("Глава 2", "text/two.xhtml"),
-    )
+        "Часть первая", "text/part1.xhtml", nav_point("Глава 1", "text/one.xhtml")
+    ) + nav_point("Часть вторая", "text/part2.xhtml", nav_point("Глава 2", "text/two.xhtml"))
 
-    parsed = parse_ebook(
-        epub({"part.xhtml": part, "one.xhtml": one, "two.xhtml": two}, ncx_doc=ncx(points))
-    )
+    parsed = parse_ebook(epub(documents, ncx_doc=ncx(points)))
 
     assert [(c.part, c.title) for c in parsed.book.chapters] == [
         ("Часть первая", "Глава 1"),
-        ("Часть первая", "Глава 2"),
+        ("Часть вторая", "Глава 2"),
     ]
     assert parsed.book.chapters[0].paragraphs == ["Вступление к части.", PARAGRAPH.strip()]
+
+
+def test_one_contents_entry_around_the_book_is_front_matter_and_children_chapters():
+    """A store's excerpt: "Author. Title. Book one" over the chapters, its
+    credits before chapter 1, an ad as the last entry."""
+    book = xhtml(
+        '<h1 id="top">Автор. Название. Книга первая</h1><p>Редактор: Иванов</p>'
+        f'<h2 id="c1">Глава 1</h2><p>{PARAGRAPH}</p>'
+        f'<h2 id="c2">Глава 2</h2><p>{PARAGRAPH}</p>'
+        '<h2 id="end">Конец ознакомительного фрагмента</h2><p>Купите книгу.</p>'
+    )
+    children = "".join(
+        nav_point(label, f"text/book.xhtml#{anchor}")
+        for label, anchor in (("Глава 1", "c1"), ("Глава 2", "c2"))
+    ) + nav_point("Конец ознакомительного фрагмента", "text/book.xhtml#end")
+    points = nav_point("Автор. Название. Книга первая", "text/book.xhtml#top", children)
+
+    parsed = parse_ebook(epub({"book.xhtml": book}, ncx_doc=ncx(points)))
+
+    assert [(c.part, c.title) for c in parsed.book.chapters] == [
+        (None, "Глава 1"),
+        (None, "Глава 2"),
+    ]
+    assert parsed.book.front_matter == ["Автор. Название. Книга первая", "Редактор: Иванов"]
+    assert all("Купите" not in p for c in parsed.book.chapters for p in c.paragraphs)
 
 
 def test_epub_without_contents_takes_each_documents_heading():

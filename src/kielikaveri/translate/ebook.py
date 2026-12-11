@@ -425,15 +425,6 @@ def _reading_order(front: list[str], drafts: list[_Draft]) -> list[str]:
     return lines
 
 
-def _is_book_wrapper(label: str, book_title: str | None) -> bool:
-    """The only top-level section or contents entry, untitled or titled as
-    the book, wraps the book - it is not a part. Titled otherwise it is the
-    book's one part ("Часть первая" of an unfinished book)."""
-    key = _label_key(label)
-    title = _label_key(book_title or "")
-    return not key or (bool(title) and (key in title or title in key))
-
-
 def _join_title(parts: list[str]) -> str:
     """ "Глава первая" + "Том играет" -> "Глава первая. Том играет"."""
     title = ""
@@ -574,12 +565,10 @@ def _parse_fb2(raw: bytes, fmt: str, budget: _Budget) -> ParsedEbook:
             elif not sections:
                 # The book's own title and epigraphs, before any section.
                 _fb2_paragraphs_of(child, front)
-    # One section around the whole book is the book, not a part.
-    if (
-        len(sections) == 1
-        and _fb2_has_titled_sections(sections[0])
-        and _is_book_wrapper(_fb2_title(sections[0]), title)
-    ):
+    # One section around the whole book wraps it ("Author. Title. Book one"
+    # in a store's excerpt): not a part, and its own text before the first
+    # chapter (credits, copyright) is front matter.
+    if len(sections) == 1 and _fb2_has_titled_sections(sections[0]):
         wrapper = sections[0]
         for child in wrapper:
             if _local(child.tag) == "section":
@@ -763,7 +752,11 @@ _FRONT_LABEL_RE = re.compile(
     r"содержание|оглавление|contents|table of contents|toc|copyright|copyright page|"
     r"копирайт|аннотация|annotation|информация|information|об издании)$"
 )
-_NOTES_LABEL_RE = re.compile(r"^(?:примечания|сноски|комментарии|notes|endnotes|footnotes)$")
+# Not chapters: notes, and a store's "end of the excerpt" page (an ad).
+_NOTES_LABEL_RE = re.compile(
+    r"^(?:примечания|сноски|комментарии|notes|endnotes|footnotes"
+    r"|конец ознакомительного фрагмента)$"
+)
 
 
 def _label_key(text: str) -> str:
@@ -945,9 +938,11 @@ def _parse_epub(archive: _Zip) -> ParsedEbook:
             return None
         return anchors.get(target, starts[target[0]]) if target[1] else starts[target[0]]
 
-    # A book with one wrapper entry around everything: its children count.
-    if len(toc) == 1 and toc[0].children and _is_book_wrapper(toc[0].label, title):
-        toc = [_Toc(toc[0].label, toc[0].target, []), *toc[0].children]
+    # One entry around the whole contents wraps the book, as one FB2 section
+    # does: its children are the chapters, its own text before them is
+    # front matter.
+    if len(toc) == 1 and toc[0].children:
+        toc = toc[0].children
 
     front, drafts = [], []
     if toc:
