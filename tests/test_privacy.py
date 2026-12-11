@@ -218,3 +218,11 @@ def header():
     from test_reader import header as signed
 
     return signed()
+
+
+@pytest.mark.parametrize(("value", "owner"), [("", 0), (" ", 0), ("99", 99)])
+def test_owner_user_id_left_empty_as_in_env_example_means_nobody(monkeypatch, value, owner):
+    from kielikaveri.config import Settings
+
+    monkeypatch.setenv("OWNER_USER_ID", value)
+    assert Settings(_env_file=None).owner_user_id == owner
