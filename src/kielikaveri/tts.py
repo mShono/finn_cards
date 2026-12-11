@@ -16,6 +16,8 @@ import time
 
 from openai import AsyncOpenAI
 
+from kielikaveri.logging_context import user_id_var
+
 logger = logging.getLogger(__name__)
 
 TTS_MAX_RETRIES = 1
@@ -48,6 +50,10 @@ async def synthesize_speech(
     audio = await response.aread()
     duration_ms = int((time.monotonic() - start) * 1000)
     logger.info(
-        "event=tts.response model=%s duration_ms=%d bytes=%d", model, duration_ms, len(audio)
+        "event=tts.response user_id=%s model=%s duration_ms=%d bytes=%d",
+        user_id_var.get(),
+        model,
+        duration_ms,
+        len(audio),
     )
     return audio

@@ -41,6 +41,7 @@ from kielikaveri.db.models import NoteKind
 from kielikaveri.import_cards import SCHEMA_PATH
 from kielikaveri.ingest import SURFACE_FIELD, existing_note_keys
 from kielikaveri.llm.breaker import CallBreaker
+from kielikaveri.logging_context import user_id_var
 from kielikaveri.reader.lookup import KeyedLocks, LookupFailedError
 from kielikaveri.reader.phrase import _word_lemma
 from kielikaveri.translate.fst_check import words
@@ -348,7 +349,9 @@ async def ask(
     if not isinstance(answer, dict) or set(answer) != set(INTENT_SCHEMA["required"]):
         raise LookupFailedError("response does not match the schema")
     logger.info(
-        "event=instructions.answer kind=%s input_tokens=%d output_tokens=%d duration_ms=%d",
+        "event=instructions.answer user_id=%s kind=%s input_tokens=%d output_tokens=%d "
+        "duration_ms=%d",
+        user_id_var.get(),
         answer.get("kind"),
         response.usage.input_tokens,
         response.usage.output_tokens,

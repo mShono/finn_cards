@@ -35,7 +35,7 @@ from kielikaveri.db.books import (
     store_book,
 )
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus
-from kielikaveri.llm.breaker import CallBreaker
+from kielikaveri.llm.breaker import UserBreakers
 from kielikaveri.translate import fst_check
 from kielikaveri.translate.chapters import split_book
 from kielikaveri.translate.worker import ChapterEvent, Translator
@@ -180,7 +180,7 @@ def make_translator(session_factory, *responses):
         session_factory,
         lambda: client,
         "m",
-        CallBreaker(100, timedelta(minutes=10)),
+        UserBreakers(100, timedelta(minutes=10)),
         notify,
     )
     return translator, client, notify
@@ -529,7 +529,9 @@ async def test_the_worker_skips_a_text_it_was_handed(session_factory):
         await session.commit()
     client_factory = MagicMock()
     notify = AsyncMock()
-    translator = Translator(session_factory, client_factory, "m", make_breaker(), notify)
+    translator = Translator(
+        session_factory, client_factory, "m", UserBreakers(60, timedelta(minutes=10)), notify
+    )
 
     await translator.translate_one(chapter_id)
 

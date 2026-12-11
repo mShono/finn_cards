@@ -47,6 +47,7 @@ from kielikaveri.db.folders import get_or_create_folder_deck
 from kielikaveri.db.models import FINNISH, TEXT_KIND, Book, BookChapter, Deck, Folder, Note
 from kielikaveri.ingest import SURFACE_FIELD, existing_note_keys
 from kielikaveri.llm.breaker import CallBreaker
+from kielikaveri.logging_context import user_id_var
 from kielikaveri.reader.decks import deck_lock_key
 from kielikaveri.reader.excerpt import make_excerpt
 from kielikaveri.reader.fi_lookup import lookup_fi
@@ -160,8 +161,9 @@ async def add_card(
     finally:
         _book_text_in_flight.reset(flag)
         logger.info(
-            "event=reader.card chapter_id=%s paragraph=%d token=%d status=%s "
+            "event=reader.card user_id=%s chapter_id=%s paragraph=%d token=%d status=%s "
             "input_tokens=%d output_tokens=%d duration_ms=%d",
+            user_id_var.get(),
             target.chapter_id,
             target.paragraph,
             target.token,

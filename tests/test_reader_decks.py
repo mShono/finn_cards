@@ -40,7 +40,7 @@ from kielikaveri.db.models import (
 from kielikaveri.grammar import FORM_TASKS
 from kielikaveri.ingest import ResolvedForms
 from kielikaveri.llm.breaker import CircuitOpenError
-from kielikaveri.reader.app import LOOKUP_CLIENT, READER_BREAKER
+from kielikaveri.reader.app import LOOKUP_CLIENT, READER_BREAKERS
 
 NOW = datetime.now(UTC)
 DUE = datetime(2026, 12, 3, 9, 30, tzinfo=UTC)
@@ -592,7 +592,7 @@ async def test_edit_lemma_goes_through_the_readers_breaker_and_client(
     assert note["forms"] == {"genetiivi": "kissan"}
     [call] = resolve.calls
     app = client.server.app
-    assert call["breaker"] is app[READER_BREAKER]
+    assert call["breaker"] is app[READER_BREAKERS].for_user(OWNER)
     assert call["client"] is (app[LOOKUP_CLIENT] if key else None)
     assert (call["lemma"], call["pos"]) == ("kissa", "substantiivi")
 
@@ -655,7 +655,7 @@ async def test_edit_lemma_the_fst_settles_needs_no_key(make_client, session_fact
         client = await make_client(openai_api_key="")
     else:
         client = await make_client(reader_breaker_max_calls=1)
-        client.server.app[READER_BREAKER].check(datetime.now(UTC))
+        client.server.app[READER_BREAKERS].for_user(OWNER).check(datetime.now(UTC))
     await add_deck(session_factory, "a")
     await add_note(session_factory, "n", "a", lemma="talo", meta=talo_meta())
 

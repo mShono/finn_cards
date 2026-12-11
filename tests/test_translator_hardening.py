@@ -27,7 +27,7 @@ from test_translator_loop import SECRET as CHAPTER_TEXT
 
 from kielikaveri.db.books import queue_chapter
 from kielikaveri.db.models import BookChapter, ChapterStatus
-from kielikaveri.llm.breaker import BudgetExceededError, CallBreaker
+from kielikaveri.llm.breaker import BudgetExceededError, CallBreaker, UserBreakers
 from kielikaveri.logging_config import setup_logging
 from kielikaveri.translate import fst_check, worker
 
@@ -297,8 +297,8 @@ async def test_run_seeds_the_daily_cap_from_chapters_of_the_last_day(session_fac
     await _finished(session_factory, book_id, 1, 4, now - timedelta(hours=2))
     await _finished(session_factory, book_id, 2, 50, now - timedelta(hours=30))
     translator, _, _ = make_translator(session_factory)
-    breaker = CallBreaker(100, timedelta(minutes=10), daily_max_calls=5)
-    translator._breaker = breaker
+    translator._breakers = UserBreakers(100, timedelta(minutes=10), daily_max_calls=5)
+    breaker = translator._breakers.for_user(1)
 
     task = asyncio.create_task(translator.run())
     try:
@@ -306,7 +306,7 @@ async def test_run_seeds_the_daily_cap_from_chapters_of_the_last_day(session_fac
     finally:
         await _stop(task)
 
-    assert "event=translate.daily_seeded calls=4" in caplog.text
+    assert "event=translate.daily_seeded user_id=1 calls=4" in caplog.text
     breaker.check(datetime.now(UTC))
     with pytest.raises(BudgetExceededError):
         breaker.check(datetime.now(UTC))
@@ -321,8 +321,8 @@ async def test_restart_does_not_refill_the_day(session_factory):
     await translator.translate_one(chapter_id)
 
     restarted, _, _ = make_translator(session_factory)
-    breaker = CallBreaker(100, timedelta(minutes=10), daily_max_calls=3)
-    restarted._breaker = breaker
+    restarted._breakers = UserBreakers(100, timedelta(minutes=10), daily_max_calls=3)
+    breaker = restarted._breakers.for_user(1)
     task = asyncio.create_task(restarted.run())
     try:
         await _wait_for(lambda: len(breaker._day_calls) == 3)
