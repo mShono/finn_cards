@@ -1,14 +1,18 @@
-"""A book sent as a .txt document (plan 2026-11-20-kirjakaveri-reader, "П1").
+"""A book sent as a .txt, .epub, .fb2 or .fb2.zip document (plan
+2026-11-20-kirjakaveri-reader, "П1"; EPUB and FB2 - "Ф1").
 
-No upload button: the bot notices a .txt, stores it split into chapters
+No upload button: the bot notices a book file, stores it split into chapters
 and asks whether to translate it. "Да" queues chapter 1 for the background translator (translate/worker.py); later
 chapters are queued by the reader as the previous one is opened. A failed
 chapter comes back with a retry button.
 
-A .txt in Finnish is not a book (П11, Т2): it becomes a text in
-"📥 Входящие" (bot/texts.save_text), untranslated, with no size floor.
-The language is lang_detect.file_lang's. A Russian caption is an
-instruction about the file (bot/instructions.py, П11 Т4).
+A .txt splits by its heading lines (translate/chapters.py); an EPUB or
+FB2 by its own markup, titled from its metadata (translate/ebook.py).
+From there all formats go the same way. A file in Finnish is not a book
+(П11, Т2): it becomes a text in "📥 Входящие" (bot/texts.save_text),
+untranslated, with no size floor. The language is lang_detect.file_lang's.
+A Russian caption is an instruction about the file (bot/instructions.py,
+П11 Т4).
 
 The book's text never goes to the log - ids, counts and the hash only.
 """
@@ -46,19 +50,40 @@ from kielikaveri.translate.chapters import (
     split_book,
 )
 from kielikaveri.translate.chapters import Book as SplitBook
+from kielikaveri.translate.ebook import (
+    TXT,
+    DrmError,
+    EbookError,
+    TooLargeError,
+    guess_format,
+    parse_ebook,
+)
 from kielikaveri.translate.worker import ChapterEvent, Translator
 
 logger = logging.getLogger(__name__)
 
 router = Router(name="books")
 
-NOT_TXT_TEXT = "Книги принимаю только в .txt. Другие файлы пока не читаю."
+NOT_TXT_TEXT = (
+    "Книги принимаю в .txt, .epub, .fb2 и .fb2.zip. PDF, MOBI, DOCX и другие файлы пока не читаю."
+)
+BROKEN_BOOK_TEXT = (
+    "Не смогла прочитать книгу: файл повреждён или это не EPUB/FB2. "
+    "Пришли другой файл или книгу в .txt."
+)
+DRM_TEXT = "Книга защищена от копирования (DRM) - такую не прочитаю. Пришли файл без защиты."
+TOO_LARGE_BOOK_TEXT = "Книга слишком большая: столько текста я не разберу. Пришли книгу покороче."
 UNDECODABLE_TEXT = "Не смогла прочитать файл как текст. Пришли книгу в .txt (UTF-8 или cp1251)."
 TOO_SHORT_TEXT = "В файле почти нет текста - это точно книга?"
 TOO_MANY_CHAPTERS_TEXT = (
     "Нашла в файле глав - {count}, это слишком много: беру книги до {limit} глав. "
     "Похоже, в файле номера страниц на отдельных строках, и я приняла их за заголовки глав. "
     "Убери номера страниц и пришли книгу ещё раз."
+)
+# An EPUB's or FB2's chapters are its own markup: no page numbers to blame.
+EBOOK_TOO_MANY_CHAPTERS_TEXT = (
+    "В книге глав - {count}, это слишком много: беру книги до {limit} глав. "
+    "Пришли книгу покороче или раздели её на тома."
 )
 # Without headings the book is cut into ~5000-char pieces - so many pieces
 # means a very long text, not page numbers.
@@ -84,17 +109,25 @@ class _Parsed:
     book: SplitBook | None
     source_hash: str
     source_lang: str
+    format: str
+    # An EPUB's or FB2's own title; None - the file name's.
+    title: str | None = None
 
 
-def _parse(raw: bytes) -> _Parsed:
+def _parse(raw: bytes, file_format: str) -> _Parsed:
     """Everything CPU-bound about an upload, run in one worker thread: a
     multi-megabyte book would otherwise stall the event loop (every other
-    user's update) for the whole decode, the language (the FST) and the
-    split."""
-    text = decode_text(raw)
-    lang = file_lang(text)
-    book = None if lang == FINNISH else split_book(text)
-    return _Parsed(text, book, text_hash(text), lang)
+    user's update) for the whole decode or unzip, the language (the FST)
+    and the split."""
+    if file_format == TXT:
+        text = decode_text(raw)
+        lang = file_lang(text)
+        book = None if lang == FINNISH else split_book(text)
+        return _Parsed(text, book, text_hash(text), lang, TXT)
+    parsed = parse_ebook(raw)
+    lang = file_lang(parsed.text)
+    book = None if lang == FINNISH else parsed.book
+    return _Parsed(parsed.text, book, text_hash(parsed.text), lang, parsed.format, parsed.title)
 
 
 def _translate_question(source_lang: str) -> str:
@@ -122,15 +155,24 @@ def _retry_keyboard(chapter_id: str) -> InlineKeyboardMarkup:
     )
 
 
+_BOOK_SUFFIXES = {".zip", ".fb2", ".epub", ".txt"}
+
+
 def _title(file_name: str | None) -> str:
-    stem = Path(file_name or "").stem.replace("_", " ").strip()
+    path = Path(file_name or "")
+    # "Kirja.fb2.zip" -> "Kirja".
+    while path.suffix.lower() in _BOOK_SUFFIXES:
+        path = path.with_suffix("")
+    stem = path.name.replace("_", " ").strip()
     return stem or "Книга"
 
 
-def _is_txt(message: Message) -> bool:
-    document = message.document
-    name = (document.file_name or "").lower()
-    return name.endswith(".txt") or document.mime_type == "text/plain"
+def _ebook_refusal(error: EbookError) -> str:
+    if isinstance(error, DrmError):
+        return DRM_TEXT
+    if isinstance(error, TooLargeError):
+        return TOO_LARGE_BOOK_TEXT
+    return BROKEN_BOOK_TEXT
 
 
 def failure_reason(error: str | None) -> str:
@@ -171,10 +213,11 @@ async def book_upload(
     settings: Settings,
     breaker: CallBreaker,
 ) -> None:
-    if not _is_txt(message):
+    file_format = guess_format(message.document.file_name, message.document.mime_type)
+    if file_format is None:
         await message.answer(NOT_TXT_TEXT)
         return
-    stored = await _store_upload(message, bot, session_factory, settings, breaker)
+    stored = await _store_upload(message, bot, session_factory, settings, breaker, file_format)
     # A Russian caption is an instruction about this file ("положи в папку
     # YKI"); a refused file has nothing for it to act on.
     caption = (message.caption or "").strip()
@@ -188,24 +231,30 @@ async def _store_upload(
     session_factory: async_sessionmaker[AsyncSession],
     settings: Settings,
     breaker: CallBreaker,
+    file_format: str,
 ) -> str | None:
-    """The .txt stored as a text or a book and answered: its id (the one
+    """The file stored as a text or a book and answered: its id (the one
     already stored for a duplicate), None if refused."""
     document = message.document
-    if document.file_size and document.file_size > settings.max_book_bytes:
-        await message.answer(
-            f"Файл слишком большой: больше {settings.max_book_bytes // 1_000_000} МБ."
-        )
+    # An EPUB carries its pictures: allowed up to what Telegram lets a bot
+    # download; a .txt that big is not a book anyone reads.
+    limit = settings.max_book_bytes if file_format == TXT else settings.max_ebook_bytes
+    if document.file_size and document.file_size > limit:
+        await message.answer(f"Файл слишком большой: больше {limit // 1_000_000} МБ.")
         return None
 
     downloaded = await bot.download(document)
     try:
-        parsed = await asyncio.to_thread(_parse, downloaded.read())
+        parsed = await asyncio.to_thread(_parse, downloaded.read(), file_format)
     except UndecodableError:
         await message.answer(UNDECODABLE_TEXT)
         return None
+    except EbookError as error:
+        logger.info("event=book.refused format=%s reason=%s", file_format, error.reason)
+        await message.answer(_ebook_refusal(error))
+        return None
     if parsed.book is None:
-        logger.info("event=book.finnish_text chars=%d", len(parsed.text))
+        logger.info("event=book.finnish_text format=%s chars=%d", parsed.format, len(parsed.text))
         return await save_text(message, session_factory, settings, breaker, parsed.text)
     book = parsed.book
     chars = sum(c.chars for c in book.chapters)
@@ -215,7 +264,12 @@ async def _store_upload(
     if len(book.chapters) > MAX_CHAPTERS:
         logger.info("event=book.too_many_chapters chapters=%d chars=%d", len(book.chapters), chars)
         # Fallback chunks are the only chapters without a heading.
-        refusal = TOO_MANY_CHAPTERS_TEXT if book.chapters[0].title else TOO_LONG_TEXT
+        if not book.chapters[0].title:
+            refusal = TOO_LONG_TEXT
+        elif parsed.format == TXT:
+            refusal = TOO_MANY_CHAPTERS_TEXT
+        else:
+            refusal = EBOOK_TOO_MANY_CHAPTERS_TEXT
         await message.answer(refusal.format(count=len(book.chapters), limit=MAX_CHAPTERS))
         return None
 
@@ -230,7 +284,7 @@ async def _store_upload(
             row = await store_book(
                 session,
                 user_id,
-                _title(document.file_name),
+                parsed.title or _title(document.file_name),
                 parsed.text,
                 book,
                 source_lang=parsed.source_lang,
@@ -250,8 +304,9 @@ async def _store_upload(
             return existing.id
 
     logger.info(
-        "event=book.stored book_id=%s chapters=%d chars=%d lang=%s hash=%s",
+        "event=book.stored book_id=%s format=%s chapters=%d chars=%d lang=%s hash=%s",
         row.id,
+        parsed.format,
         len(book.chapters),
         chars,
         row.source_lang,

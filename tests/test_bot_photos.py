@@ -339,7 +339,7 @@ async def test_without_openai_a_photo_is_not_downloaded(bot, session_factory):
 
 async def test_help_tells_about_photos(bot):
     assert "фото страницы с финским текстом" in HELP_TEXT
-    assert "подписью к файлу .txt или к фото" in HELP_TEXT
+    assert "подписью к файлу книги или к фото" in HELP_TEXT
 
 
 async def test_the_text_caption_and_file_ids_never_reach_the_log(bot, session_factory, caplog):

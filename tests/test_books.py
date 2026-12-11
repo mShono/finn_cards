@@ -332,7 +332,9 @@ async def test_failed_chapter_message_offers_a_retry():
 # --- upload flow through the Dispatcher ------------------------------------------
 
 
-def tg_document_update(update_id: int, file_name: str, mime_type: str = "text/plain") -> Update:
+def tg_document_update(
+    update_id: int, file_name: str, mime_type: str = "text/plain", file_size: int | None = None
+) -> Update:
     return Update(
         update_id=update_id,
         message=TgMessage(
@@ -345,7 +347,7 @@ def tg_document_update(update_id: int, file_name: str, mime_type: str = "text/pl
                 file_unique_id="u",
                 file_name=file_name,
                 mime_type=mime_type,
-                file_size=len(BOOK_TEXT.encode()),
+                file_size=len(BOOK_TEXT.encode()) if file_size is None else file_size,
             ),
         ),
     )
@@ -374,9 +376,9 @@ async def routed(session_factory, monkeypatch):
     def _texts(since):
         return [m for m in telegram.sent[since:] if isinstance(m, SendMessage)]
 
-    async def upload(file_name="Kirja_yksi.txt", mime_type="text/plain"):
+    async def upload(file_name="Kirja_yksi.txt", mime_type="text/plain", file_size=None):
         since = len(telegram.sent)
-        update = tg_document_update(len(telegram.sent) + 1, file_name, mime_type)
+        update = tg_document_update(len(telegram.sent) + 1, file_name, mime_type, file_size)
         await dp.feed_update(bot, update, **context)
         return _texts(since)
 
@@ -386,7 +388,13 @@ async def routed(session_factory, monkeypatch):
         return _texts(since)
 
     yield SimpleNamespace(
-        upload=upload, tap=tap, translator=translator, content=content, dp=dp, key=key
+        upload=upload,
+        tap=tap,
+        translator=translator,
+        content=content,
+        dp=dp,
+        key=key,
+        context=context,
     )
     await dp.storage.set_state(key, None)
     await dp.storage.set_data(key, {})
@@ -455,7 +463,7 @@ async def test_same_book_twice_is_recognized(routed, session_factory):
 
 
 async def test_other_documents_are_declined(routed, session_factory):
-    [reply] = await routed.upload("kirja.epub", "application/epub+zip")
+    [reply] = await routed.upload("kirja.pdf", "application/pdf")
 
     assert reply.text == NOT_TXT_TEXT
     assert await _only_book(session_factory) is None

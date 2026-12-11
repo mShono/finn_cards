@@ -80,6 +80,9 @@ class Settings(BaseSettings):
     reader_tts_speed: float = 1.0
     # Telegram lets bots download up to 20 MB; a long novel is ~1-2 MB.
     max_book_bytes: int = 5_000_000
+    # An .epub/.fb2/.fb2.zip may carry pictures: up to Telegram's download
+    # cap. Unpacked, translate/ebook.py caps it again (MAX_UNPACKED_BYTES).
+    max_ebook_bytes: int = 20_000_000
 
     # The reader Mini App (plan 2026-11-20-kirjakaveri-reader, "П2"). The
     # aiohttp app listens on localhost only; Caddy in front of it holds the
