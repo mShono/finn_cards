@@ -26,6 +26,10 @@ async def session_factory():
     await engine.dispose()
 
 
+# Settings as the middleware reads them: user 1 is the owner.
+OWNER_1 = SimpleNamespace(owner_user_id=1)
+
+
 def make_update():
     message = SimpleNamespace(answer=AsyncMock())
     update = Update.model_construct(update_id=1, message=message)
@@ -157,7 +161,8 @@ async def _fails(event, data):
 async def test_request_logging_logs_received_and_completed_with_its_status(handler, status, caplog):
     middleware = RequestLoggingMiddleware()
     update, _message = make_update()
-    data = {"event_from_user": SimpleNamespace(id=1)}
+    # The owner's: an error goes on as it is (anyone else's - test_privacy).
+    data = {"event_from_user": SimpleNamespace(id=1), "settings": OWNER_1}
 
     with caplog.at_level(logging.INFO, logger="kielikaveri.bot.middleware"):
         if status == "error":
@@ -409,7 +414,12 @@ async def test_callback_data_reaches_the_handler_and_the_log_unchanged(caplog, s
     async def dispatch(event, data):
         return await inner(real_handler, event, data)
 
-    request_data = {"event_from_user": SimpleNamespace(id=1), "session_factory": session_factory}
+    # The owner's update: only theirs is previewed (Р1).
+    request_data = {
+        "event_from_user": SimpleNamespace(id=1),
+        "session_factory": session_factory,
+        "settings": OWNER_1,
+    }
     with caplog.at_level(logging.DEBUG, logger="kielikaveri.bot.middleware"):
         result = await outer(dispatch, update, request_data)
 

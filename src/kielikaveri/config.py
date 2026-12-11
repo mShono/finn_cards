@@ -10,6 +10,10 @@ class Settings(BaseSettings):
     # here so scripts like import_cards, and tests, don't need a real token.
     bot_token: str = ""
     whitelist_user_ids: str = ""
+    # Whose text may reach the log (plan 2026-11-20-kirjakaveri-reader, Р1):
+    # the DEBUG preview of an update and an error's message. For anyone else
+    # only events, ids and counts are logged. 0 (unset) - nobody.
+    owner_user_id: int = 0
 
     openai_api_key: str = ""
     # Strong model, not nano - plan 3.2: nano-tier models don't hold up on

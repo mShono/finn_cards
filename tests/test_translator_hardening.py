@@ -25,6 +25,7 @@ from test_books import (
 from test_translator_loop import OTHER, OTHER_BOOK_TEXT, flaky_store
 from test_translator_loop import SECRET as CHAPTER_TEXT
 
+from kielikaveri import logging_context
 from kielikaveri.db.books import queue_chapter
 from kielikaveri.db.models import BookChapter, ChapterStatus
 from kielikaveri.llm.breaker import BudgetExceededError, CallBreaker, UserBreakers
@@ -188,7 +189,7 @@ def test_chain_names_follow_cause_and_context_but_not_suppressed_context():
         except ValueError:
             raise TypeError(SECRET)  # the implicit __context__ is the point
     except TypeError as exc:
-        assert worker._chain_names(exc) == "TypeError <- ValueError"
+        assert logging_context._chain_names(exc) == "TypeError <- ValueError"
 
     try:
         try:
@@ -196,7 +197,7 @@ def test_chain_names_follow_cause_and_context_but_not_suppressed_context():
         except ValueError:
             raise TypeError(SECRET) from None
     except TypeError as exc:
-        assert worker._chain_names(exc) == "TypeError"
+        assert logging_context._chain_names(exc) == "TypeError"
 
 
 # --- М15: the daily cap survives a restart ----------------------------------------

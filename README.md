@@ -56,7 +56,7 @@ Requires Python 3.12. First install downloads the Finnish FST models via
 python3.12 -m venv .venv
 source .venv/bin/activate
 uv pip install -e ".[dev]"
-cp .env.example .env  # fill in BOT_TOKEN, WHITELIST_USER_IDS at minimum
+cp .env.example .env  # fill in BOT_TOKEN, WHITELIST_USER_IDS (and OWNER_USER_ID) at minimum
 alembic upgrade head
 ```
 
