@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from kielikaveri.db.books import claim_next, is_translatable, reset_interrupted
 from kielikaveri.db.models import Book, BookChapter, ChapterStatus
 from kielikaveri.llm.breaker import DAY, BudgetExceededError, CircuitOpenError, UserBreakers
-from kielikaveri.logging_context import user_id_var
+from kielikaveri.logging_context import scrubbed, user_id_var
 from kielikaveri.translate import chapters as parsed
 from kielikaveri.translate.pipeline import (
     BookGuide,
@@ -56,42 +56,10 @@ _LOOP_ERROR_PAUSE_SECONDS = 60
 # "database is locked" there is retried before the result is given up.
 _STORE_ATTEMPTS = 3
 _STORE_RETRY_SECONDS = 2
-# Classes listed for an exception's __cause__/__context__ chain, at most.
-_CHAIN_DEPTH = 10
 
 
 class _ChapterGone(Exception):
     """The chapter or its book was deleted while the chapter was translating."""
-
-
-class LoggedError(Exception):
-    """Stands in for a logged exception: carries the real one's stack, but
-    only the class names of it and its chain as the message."""
-
-
-def _class_name(exc: BaseException) -> str:
-    cls = type(exc)
-    if cls.__module__ == "builtins":
-        return cls.__qualname__
-    return f"{cls.__module__}.{cls.__qualname__}"
-
-
-def _chain_names(exc: BaseException) -> str:
-    """ "KeyError <- ValueError": the exception, then what it was raised
-    from (or while handling) - names only, never str() of any of them."""
-    names: list[str] = []
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen and len(names) < _CHAIN_DEPTH:
-        seen.add(id(current))
-        names.append(_class_name(current))
-        if current.__cause__ is not None:
-            current = current.__cause__
-        elif current.__suppress_context__:
-            current = None
-        else:
-            current = current.__context__
-    return " <- ".join(names)
 
 
 def _log_error(msg: str, *args: object, exc: BaseException) -> None:
@@ -100,8 +68,7 @@ def _log_error(msg: str, *args: object, exc: BaseException) -> None:
     (a JSON error on the model's answer, a KeyError keyed by a sentence).
     The record still has exc_info, so handlers print a stack as usual, but
     of a stand-in that holds the real traceback and only class names."""
-    stand_in = LoggedError(_chain_names(exc)).with_traceback(exc.__traceback__)
-    logger.error(msg + " error=%s", *args, type(exc).__name__, exc_info=stand_in)
+    logger.error(msg + " error=%s", *args, type(exc).__name__, exc_info=scrubbed(exc))
 
 
 @dataclass

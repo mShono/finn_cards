@@ -41,14 +41,25 @@ SEND_TEXT_HINT = (
 )
 
 
+# The first thing a new user sees (plan 2026-11-20-kirjakaveri-reader, Р1):
+# what to send and where the app is, short - the whole list is /help.
+START_TEXT = (
+    "Привет! Я Kielikaveri - помогаю учить финский по настоящим текстам.\n\n"
+    "Что прислать:\n"
+    "• текст на финском - сохраню во «📥 Входящие»; в приложении тапай по словам "
+    "и добавляй их ➕ в колоду;\n"
+    "• слово или фразу на финском (до 5 слов) - разберу прямо здесь;\n"
+    "• фото страницы или файл .txt - распознаю и сохраню текстом "
+    "(книгу на русском или английском переведу на финский);\n"
+    "• по-русски - вопрос или просьба: «как сказать по-фински …», "
+    "«проверь мой финский: …».\n\n"
+    "📱 Приложение (кнопка внизу) - тексты, учёба и колоды. Подробнее - /help."
+)
+
+
 @router.message(Command("start"))
 async def start(message: Message) -> None:
-    await message.answer(
-        "Привет! Kielikaveri на связи - бот для практики финского.\n"
-        "Кнопка внизу: 📱 Приложение - тексты и книги, учёба, колоды.\n"
-        f"{SEND_TEXT_HINT}",
-        reply_markup=MAIN_KEYBOARD,
-    )
+    await message.answer(START_TEXT, reply_markup=MAIN_KEYBOARD)
 
 
 HELP_TEXT = (

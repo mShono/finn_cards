@@ -35,11 +35,13 @@ from kielikaveri.bot.handlers import (
     DECKS_ENTRY_TEXT,
     DECKS_MOVED_TEXT,
     DELETE_ENTRY_TEXT,
+    HELP_TEXT,
     LEARN_ENTRY_TEXT,
     LEARN_MOVED_TEXT,
     MAIN_KEYBOARD,
     OLD_PICKER_TEXT,
     READER_NOT_CONFIGURED_TEXT,
+    START_TEXT,
     UNKNOWN_COMMAND_TEXT,
     help_,
     with_query_param,
@@ -162,6 +164,17 @@ async def test_start_and_help_attach_the_keyboard(routed, text):
     assert len(sent) == 1
     assert isinstance(sent[0].reply_markup, ReplyKeyboardMarkup)
     assert sent[0].reply_markup == MAIN_KEYBOARD
+
+
+async def test_start_tells_a_new_user_what_to_send_and_where_the_app_is(routed):
+    """Р1: the first message a new user gets - finnish text, a word, a photo
+    or a .txt, Russian as a request; the app's button; /help for the rest."""
+    [sent] = await routed["send"]("/start")
+
+    assert sent.text == START_TEXT
+    for part in ("текст на финском", "до 5 слов", "фото", ".txt", "по-русски", "📱", "/help"):
+        assert part in START_TEXT, part
+    assert len(START_TEXT) < len(HELP_TEXT)  # short: the whole list is /help
 
 
 # --- /help --------------------------------------------------------------------------
